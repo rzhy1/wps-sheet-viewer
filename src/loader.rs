@@ -133,8 +133,8 @@ fn convert_cell(cell: &Data, date1904: bool) -> CellValue {
             let text = if f.fract() == 0.0 && f.abs() < 1e15 {
                 format!("{:.0}", f)
             } else {
-                let s = format!("{:.10}", f);
-                s.trim_end_matches('0').trim_end_matches('.').to_string()
+                // f64::to_string 使用最短往返表示，避免固定 10 位小数截断原始精度。
+                f.to_string()
             };
             CellValue {
                 text,
@@ -299,6 +299,24 @@ fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
     (cow.into_owned(), "GB18030")
 }
 
+fn infer_delimited_field(value: &str) -> CellValue {
+    let trimmed = value.trim();
+    let unsigned = trimmed.trim_start_matches(|c| c == '-' || c == '+');
+    // CSV 中的 00123、-00123 常是编号/编码，按文本保留前导零。
+    if unsigned.len() > 1
+        && unsigned.starts_with('0')
+        && unsigned.bytes().all(|b| b.is_ascii_digit())
+    {
+        return CellValue {
+            text: value.to_string(),
+            kind: CellKind::Text,
+            style_idx: 0,
+            date_serial: None,
+        };
+    }
+    CellValue::infer_from_text(value.to_string())
+}
+
 fn load_delimited_text(path: &Path, file_name: String) -> Result<WorkbookData, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
     if meta.len() > MAX_TEXT_SHEET_BYTES {
@@ -336,7 +354,7 @@ fn load_delimited_text(path: &Path, file_name: String) -> Result<WorkbookData, S
         let record = result.map_err(|e| format!("文本表格行解析错误: {e}"))?;
         let row: Vec<CellValue> = record
             .iter()
-            .map(|s| CellValue::infer_from_text(s.to_string()))
+            .map(|s| infer_delimited_field(s))
             .collect();
         col_count = col_count.max(row.len());
         rows.push(row);
@@ -2078,6 +2096,22 @@ mod tests {
         risk.has_unsupported_parts = true;
         assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
         assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|w| w.contains("无法完整保留")));
+    }
+
+    #[test]
+    fn test_float_precision_and_csv_leading_zero_identifiers() {
+        let value = convert_cell(&Data::Float(0.123456789012345), false);
+        assert_eq!(value.text, "0.123456789012345");
+
+        let csv_path = temp_test_path("leading_zero.csv");
+        std::fs::write(&csv_path, "code,amount\n00123,12.5\n-0042,8\n").unwrap();
+        let wb = load_spreadsheet(&csv_path).unwrap();
+        assert_eq!(wb.sheets[0].rows[1][0].text, "00123");
+        assert_eq!(wb.sheets[0].rows[1][0].kind, CellKind::Text);
+        assert_eq!(wb.sheets[0].rows[2][0].text, "-0042");
+        assert_eq!(wb.sheets[0].rows[2][0].kind, CellKind::Text);
+        assert_eq!(wb.sheets[0].rows[1][1].kind, CellKind::Number);
+        let _ = std::fs::remove_file(&csv_path);
     }
 
     #[test]
