@@ -1096,6 +1096,7 @@ fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, st: &mut CellSty
 struct WorkbookXmlMeta {
     sheet_paths: HashMap<String, String>,
     hidden_sheets: HashSet<String>,
+    very_hidden_sheets: HashSet<String>,
     defined_names_count: usize,
 }
 
@@ -1138,6 +1139,7 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
 
     let mut sheet_paths = HashMap::new();
     let mut hidden_sheets = HashSet::new();
+    let mut very_hidden_sheets = HashSet::new();
     let mut defined_names_count = 0usize;
     let mut in_defined_names = false;
 
@@ -1151,12 +1153,24 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
                         defined_names_count += 1;
                     } else if e.name().as_ref() == "sheet" {
-                        collect_sheet_meta(&e, &rels_map, &mut sheet_paths, &mut hidden_sheets);
+                        collect_sheet_meta(
+                            &e,
+                            &rels_map,
+                            &mut sheet_paths,
+                            &mut hidden_sheets,
+                            &mut very_hidden_sheets,
+                        );
                     }
                 }
                 Ok(Event::Empty(e)) => {
                     if e.name().as_ref() == "sheet" {
-                        collect_sheet_meta(&e, &rels_map, &mut sheet_paths, &mut hidden_sheets);
+                        collect_sheet_meta(
+                            &e,
+                            &rels_map,
+                            &mut sheet_paths,
+                            &mut hidden_sheets,
+                            &mut very_hidden_sheets,
+                        );
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
                         defined_names_count += 1;
                     }
@@ -1175,6 +1189,7 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
     WorkbookXmlMeta {
         sheet_paths,
         hidden_sheets,
+        very_hidden_sheets,
         defined_names_count,
     }
 }
@@ -1184,10 +1199,12 @@ fn collect_sheet_meta(
     rels_map: &HashMap<String, String>,
     sheet_paths: &mut HashMap<String, String>,
     hidden_sheets: &mut HashSet<String>,
+    very_hidden_sheets: &mut HashSet<String>,
 ) {
     let mut name = String::new();
     let mut rid = String::new();
     let mut is_hidden = false;
+    let mut is_very_hidden = false;
     for a in e.attributes().flatten() {
         let k = a.key.as_ref();
         if k == "name" {
@@ -1201,11 +1218,15 @@ fn collect_sheet_meta(
             }
         } else if k == "state" {
             is_hidden = a.value.as_ref() == "hidden" || a.value.as_ref() == "veryHidden";
+            is_very_hidden = a.value.as_ref() == "veryHidden";
         }
     }
     if !name.is_empty() {
         if is_hidden {
             hidden_sheets.insert(name.clone());
+        }
+        if is_very_hidden {
+            very_hidden_sheets.insert(name.clone());
         }
         if let Some(p) = rels_map.get(&rid) {
             sheet_paths.insert(name, p.clone());
@@ -1311,6 +1332,9 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let meta = parse_workbook_xml_meta(&mut archive);
     if meta.sheet_paths.len() < workbook.sheets.len() {
         workbook.risk_info.metadata_scan_incomplete = true;
+    }
+    if !meta.very_hidden_sheets.is_empty() {
+        workbook.risk_info.has_unsupported_parts = true;
     }
     workbook.risk_info.defined_names_count = meta.defined_names_count;
     workbook.risk_info.hidden_sheets_count = meta.hidden_sheets.len();
