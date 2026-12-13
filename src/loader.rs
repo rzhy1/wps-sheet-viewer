@@ -106,7 +106,11 @@ fn inspect_zip_format(path: &Path) -> Result<SourceFormat, String> {
     Err("ZIP 容器中未发现电子表格工作簿结构（可能不是表格文件或已加密）".to_string())
 }
 
-fn convert_cell(cell: &Data) -> CellValue {
+fn normalize_date_serial(serial: f64, date1904: bool) -> f64 {
+    if date1904 { serial + 1462.0 } else { serial }
+}
+
+fn convert_cell(cell: &Data, date1904: bool) -> CellValue {
     match cell {
         Data::Empty => CellValue::default(),
         Data::String(s) => CellValue {
@@ -159,7 +163,8 @@ fn convert_cell(cell: &Data) -> CellValue {
                 text,
                 kind: CellKind::Date,
                 style_idx: 0,
-                date_serial: Some(serial),
+                // 内部统一使用 1900 日期系统序列，避免另存为 XLSX 时把 1904 日期错移 1462 天。
+                date_serial: Some(normalize_date_serial(serial, date1904)),
             }
         }
         Data::DateTimeIso(s) | Data::DurationIso(s) => CellValue {
@@ -192,6 +197,7 @@ fn extract_from_reader<R, RS>(
     wb: &mut R,
     file_name: String,
     source_format: SourceFormat,
+    date1904: bool,
     merges_by_sheet: &HashMap<String, Vec<MergeRange>>,
 ) -> Result<WorkbookData, String>
 where
@@ -218,7 +224,7 @@ where
         for source_row in range.rows() {
             let mut row = Vec::with_capacity(start_c + source_row.len());
             row.resize_with(start_c, CellValue::default);
-            row.extend(source_row.iter().map(convert_cell));
+            row.extend(source_row.iter().map(|cell| convert_cell(cell, date1904)));
             while row.last().is_some_and(CellValue::is_trivially_empty) {
                 row.pop();
             }
@@ -375,7 +381,7 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
                 SourceFormat::Ods => {
                     let mut wb: Ods<_> =
                         open_workbook(path).map_err(|e| format!("ODS 解析失败: {e}"))?;
-                    let mut out = extract_from_reader(&mut wb, file_name, fmt, &HashMap::new())?;
+                    let mut out = extract_from_reader(&mut wb, file_name, fmt, false, &HashMap::new())?;
                     out.risk_info
                         .notes
                         .push("ODS 样式与公式仅支持基础读取，保存时需另存为 .xlsx".to_string());
@@ -384,7 +390,8 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
                 SourceFormat::Xlsb => {
                     let mut wb: Xlsb<_> =
                         open_workbook(path).map_err(|e| format!("XLSB 解析失败: {e}"))?;
-                    let mut out = extract_from_reader(&mut wb, file_name, fmt, &HashMap::new())?;
+                    let date1904 = wb.has_1904_epoch();
+                    let mut out = extract_from_reader(&mut wb, file_name, fmt, date1904, &HashMap::new())?;
                     out.risk_info.notes.push(
                         "XLSB 为二进制工作簿，暂不支持直接写回 XLSB，可另存为 .xlsx".to_string(),
                     );
@@ -401,7 +408,8 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
                             merges_map.insert(name.clone(), convert_dims(dims));
                         }
                     }
-                    let mut workbook = extract_from_reader(&mut wb, file_name, fmt, &merges_map)?;
+                    let date1904 = wb.has_1904_epoch();
+                    let mut workbook = extract_from_reader(&mut wb, file_name, fmt, date1904, &merges_map)?;
                     enrich_ooxml_styles_and_risks(path, &mut workbook);
                     Ok(workbook)
                 }
@@ -428,7 +436,8 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
                     merges_map.insert(name.clone(), convert_dims(dims));
                 }
             }
-            let mut workbook = extract_from_reader(&mut wb, file_name, fmt, &merges_map)?;
+            let date1904 = wb.has_1904_epoch();
+            let mut workbook = extract_from_reader(&mut wb, file_name, fmt, date1904, &merges_map)?;
             workbook.risk_info.notes.push(
                 "旧版 OLE2 (.xls/.et) 仅提取数据、公式与合并单元格；如需保存请另存为 .xlsx"
                     .to_string(),
@@ -1984,6 +1993,34 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("wps_test_{}_{}_{}", std::process::id(), ts, name))
+    }
+
+    #[test]
+    fn test_1904_date_serial_is_normalized_for_xlsx_output() {
+        let date = CellValue {
+            text: "1905-03-25".to_string(),
+            kind: CellKind::Date,
+            style_idx: 0,
+            date_serial: Some(normalize_date_serial(448.0, true)),
+        };
+        assert_eq!(date.date_serial, Some(1910.0));
+        let wb = WorkbookData {
+            file_name: "date1904.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![SheetData {
+                rows: vec![vec![date]],
+                col_count: 1,
+                ..Default::default()
+            }],
+        };
+        let out = temp_test_path("date1904_roundtrip.xlsx");
+        let layouts = vec![SheetLayoutState::from_sheet(&wb.sheets[0])];
+        save_workbook_xlsx_safe(&wb, &layouts, &out, false).unwrap();
+        let reopened = load_spreadsheet(&out).unwrap();
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-25");
+        assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
