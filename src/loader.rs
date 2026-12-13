@@ -25,7 +25,7 @@ enum DetectedFormat {
 
 fn csv_delimiter(path: &Path) -> u8 {
     match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if ext.eq_ignore_ascii_case("tsv") => b'\\t',
+        Some(ext) if ext.eq_ignore_ascii_case("tsv") => b'\t',
         _ => b',',
     }
 }
@@ -1381,8 +1381,8 @@ mod file_safety_tests {
 
     #[test]
     fn tsv_uses_tab_delimiter_case_insensitively() {
-        assert_eq!(csv_delimiter(Path::new("sample.tsv")), b'\\t');
-        assert_eq!(csv_delimiter(Path::new("SAMPLE.TSV")), b'\\t');
+        assert_eq!(csv_delimiter(Path::new("sample.tsv")), b'\t');
+        assert_eq!(csv_delimiter(Path::new("SAMPLE.TSV")), b'\t');
         assert_eq!(csv_delimiter(Path::new("sample.csv")), b',');
     }
 
