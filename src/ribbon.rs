@@ -890,6 +890,45 @@ impl ViewerApp {
         }
     }
 
+    pub fn draw_open_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pending_open_path.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut discard_and_open = false;
+        let mut cancel = false;
+        egui::Window::new("尚有未保存的修改")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "当前工作簿有未保存的修改。继续打开下面的文件将放弃这些修改：\n{}",
+                    path.to_string_lossy()
+                ));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("放弃修改并打开").clicked() {
+                        discard_and_open = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("如需保留当前修改，请先取消，保存当前工作簿后再打开新文件。")
+                        .color(WPS_TEXT_MUTED)
+                        .size(11.5),
+                );
+            });
+        if discard_and_open {
+            self.begin_async_open(path);
+        } else if cancel || !open {
+            self.pending_open_path = None;
+        }
+    }
+
     pub fn draw_save_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(target_path) = self.pending_overwrite_path.clone() else {
             return;
@@ -903,7 +942,7 @@ impl ViewerApp {
         let must_save_as = wb.risk_info.requires_safe_save_as(wb.source_format);
 
         let mut open = true;
-        let mut choice = 0u8; // 1=直接安全覆盖, 2=备份后安全覆盖, 3=另存为新 .xlsx
+        let mut choice = 0u8; // 1=直接安全替换, 2=备份后安全覆盖, 3=另存为新 .xlsx
         let mut cancel = false;
 
         egui::Window::new("保存安全检查")
@@ -953,14 +992,14 @@ impl ViewerApp {
                 } else {
                     ui.label(
                         egui::RichText::new(
-                            "将通过“临时文件写入 → 重新读取校验 → 原子替换”流程保存，确保断电或异常不破坏原文件。",
+                            "将先写入并校验临时文件，再暂存原文件后替换；替换失败时会尝试恢复原文件。",
                         )
                         .color(WPS_TEXT_MUTED)
                         .size(12.0),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("🛡 备份(.bak)并安全覆盖").clicked() {
+                        if ui.button("🛡 备份(.bak)并安全替换").clicked() {
                             choice = 2;
                         }
                         if ui.button("直接安全覆盖").clicked() {
