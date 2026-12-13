@@ -1,6 +1,6 @@
 use crate::model::{
-    BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode, SheetData,
-    SheetLayoutState, VAlign,
+    format_cell_display, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
+    SheetData, SheetLayoutState, VAlign,
 };
 use crate::theme::{
     col_to_excel_name, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, MAX_COL_WIDTH, MAX_ROW_HEIGHT,
@@ -100,8 +100,7 @@ pub fn draw_spreadsheet_grid(
     let row_hdr_w = if display_rows >= 10_000 { 58.0 } else { 48.0 } * zoom;
     let col_hdr_h = 26.0 * zoom;
 
-    let corner_rect =
-        egui::Rect::from_min_size(full_rect.min, egui::vec2(row_hdr_w, col_hdr_h));
+    let corner_rect = egui::Rect::from_min_size(full_rect.min, egui::vec2(row_hdr_w, col_hdr_h));
     let col_header_rect = egui::Rect::from_min_max(
         egui::pos2(full_rect.min.x + row_hdr_w, full_rect.min.y),
         egui::pos2(full_rect.max.x, full_rect.min.y + col_hdr_h),
@@ -165,9 +164,11 @@ pub fn draw_spreadsheet_grid(
     let query_lower = search_query.trim().to_lowercase();
     let _ = filter_only_matching;
 
-    ui.painter()
-        .with_clip_rect(grid_rect)
-        .rect_filled(grid_rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
+    ui.painter().with_clip_rect(grid_rect).rect_filled(
+        grid_rect,
+        egui::CornerRadius::ZERO,
+        egui::Color32::WHITE,
+    );
 
     let scroll_out = ui.scope_builder(egui::UiBuilder::new().max_rect(body_rect), |ui| {
         egui::ScrollArea::both()
@@ -385,7 +386,9 @@ pub fn draw_spreadsheet_grid(
     let shift_down = ui.input(|i| i.modifiers.shift);
     let double_clicked = body_resp.double_clicked()
         || frozen_top_resp.as_ref().is_some_and(|r| r.double_clicked())
-        || frozen_left_resp.as_ref().is_some_and(|r| r.double_clicked());
+        || frozen_left_resp
+            .as_ref()
+            .is_some_and(|r| r.double_clicked());
 
     if double_clicked {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -1264,7 +1267,10 @@ fn paint_quadrant(
 
             // 查找高亮
             if let Some(cell) = cell {
-                if !query.is_empty() && !cell.text.is_empty() && cell.text.to_lowercase().contains(query) {
+                if !query.is_empty()
+                    && !cell.text.is_empty()
+                    && cell.text.to_lowercase().contains(query)
+                {
                     let hit_bg = if active_find_cell == Some((real_r, c)) {
                         WPS_SEARCH_ACTIVE
                     } else {
@@ -1297,7 +1303,7 @@ fn paint_quadrant(
                         .get(&c)
                         .copied()
                         .unwrap_or(NumFormatMode::Auto);
-                    let display_text = fmt.format_cell(cell);
+                    let display_text = format_cell_display(cell, st, fmt);
                     paint_styled_text(
                         &painter,
                         cell_rect,
@@ -1358,10 +1364,11 @@ fn paint_quadrant(
                     if m.c1 > m.c0 && merged_st.h_align == HAlign::General {
                         merged_st.h_align = HAlign::Center;
                     }
+                    let m_text = format_cell_display(cell, st, NumFormatMode::Auto);
                     paint_styled_text(
                         &painter,
                         m_rect,
-                        &cell.text,
+                        &m_text,
                         cell.kind,
                         &merged_st,
                         zoom,
@@ -1428,10 +1435,8 @@ fn paint_quadrant(
                         egui::Stroke::new(2.0, WPS_GREEN),
                         egui::StrokeKind::Inside,
                     );
-                    let handle = egui::Rect::from_center_size(
-                        sel_rect.right_bottom(),
-                        egui::vec2(6.0, 6.0),
-                    );
+                    let handle =
+                        egui::Rect::from_center_size(sel_rect.right_bottom(), egui::vec2(6.0, 6.0));
                     painter.rect_filled(handle, egui::CornerRadius::ZERO, WPS_GREEN);
                     painter.rect_stroke(
                         handle,

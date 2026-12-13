@@ -73,9 +73,13 @@ impl ViewerApp {
                             .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
-                                    egui::RichText::new(title)
-                                        .color(egui::Color32::WHITE)
-                                        .size(12.0),
+                                    egui::RichText::new(format!(
+                                        "{}  [{}]",
+                                        title,
+                                        wb.source_format.display_name()
+                                    ))
+                                    .color(egui::Color32::WHITE)
+                                    .size(12.0),
                                 );
                             });
                     }
@@ -111,7 +115,10 @@ impl ViewerApp {
                     egui::Frame::default()
                         .fill(WPS_TOP_BG)
                         .inner_margin(egui::Margin::symmetric(10, 5))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(226, 229, 234))),
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(226, 229, 234),
+                        )),
                 )
                 .show(ui, |ui| {
                     let has_wb = self.workbook.is_some();
@@ -141,7 +148,10 @@ impl ViewerApp {
                                 self.export_current_sheet_csv();
                             }
                             if ui
-                                .add_enabled(self.current_path.is_some(), egui::Button::new("🔄 刷新"))
+                                .add_enabled(
+                                    self.current_path.is_some(),
+                                    egui::Button::new("🔄 刷新"),
+                                )
                                 .clicked()
                             {
                                 if let Some(p) = self.current_path.clone() {
@@ -150,7 +160,11 @@ impl ViewerApp {
                             }
                             if !self.recent_files.is_empty() {
                                 ui.separator();
-                                ui.label(egui::RichText::new("最近:").color(WPS_TEXT_MUTED).size(12.0));
+                                ui.label(
+                                    egui::RichText::new("最近:")
+                                        .color(WPS_TEXT_MUTED)
+                                        .size(12.0),
+                                );
                                 let recents = self.recent_files.clone();
                                 for p in recents.into_iter().take(3) {
                                     let name = p
@@ -169,13 +183,19 @@ impl ViewerApp {
                                 self.pick_and_open();
                             }
                             if ui
-                                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶ 撤销"))
+                                .add_enabled(
+                                    !self.undo_stack.is_empty(),
+                                    egui::Button::new("↶ 撤销"),
+                                )
                                 .clicked()
                             {
                                 self.perform_undo();
                             }
                             if ui
-                                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷ 重做"))
+                                .add_enabled(
+                                    !self.redo_stack.is_empty(),
+                                    egui::Button::new("↷ 重做"),
+                                )
                                 .clicked()
                             {
                                 self.perform_redo();
@@ -235,7 +255,8 @@ impl ViewerApp {
                             if ui
                                 .add_enabled(
                                     has_wb,
-                                    egui::Button::new("常规").selected(cur_fmt == NumFormatMode::Auto),
+                                    egui::Button::new("常规")
+                                        .selected(cur_fmt == NumFormatMode::Auto),
                                 )
                                 .clicked()
                             {
@@ -273,7 +294,8 @@ impl ViewerApp {
                             }
                             if let Some(fmt) = set_fmt {
                                 let bounds = self.selection_bounds();
-                                if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet)
+                                {
                                     let (c0, c1) = match bounds {
                                         Some((_, a, _, b)) => (a, b),
                                         None => (active_col, active_col),
@@ -565,19 +587,28 @@ impl ViewerApp {
                         }
 
                         if let Some(wb) = &self.workbook {
-                            if let Some(sheet) = wb.sheets.get(self.active_sheet) {
-                                ui.separator();
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}行×{}列",
-                                        sheet.rows.len(),
-                                        sheet.col_count
-                                    ))
-                                    .color(WPS_TEXT_MUTED)
-                                    .size(11.5),
-                                );
-                            }
-                        }
+							ui.add_space(10.0);
+							let title = if self.is_dirty {
+								format!("{} *", wb.file_name)
+							} else {
+								wb.file_name.clone()
+							};
+							egui::Frame::default()
+								.fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38))
+								.corner_radius(egui::CornerRadius::same(4))
+								.inner_margin(egui::Margin::symmetric(8, 2))
+								.show(ui, |ui| {
+									ui.label(
+										egui::RichText::new(format!(
+											"{}  [{}]",
+											title,
+											wb.source_format.display_name()
+										))
+										.color(egui::Color32::WHITE)
+										.size(12.0),
+									);
+								});
+						}
 
                         if let Some(st) = stats {
                             ui.separator();
@@ -634,8 +665,12 @@ impl ViewerApp {
                 });
             });
 
-        let sheet_names: Vec<String> = match &self.workbook {
-            Some(wb) => wb.sheets.iter().map(|s| s.name.clone()).collect(),
+        let sheet_tabs: Vec<(String, bool)> = match &self.workbook {
+            Some(wb) => wb
+                .sheets
+                .iter()
+                .map(|s| (s.name.clone(), s.hidden))
+                .collect(),
             None => return,
         };
 
@@ -655,7 +690,12 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for (idx, name) in sheet_names.iter().enumerate() {
+                            for (idx, (name, hidden)) in sheet_tabs.iter().enumerate() {
+                                let label = if *hidden {
+                                    format!("{name} (隐藏)")
+                                } else {
+                                    name.clone()
+                                };
                                 let active = idx == current_active;
                                 let bg = if active {
                                     egui::Color32::WHITE
@@ -666,7 +706,7 @@ impl ViewerApp {
 
                                 let resp = ui.add(
                                     egui::Button::new(
-                                        egui::RichText::new(name)
+                                        egui::RichText::new(&label)
                                             .color(text_color)
                                             .strong()
                                             .size(12.0),
@@ -797,7 +837,11 @@ impl ViewerApp {
                                 continue;
                             }
                             let mut is_on = modal.checked.contains(val);
-                            let label = if val.is_empty() { "(空白)" } else { val.as_str() };
+                            let label = if val.is_empty() {
+                                "(空白)"
+                            } else {
+                                val.as_str()
+                            };
                             if ui.checkbox(&mut is_on, label).changed() {
                                 if is_on {
                                     modal.checked.insert(val.clone());
@@ -850,36 +894,83 @@ impl ViewerApp {
         let Some(target_path) = self.pending_overwrite_path.clone() else {
             return;
         };
-        let mut open = true;
-        let mut choice = 0u8; // 1=直接覆盖, 2=备份后覆盖, 3=另存为
+        let Some(wb) = &self.workbook else {
+            self.pending_overwrite_path = None;
+            return;
+        };
 
-        egui::Window::new("确认保存覆盖原文件")
+        let warnings = wb.risk_info.loss_warnings(wb.source_format);
+        let must_save_as = wb.risk_info.requires_safe_save_as(wb.source_format);
+
+        let mut open = true;
+        let mut choice = 0u8; // 1=直接安全覆盖, 2=备份后安全覆盖, 3=另存为新 .xlsx
+        let mut cancel = false;
+
+        egui::Window::new("保存安全检查")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "即将覆盖原文件：\n{}",
-                    target_path.to_string_lossy()
-                ));
+                ui.label(format!("当前目标文件：\n{}", target_path.to_string_lossy()));
                 ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("注意：重新写回会保留数据、公式、合并单元格、列宽及常见样式，但复杂图表/宏不会被保留。")
+
+                if !warnings.is_empty() {
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgb(255, 248, 225))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_rgb(235, 192, 80),
+                        ))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.strong("⚠ 检测到以下不能无损覆盖的内容：");
+                            for w in &warnings {
+                                ui.label(egui::RichText::new(format!("• {w}")).size(12.0));
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if must_save_as {
+                    ui.label(
+                        egui::RichText::new(
+                            "为防止原文件宏/图表/批注/专有格式丢失，已禁用直接覆盖原文件，请使用安全“另存为 .xlsx”。",
+                        )
+                        .color(egui::Color32::from_rgb(180, 50, 30))
+                        .size(12.5),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("📑 安全另存为新 .xlsx（不修改原文件）").clicked() {
+                            choice = 3;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "将通过“临时文件写入 → 重新读取校验 → 原子替换”流程保存，确保断电或异常不破坏原文件。",
+                        )
                         .color(WPS_TEXT_MUTED)
                         .size(12.0),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("备份(.bak)并覆盖").clicked() {
-                        choice = 2;
-                    }
-                    if ui.button("直接覆盖").clicked() {
-                        choice = 1;
-                    }
-                    if ui.button("另存为新文件").clicked() {
-                        choice = 3;
-                    }
-                });
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("🛡 备份(.bak)并安全覆盖").clicked() {
+                            choice = 2;
+                        }
+                        if ui.button("直接安全覆盖").clicked() {
+                            choice = 1;
+                        }
+                        if ui.button("另存为新文件").clicked() {
+                            choice = 3;
+                        }
+                    });
+                }
             });
 
         if choice == 1 {
@@ -891,7 +982,7 @@ impl ViewerApp {
         } else if choice == 3 {
             self.pending_overwrite_path = None;
             self.save_as_xlsx();
-        } else if !open {
+        } else if cancel || !open {
             self.pending_overwrite_path = None;
         }
     }

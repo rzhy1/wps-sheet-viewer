@@ -68,9 +68,10 @@ pub fn setup_cjk_font(ctx: &egui::Context) -> bool {
 
     for path in bold_candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk_bold".to_owned(), egui::FontData::from_owned(bytes).into());
+            fonts.font_data.insert(
+                "cjk_bold".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
             let mut bold_list = vec!["cjk_bold".to_owned()];
             if loaded_regular {
                 bold_list.push("cjk".to_owned());

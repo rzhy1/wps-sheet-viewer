@@ -214,7 +214,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
             _ if c == '$' || c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
                 while i < chars.len()
-                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '$' || chars[i] == '_' || chars[i] == '.')
+                    && (chars[i].is_ascii_alphanumeric()
+                        || chars[i] == '$'
+                        || chars[i] == '_'
+                        || chars[i] == '.')
                 {
                     i += 1;
                 }
@@ -465,7 +468,8 @@ impl<'a> Evaluator<'a> {
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
                 } else if let Some((r, c)) = parse_excel_coord(&name) {
-                    self.eval_cell(r, c).or_else(|_| Ok(self.raw_cell_to_fval(r, c)))
+                    self.eval_cell(r, c)
+                        .or_else(|_| Ok(self.raw_cell_to_fval(r, c)))
                 } else {
                     Err(())
                 }
@@ -480,7 +484,10 @@ impl<'a> Evaluator<'a> {
         {
             if let (Some((r0, c0)), Some((r1, c1))) = (parse_excel_coord(a), parse_excel_coord(b)) {
                 *p += 3;
-                return Ok(EvalArg::Range((r0.min(r1), c0.min(c1)), (r0.max(r1), c0.max(c1))));
+                return Ok(EvalArg::Range(
+                    (r0.min(r1), c0.min(c1)),
+                    (r0.max(r1), c0.max(c1)),
+                ));
             }
         }
         Ok(EvalArg::Val(self.parse_cmp(t, p)?))
@@ -783,8 +790,18 @@ pub fn recalculate_sheet(sheet: &mut SheetData) {
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) => (clean_float(*n), CellKind::Number),
-                FVal::Text(s) => (s.clone(), if s.is_empty() { CellKind::Empty } else { CellKind::Text }),
-                FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
+                FVal::Text(s) => (
+                    s.clone(),
+                    if s.is_empty() {
+                        CellKind::Empty
+                    } else {
+                        CellKind::Text
+                    },
+                ),
+                FVal::Bool(b) => (
+                    if *b { "TRUE" } else { "FALSE" }.to_string(),
+                    CellKind::Bool,
+                ),
                 FVal::Empty => ("0".to_string(), CellKind::Number),
                 FVal::Err(e) => ((*e).to_string(), CellKind::Error),
             };
@@ -792,6 +809,7 @@ pub fn recalculate_sheet(sheet: &mut SheetData) {
                 text,
                 kind,
                 style_idx,
+                date_serial: None,
             };
             sheet.col_count = sheet.col_count.max(c + 1);
         }

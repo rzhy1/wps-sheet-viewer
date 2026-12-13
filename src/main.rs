@@ -9,10 +9,10 @@ mod theme;
 use eframe::egui;
 use formula::recalculate_sheet;
 use grid::{draw_spreadsheet_grid, GridCommand};
-use loader::{load_spreadsheet, save_workbook_xlsx};
+use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
     CellKind, CellValue, FilterModalState, RibbonTab, SelectionStats, SheetData, SheetLayoutState,
-    SheetSnapshot, UndoAction, WorkbookData,
+    SheetSnapshot, SourceFormat, UndoAction, WorkbookData,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -245,14 +245,14 @@ impl ViewerApp {
     }
 
     pub fn trigger_save_current(&mut self) {
-        if self.workbook.is_none() {
-            return;
-        }
+        let Some(wb) = &self.workbook else { return };
         if let Some(p) = &self.current_path {
-            if p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
-            {
+            if wb.source_format == SourceFormat::Xlsx {
+                self.pending_overwrite_path = Some(p.clone());
+                return;
+            }
+            if wb.risk_info.requires_safe_save_as(wb.source_format) {
+                // 弹出安全检查窗口解释为何不能直接覆盖原文件，并引导安全另存为
                 self.pending_overwrite_path = Some(p.clone());
                 return;
             }
@@ -287,22 +287,11 @@ impl ViewerApp {
         let Some(wb) = &mut self.workbook else {
             return;
         };
-        if backup_first && path.exists() {
-            let mut bak = path.as_os_str().to_os_string();
-            bak.push(".bak");
-            if let Err(e) = std::fs::copy(path, PathBuf::from(bak)) {
-                self.error_msg = Some(format!("创建 .bak 备份失败: {e}"));
-                return;
-            }
-        }
-        match save_workbook_xlsx(wb, &self.sheet_layouts, path) {
+        match save_workbook_xlsx_safe(wb, &self.sheet_layouts, path, backup_first) {
             Ok(()) => {
                 self.is_dirty = false;
                 self.current_path = Some(path.to_path_buf());
-                if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) {
-                    wb.file_name = name;
-                }
-                self.status_toast = Some("已成功保存为 .xlsx 文件".to_string());
+                self.status_toast = Some("已通过临时文件校验并安全保存 .xlsx".to_string());
             }
             Err(e) => {
                 self.error_msg = Some(e);
@@ -324,25 +313,9 @@ impl ViewerApp {
             return;
         };
 
-        let result: Result<(), String> = (|| {
-            let mut file =
-                std::fs::File::create(&save_path).map_err(|e| format!("创建文件失败: {e}"))?;
-            use std::io::Write;
-            file.write_all(b"\xEF\xBB\xBF")
-                .map_err(|e| format!("写入失败: {e}"))?;
-            let mut wtr = csv::Writer::from_writer(file);
-            for row in &sheet.rows {
-                let fields: Vec<&str> = row.iter().map(|c| c.text.as_str()).collect();
-                wtr.write_record(&fields)
-                    .map_err(|e| format!("写入 CSV 行失败: {e}"))?;
-            }
-            wtr.flush().map_err(|e| format!("刷新写入失败: {e}"))?;
-            Ok(())
-        })();
-
-        match result {
+        match save_delimited_csv_safe(sheet, &save_path) {
             Ok(()) => {
-                self.status_toast = Some("已导出 CSV（UTF-8 BOM）".to_string());
+                self.status_toast = Some("已安全导出 CSV（UTF-8 BOM）".to_string());
             }
             Err(e) => {
                 self.error_msg = Some(e);
@@ -397,7 +370,11 @@ impl ViewerApp {
         self.formula_bar_text = formula.unwrap_or(val);
     }
 
-    pub fn resolve_cell_value(&self, r: usize, c: usize) -> (String, Option<String>, Option<CellKind>) {
+    pub fn resolve_cell_value(
+        &self,
+        r: usize,
+        c: usize,
+    ) -> (String, Option<String>, Option<CellKind>) {
         let Some(wb) = &self.workbook else {
             return (String::new(), None, None);
         };
@@ -617,7 +594,8 @@ impl ViewerApp {
             }
             UndoAction::SheetState { before, after } => {
                 self.restore_sheet_snapshot(before.clone());
-                self.redo_stack.push(UndoAction::SheetState { before, after });
+                self.redo_stack
+                    .push(UndoAction::SheetState { before, after });
                 self.status_toast = Some("已撤销操作".to_string());
             }
         }
@@ -674,7 +652,8 @@ impl ViewerApp {
             }
             UndoAction::SheetState { before, after } => {
                 self.restore_sheet_snapshot(after.clone());
-                self.undo_stack.push(UndoAction::SheetState { before, after });
+                self.undo_stack
+                    .push(UndoAction::SheetState { before, after });
                 self.status_toast = Some("已重做操作".to_string());
             }
         }
@@ -718,8 +697,10 @@ impl ViewerApp {
 
                 let is_formula = input.trim_start().starts_with('=');
                 if is_formula {
-                    sheet.formulas.insert((tr, tc), input.trim().to_string());
-                    sheet.set_cell_text_preserve_style(tr, tc, String::new());
+                    let f = input.trim().to_string();
+                    sheet.formulas.insert((tr, tc), f.clone());
+                    // 先保留公式原文作为待计算展示，若引擎支持则立即替换为求值结果
+                    sheet.set_cell_text_preserve_style(tr, tc, f);
                 } else {
                     sheet.formulas.remove(&(tr, tc));
                     sheet.set_cell_text_preserve_style(tr, tc, input);
@@ -1452,7 +1433,10 @@ fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> Opti
     }
     // 只有字节位置一致时可直接切片替换；兼容常规 ASCII/中文等长大小写替换
     if let Some(pos) = lower_text.find(&lower_needle) {
-        if pos + needle.len() <= text.len() && text.is_char_boundary(pos) && text.is_char_boundary(pos + needle.len()) {
+        if pos + needle.len() <= text.len()
+            && text.is_char_boundary(pos)
+            && text.is_char_boundary(pos + needle.len())
+        {
             let mut out = String::with_capacity(text.len() + replacement.len());
             out.push_str(&text[..pos]);
             out.push_str(replacement);
@@ -1513,6 +1497,30 @@ impl eframe::App for ViewerApp {
                         });
                     if dismiss {
                         self.error_msg = None;
+                    }
+                }
+
+                if let Some(wb) = &self.workbook {
+                    let warnings = wb.risk_info.loss_warnings(wb.source_format);
+                    if !warnings.is_empty() || !wb.risk_info.notes.is_empty() {
+                        let summary = if !warnings.is_empty() {
+                            format!(
+                                "兼容性提示：检测到 {} 项暂不支持无损写回的元素（如宏/图表/批注/条件格式等），保存时将自动引导安全另存为。",
+                                warnings.len()
+                            )
+                        } else {
+                            wb.risk_info.notes.join(" | ")
+                        };
+                        egui::Frame::default()
+                            .fill(egui::Color32::from_rgb(255, 250, 232))
+                            .inner_margin(egui::Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(summary)
+                                        .color(egui::Color32::from_rgb(128, 92, 18))
+                                        .size(11.5),
+                                );
+                            });
                     }
                 }
 

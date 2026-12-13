@@ -4,7 +4,129 @@ use crate::theme::{
 };
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum SourceFormat {
+    #[default]
+    Unknown,
+    Xlsx,
+    Xlsm,
+    EtOoxml,
+    EtOle2,
+    Xls,
+    Xlsb,
+    Ods,
+    Csv,
+    Tsv,
+}
+
+impl SourceFormat {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            SourceFormat::Unknown => "未知",
+            SourceFormat::Xlsx => "XLSX",
+            SourceFormat::Xlsm => "XLSM(含宏)",
+            SourceFormat::EtOoxml => "WPS ET(OOXML)",
+            SourceFormat::EtOle2 => "WPS ET(OLE2)",
+            SourceFormat::Xls => "XLS(97-2003)",
+            SourceFormat::Xlsb => "XLSB",
+            SourceFormat::Ods => "ODS",
+            SourceFormat::Csv => "CSV",
+            SourceFormat::Tsv => "TSV",
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct WorkbookRiskInfo {
+    pub has_macros: bool,
+    pub has_charts: bool,
+    pub has_drawings_or_images: bool,
+    pub has_comments: bool,
+    pub has_pivot_tables: bool,
+    pub has_conditional_formatting: bool,
+    pub has_data_validations: bool,
+    pub has_external_links: bool,
+    pub defined_names_count: usize,
+    pub hidden_sheets_count: usize,
+    pub notes: Vec<String>,
+}
+
+impl WorkbookRiskInfo {
+    /// 检测是否存在“重建写回 .xlsx 时无法无损保留”的原文件高级元素或专有格式
+    pub fn loss_warnings(&self, source_format: SourceFormat) -> Vec<String> {
+        let mut list = Vec::new();
+        match source_format {
+            SourceFormat::Xlsm => {
+                list.push(
+                    "原文件为 .xlsm（包含 VBA 宏），覆盖或导出为 .xlsx 将移除所有宏代码。"
+                        .to_string(),
+                );
+            }
+            SourceFormat::EtOoxml | SourceFormat::EtOle2 => {
+                list.push(
+                    "原文件为 WPS 专有 .et/.ett 格式，不允许直接覆盖原文件，请安全另存为 .xlsx。"
+                        .to_string(),
+                );
+            }
+            SourceFormat::Xls | SourceFormat::Xlsb | SourceFormat::Ods => {
+                list.push(format!(
+                    "原文件为 {} 格式，必须通过安全的“另存为 .xlsx”输出，不修改原文件。",
+                    source_format.display_name()
+                ));
+            }
+            _ => {}
+        }
+        if self.has_macros && source_format != SourceFormat::Xlsm {
+            list.push("检测到 VBA 宏工程 (vbaProject.bin)，写回 .xlsx 时无法保留宏。".to_string());
+        }
+        if self.has_charts {
+            list.push("检测到图表 (xl/charts)，当前保存会丢失图表对象。".to_string());
+        }
+        if self.has_drawings_or_images {
+            list.push(
+                "检测到图片/绘图形状 (xl/drawings 或 xl/media)，当前保存会丢失图片与图形。"
+                    .to_string(),
+            );
+        }
+        if self.has_pivot_tables {
+            list.push("检测到数据透视表 (xl/pivotTables)，当前保存会丢失透视表定义。".to_string());
+        }
+        if self.has_comments {
+            list.push("检测到批注/注释 (xl/comments)，当前保存会丢失批注内容。".to_string());
+        }
+        if self.has_conditional_formatting {
+            list.push("检测到条件格式规则，当前保存会丢失条件格式。".to_string());
+        }
+        if self.has_data_validations {
+            list.push("检测到数据验证（下拉框/有效性规则），当前保存会丢失验证规则。".to_string());
+        }
+        if self.has_external_links {
+            list.push("检测到外部工作簿链接，当前保存不会保留外部链接元数据。".to_string());
+        }
+        if self.defined_names_count > 0 {
+            list.push(format!(
+                "检测到 {} 个命名区域 (definedNames)，当前保存不会写回名称管理器定义。",
+                self.defined_names_count
+            ));
+        }
+        list
+    }
+
+    pub fn requires_safe_save_as(&self, source_format: SourceFormat) -> bool {
+        !matches!(source_format, SourceFormat::Xlsx)
+            || self.has_macros
+            || self.has_charts
+            || self.has_drawings_or_images
+            || self.has_pivot_tables
+            || self.has_comments
+            || self.has_conditional_formatting
+            || self.has_data_validations
+            || self.has_external_links
+            || self.defined_names_count > 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum CellKind {
     #[default]
     Empty,
@@ -15,7 +137,7 @@ pub enum CellKind {
     Error,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum BorderStyle {
     #[default]
     None,
@@ -27,13 +149,13 @@ pub enum BorderStyle {
     Double,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct BorderEdge {
     pub style: BorderStyle,
     pub color: Option<[u8; 3]>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum HAlign {
     #[default]
     General,
@@ -42,7 +164,7 @@ pub enum HAlign {
     Right,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum VAlign {
     Top,
     #[default]
@@ -50,7 +172,7 @@ pub enum VAlign {
     Bottom,
 }
 
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default, Debug)]
 pub struct CellStyle {
     pub bold: bool,
     pub italic: bool,
@@ -64,19 +186,25 @@ pub struct CellStyle {
     pub h_align: HAlign,
     pub v_align: VAlign,
     pub wrap_text: bool,
+    pub num_fmt: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct CellValue {
     pub text: String,
     pub kind: CellKind,
     /// 指向 SheetData::styles 的索引；0 代表默认无特殊样式
     pub style_idx: u32,
+    /// 当单元格为 Excel 日期/时间时保留原始序列值，确保写回 .xlsx 时维持真实日期类型
+    pub date_serial: Option<f64>,
 }
 
 impl CellValue {
     pub fn is_trivially_empty(&self) -> bool {
-        self.kind == CellKind::Empty && self.text.is_empty() && self.style_idx == 0
+        self.kind == CellKind::Empty
+            && self.text.is_empty()
+            && self.style_idx == 0
+            && self.date_serial.is_none()
     }
 
     pub fn infer_from_text(text: String) -> Self {
@@ -96,6 +224,7 @@ impl CellValue {
             text,
             kind,
             style_idx: 0,
+            date_serial: None,
         }
     }
 }
@@ -111,6 +240,7 @@ pub struct MergeRange {
 #[derive(Clone)]
 pub struct SheetData {
     pub name: String,
+    pub hidden: bool,
     pub rows: Vec<Vec<CellValue>>,
     pub formulas: HashMap<(usize, usize), String>,
     pub merges: Vec<MergeRange>,
@@ -125,6 +255,7 @@ impl Default for SheetData {
     fn default() -> Self {
         Self {
             name: String::new(),
+            hidden: false,
             rows: Vec::new(),
             formulas: HashMap::new(),
             merges: Vec::new(),
@@ -169,7 +300,6 @@ impl SheetData {
         self.col_count = self.col_count.max(c + 1);
     }
 
-    /// 删除/插入行时同步修正合并区和公式坐标
     pub fn insert_row_at(&mut self, at: usize) {
         if at <= self.rows.len() {
             self.rows.insert(at, Vec::new());
@@ -177,7 +307,8 @@ impl SheetData {
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
             let nr = if r >= at { r + 1 } else { r };
-            self.formulas.insert((nr, c), shift_formula_refs(&f, Some((at, 1)), None));
+            self.formulas
+                .insert((nr, c), shift_formula_refs(&f, Some((at, 1)), None));
         }
         for m in &mut self.merges {
             if m.r0 >= at {
@@ -200,7 +331,8 @@ impl SheetData {
                 continue;
             }
             let nr = if r > at { r - 1 } else { r };
-            self.formulas.insert((nr, c), shift_formula_refs(&f, Some((at, -1)), None));
+            self.formulas
+                .insert((nr, c), shift_formula_refs(&f, Some((at, -1)), None));
         }
         self.merges.retain_mut(|m| {
             if m.r0 == at && m.r1 == at {
@@ -227,7 +359,8 @@ impl SheetData {
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
             let nc = if c >= at { c + 1 } else { c };
-            self.formulas.insert((r, nc), shift_formula_refs(&f, None, Some((at, 1))));
+            self.formulas
+                .insert((r, nc), shift_formula_refs(&f, None, Some((at, 1))));
         }
         for m in &mut self.merges {
             if m.c0 >= at {
@@ -253,7 +386,8 @@ impl SheetData {
                 continue;
             }
             let nc = if c > at { c - 1 } else { c };
-            self.formulas.insert((r, nc), shift_formula_refs(&f, None, Some((at, -1))));
+            self.formulas
+                .insert((r, nc), shift_formula_refs(&f, None, Some((at, -1))));
         }
         self.merges.retain_mut(|m| {
             if m.c0 == at && m.c1 == at {
@@ -271,7 +405,6 @@ impl SheetData {
     }
 }
 
-/// 在插入/删除行列时轻量偏移公式中的 A1 引用（跳过引号内文本）
 fn shift_formula_refs(
     formula: &str,
     row_shift: Option<(usize, isize)>,
@@ -296,8 +429,8 @@ fn shift_formula_refs(
             continue;
         }
 
-        // 尝试匹配 [$]?[A-Za-z]{1,3}[$]?[0-9]{1,7}
-        let prev_is_ident = i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let prev_is_ident =
+            i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
             let start = i;
             let mut j = i;
@@ -321,7 +454,9 @@ fn shift_formula_refs(
             let row_end = j;
 
             let next_is_fn_or_ident = j < bytes.len()
-                && ((bytes[j] as char) == '(' || (bytes[j] as char).is_ascii_alphanumeric() || bytes[j] == b'_');
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
 
             if !next_is_fn_or_ident
                 && col_end > col_start
@@ -333,7 +468,10 @@ fn shift_formula_refs(
                     let mut col_idx = 0usize;
                     let mut valid = true;
                     for b in col_str.bytes() {
-                        if let Some(next) = col_idx.checked_mul(26).and_then(|v| v.checked_add((b - b'A') as usize + 1)) {
+                        if let Some(next) = col_idx
+                            .checked_mul(26)
+                            .and_then(|v| v.checked_add((b - b'A') as usize + 1))
+                        {
                             col_idx = next;
                         } else {
                             valid = false;
@@ -384,6 +522,8 @@ fn shift_formula_refs(
 #[derive(Clone, Default)]
 pub struct WorkbookData {
     pub file_name: String,
+    pub source_format: SourceFormat,
+    pub risk_info: WorkbookRiskInfo,
     pub sheets: Vec<SheetData>,
 }
 
@@ -415,6 +555,105 @@ impl NumFormatMode {
             NumFormatMode::Percent => format!("{:.2}%", v * 100.0),
         }
     }
+}
+
+/// 综合列级临时格式与原表自带的 numFmt，格式化展示数字（百分比/货币/千分位等）
+pub fn format_cell_display(
+    cell: &CellValue,
+    style: &CellStyle,
+    col_override: NumFormatMode,
+) -> String {
+    if col_override != NumFormatMode::Auto {
+        return col_override.format_cell(cell);
+    }
+    if cell.kind != CellKind::Number {
+        return cell.text.clone();
+    }
+    let Some(raw_fmt) = &style.num_fmt else {
+        return cell.text.clone();
+    };
+    let Ok(v) = cell.text.parse::<f64>() else {
+        return cell.text.clone();
+    };
+
+    // 取正数分支格式串（分号分隔正/负/零/文本）
+    let pos_fmt = raw_fmt.split(';').next().unwrap_or(raw_fmt);
+    let cleaned = strip_bracket_tokens(pos_fmt);
+
+    if cleaned.contains('%') {
+        let dec = count_decimal_places(&cleaned);
+        return format!("{:.*}%", dec, v * 100.0);
+    }
+
+    let currency_prefix = if cleaned.contains('¥') || cleaned.contains('￥') {
+        "¥"
+    } else if cleaned.contains('$') {
+        "$"
+    } else if cleaned.contains('€') {
+        "€"
+    } else if cleaned.contains('£') {
+        "£"
+    } else {
+        ""
+    };
+
+    let has_comma = cleaned.contains(',');
+    let dec = count_decimal_places(&cleaned);
+
+    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") {
+        let num_s = format!("{:.*}", dec, v.abs());
+        let formatted = if has_comma {
+            format_with_commas(&num_s)
+        } else {
+            num_s
+        };
+        return if v < 0.0 {
+            format!("-{currency_prefix}{formatted}")
+        } else {
+            format!("{currency_prefix}{formatted}")
+        };
+    }
+
+    cell.text.clone()
+}
+
+fn strip_bracket_tokens(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut in_bracket = false;
+    let mut in_quote = false;
+    for ch in fmt.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            out.push(ch);
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_bracket {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_decimal_places(fmt: &str) -> usize {
+    let Some((_, after_dot)) = fmt.split_once('.') else {
+        return 0;
+    };
+    after_dot
+        .chars()
+        .take_while(|c| *c == '0' || *c == '#')
+        .count()
+        .min(6)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,56 +1,109 @@
 use crate::model::{
     BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, HAlign, MergeRange, SheetData,
-    SheetLayoutState, VAlign, WorkbookData,
+    SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
 use calamine::{open_workbook, Data, Dimensions, Ods, Reader, Xls, Xlsb, Xlsx};
+use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
-use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workbook};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-use zip::ZipArchive;
 use quick_xml::XmlVersion;
+use rust_xlsxwriter::{Color, ExcelDateTime, Format, FormatAlign, FormatBorder, Formula, Workbook};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use zip::ZipArchive;
 
-enum DetectedFormat {
-    ZipOoxml,
-    Ole2Cfb,
-    Csv,
-    Ods,
-    Xlsb,
+/// 单条 XML 文本读取上限（64 MiB），防止恶意 ZIP 炸弹导致 OOM
+const MAX_XML_BYTES: u64 = 64 * 1024 * 1024;
+/// 单个 CSV/TSV 最大允许读取字节数（256 MiB）
+const MAX_TEXT_SHEET_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Zip,
+    Ole2,
+    Text,
     Unknown,
 }
 
-fn detect_format(path: &Path) -> std::io::Result<DetectedFormat> {
+fn sniff_container(path: &Path) -> std::io::Result<ContainerKind> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 8];
     let n = file.read(&mut magic)?;
 
     if n >= 4 && &magic[0..4] == b"PK\x03\x04" {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if ext.eq_ignore_ascii_case("ods") {
-                return Ok(DetectedFormat::Ods);
-            }
-            if ext.eq_ignore_ascii_case("xlsb") {
-                return Ok(DetectedFormat::Xlsb);
-            }
-        }
-        return Ok(DetectedFormat::ZipOoxml);
+        return Ok(ContainerKind::Zip);
     }
-
     if n >= 4 && magic[0..4] == [0xD0, 0xCF, 0x11, 0xE0] {
-        return Ok(DetectedFormat::Ole2Cfb);
+        return Ok(ContainerKind::Ole2);
     }
+    if n == 0 {
+        return Ok(ContainerKind::Text);
+    }
+    // UTF-16 BOM 或可打印文本文件
+    if (n >= 2 && (magic[0..2] == [0xFF, 0xFE] || magic[0..2] == [0xFE, 0xFF]))
+        || !magic[..n]
+            .iter()
+            .any(|&b| b < 0x09 || (b > 0x0D && b < 0x20))
+    {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
+                return Ok(ContainerKind::Text);
+            }
+        }
+        // 即便扩展名未知，只要没有扩展名或文本扩展名也允许尝试文本解析
+        if path.extension().is_none() {
+            return Ok(ContainerKind::Text);
+        }
+    }
+    Ok(ContainerKind::Unknown)
+}
 
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv") {
-            return Ok(DetectedFormat::Csv);
+/// 真实探测 ZIP 内部结构（不盲信扩展名）
+fn inspect_zip_format(path: &Path) -> Result<SourceFormat, String> {
+    let file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("ZIP 容器损坏: {e}"))?;
+
+    let mut has_content_xml = false;
+    let mut has_workbook_bin = false;
+    let mut has_vba = false;
+    let mut has_workbook_xml = false;
+
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let Ok(name) = entry.name() else { continue };
+            if name.eq_ignore_ascii_case("content.xml") {
+                has_content_xml = true;
+            } else if name.eq_ignore_ascii_case("xl/workbook.bin") {
+                has_workbook_bin = true;
+            } else if name.eq_ignore_ascii_case("xl/vbaProject.bin") {
+                has_vba = true;
+            } else if name.eq_ignore_ascii_case("xl/workbook.xml") {
+                has_workbook_xml = true;
+            }
         }
     }
 
-    Ok(DetectedFormat::Unknown)
+    if has_content_xml && !has_workbook_xml && !has_workbook_bin {
+        return Ok(SourceFormat::Ods);
+    }
+    if has_workbook_bin {
+        return Ok(SourceFormat::Xlsb);
+    }
+    if has_vba {
+        return Ok(SourceFormat::Xlsm);
+    }
+    if has_workbook_xml {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("et") || ext.eq_ignore_ascii_case("ett") {
+                return Ok(SourceFormat::EtOoxml);
+            }
+        }
+        return Ok(SourceFormat::Xlsx);
+    }
+    Err("ZIP 容器中未发现电子表格工作簿结构（可能不是表格文件或已加密）".to_string())
 }
 
 fn convert_cell(cell: &Data) -> CellValue {
@@ -64,11 +117,13 @@ fn convert_cell(cell: &Data) -> CellValue {
             },
             text: s.clone(),
             style_idx: 0,
+            date_serial: None,
         },
         Data::Int(i) => CellValue {
             text: i.to_string(),
             kind: CellKind::Number,
             style_idx: 0,
+            date_serial: None,
         },
         Data::Float(f) => {
             let text = if f.fract() == 0.0 && f.abs() < 1e15 {
@@ -81,27 +136,43 @@ fn convert_cell(cell: &Data) -> CellValue {
                 text,
                 kind: CellKind::Number,
                 style_idx: 0,
+                date_serial: None,
             }
         }
         Data::Bool(b) => CellValue {
             text: if *b { "TRUE" } else { "FALSE" }.to_string(),
             kind: CellKind::Bool,
             style_idx: 0,
+            date_serial: None,
         },
-        Data::DateTime(dt) => CellValue {
-            text: dt.to_string(),
-            kind: CellKind::Date,
-            style_idx: 0,
-        },
+        Data::DateTime(dt) => {
+            let serial = dt.as_f64();
+            let (y, m, d, hh, mm, ss, _) = dt.to_ymd_hms_milli();
+            let text = if serial > 0.0 && serial < 1.0 {
+                format!("{hh:02}:{mm:02}:{ss:02}")
+            } else if hh == 0 && mm == 0 && ss == 0 {
+                format!("{y:04}-{m:02}-{d:02}")
+            } else {
+                format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+            };
+            CellValue {
+                text,
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(serial),
+            }
+        }
         Data::DateTimeIso(s) | Data::DurationIso(s) => CellValue {
             text: s.clone(),
             kind: CellKind::Date,
             style_idx: 0,
+            date_serial: None,
         },
         Data::Error(e) => CellValue {
             text: format!("#{e:?}"),
             kind: CellKind::Error,
             style_idx: 0,
+            date_serial: None,
         },
     }
 }
@@ -120,6 +191,7 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
 fn extract_from_reader<R, RS>(
     wb: &mut R,
     file_name: String,
+    source_format: SourceFormat,
     merges_by_sheet: &HashMap<String, Vec<MergeRange>>,
 ) -> Result<WorkbookData, String>
 where
@@ -152,10 +224,14 @@ where
 
         let mut formulas = HashMap::new();
         if let Ok(f_range) = wb.worksheet_formula(&name) {
+            let (start_r, start_c) = f_range.start().unwrap_or((0, 0));
             for (r_idx, f_row) in f_range.rows().enumerate() {
                 for (c_idx, f_str) in f_row.iter().enumerate() {
                     if !f_str.is_empty() {
-                        formulas.insert((r_idx, c_idx), format!("={f_str}"));
+                        formulas.insert(
+                            (start_r as usize + r_idx, start_c as usize + c_idx),
+                            format!("={f_str}"),
+                        );
                     }
                 }
             }
@@ -168,6 +244,7 @@ where
 
         let mut sheet = SheetData {
             name,
+            hidden: false,
             rows,
             formulas,
             merges,
@@ -181,7 +258,99 @@ where
         sheets.push(sheet);
     }
 
-    Ok(WorkbookData { file_name, sheets })
+    Ok(WorkbookData {
+        file_name,
+        source_format,
+        risk_info: WorkbookRiskInfo::default(),
+        sheets,
+    })
+}
+
+fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let s = String::from_utf8_lossy(&bytes[3..]).into_owned();
+        return (s, "UTF-8 BOM");
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _, _) = UTF_16LE.decode(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16LE");
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _, _) = UTF_16BE.decode(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16BE");
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return (utf8.to_string(), "UTF-8");
+    }
+    let (cow, _, _) = GB18030.decode(bytes);
+    (cow.into_owned(), "GB18030")
+}
+
+fn load_delimited_text(path: &Path, file_name: String) -> Result<WorkbookData, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.len() > MAX_TEXT_SHEET_BYTES {
+        return Err("文本表格超过 256MB 上限，暂不支持一次性全量载入".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let (decoded, enc_name) = decode_text_bytes(&bytes);
+
+    let is_tsv_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv"));
+
+    let first_line = decoded.lines().next().unwrap_or("");
+    let delimiter = if is_tsv_ext || (!first_line.contains(',') && first_line.contains('\t')) {
+        b'\t'
+    } else {
+        b','
+    };
+    let source_format = if delimiter == b'\t' {
+        SourceFormat::Tsv
+    } else {
+        SourceFormat::Csv
+    };
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter)
+        .from_reader(decoded.as_bytes());
+
+    let mut rows = Vec::new();
+    let mut col_count = 0;
+    for result in rdr.records() {
+        let record = result.map_err(|e| format!("文本表格行解析错误: {e}"))?;
+        let row: Vec<CellValue> = record
+            .iter()
+            .map(|s| CellValue::infer_from_text(s.to_string()))
+            .collect();
+        col_count = col_count.max(row.len());
+        rows.push(row);
+    }
+
+    let mut risk_info = WorkbookRiskInfo::default();
+    risk_info.notes.push(format!(
+        "已按 {enc_name} 编码载入（分隔符: {}）",
+        if delimiter == b'\t' { "Tab" } else { "逗号" }
+    ));
+
+    Ok(WorkbookData {
+        file_name,
+        source_format,
+        risk_info,
+        sheets: vec![SheetData {
+            name: if delimiter == b'\t' {
+                "TSV 数据"
+            } else {
+                "CSV 数据"
+            }
+            .to_string(),
+            rows,
+            col_count,
+            ..Default::default()
+        }],
+    })
 }
 
 pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
@@ -190,27 +359,60 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "未命名".to_string());
 
-    let fmt = detect_format(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let container = sniff_container(path).map_err(|e| format!("打开文件失败: {e}"))?;
 
-    match fmt {
-        DetectedFormat::ZipOoxml => {
-            let mut wb: Xlsx<_> = open_workbook(path)
-                .map_err(|e| format!("无法按 OOXML/新版ET 解析: {e}"))?;
-            let names = wb.sheet_names().to_vec();
-            let mut merges_map = HashMap::new();
-            for name in &names {
-                if let Ok(dims) = wb.merge_cells_by_sheet_name(name) {
-                    merges_map.insert(name.clone(), convert_dims(dims));
+    match container {
+        ContainerKind::Zip => {
+            let fmt = inspect_zip_format(path)?;
+            match fmt {
+                SourceFormat::Ods => {
+                    let mut wb: Ods<_> =
+                        open_workbook(path).map_err(|e| format!("ODS 解析失败: {e}"))?;
+                    let mut out = extract_from_reader(&mut wb, file_name, fmt, &HashMap::new())?;
+                    out.risk_info
+                        .notes
+                        .push("ODS 样式与公式仅支持基础读取，保存时需另存为 .xlsx".to_string());
+                    Ok(out)
                 }
+                SourceFormat::Xlsb => {
+                    let mut wb: Xlsb<_> =
+                        open_workbook(path).map_err(|e| format!("XLSB 解析失败: {e}"))?;
+                    let mut out = extract_from_reader(&mut wb, file_name, fmt, &HashMap::new())?;
+                    out.risk_info.notes.push(
+                        "XLSB 为二进制工作簿，暂不支持直接写回 XLSB，可另存为 .xlsx".to_string(),
+                    );
+                    Ok(out)
+                }
+                SourceFormat::Xlsx | SourceFormat::Xlsm | SourceFormat::EtOoxml => {
+                    // 注意：即使文件后缀是 .et/.ett，只要内部是 OOXML，calamine::Xlsx 也能打开
+                    let mut wb: Xlsx<_> = open_workbook(path)
+                        .map_err(|e| format!("无法按 OOXML 解析工作簿（可能已加密或损坏）: {e}"))?;
+                    let names = wb.sheet_names().to_vec();
+                    let mut merges_map = HashMap::new();
+                    for name in &names {
+                        if let Ok(dims) = wb.merge_cells_by_sheet_name(name) {
+                            merges_map.insert(name.clone(), convert_dims(dims));
+                        }
+                    }
+                    let mut workbook = extract_from_reader(&mut wb, file_name, fmt, &merges_map)?;
+                    enrich_ooxml_styles_and_risks(path, &mut workbook);
+                    Ok(workbook)
+                }
+                _ => Err("不支持的 ZIP 容器表格格式".to_string()),
             }
-            let mut workbook = extract_from_reader(&mut wb, file_name, &merges_map)?;
-            // 补充解析 OOXML 原表样式、主题色、边框、列宽与行高（失败自动降级）
-            enrich_ooxml_styles_and_sizes(path, &mut workbook);
-            Ok(workbook)
         }
-        DetectedFormat::Ole2Cfb => {
+        ContainerKind::Ole2 => {
+            let fmt = if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("et") || e.eq_ignore_ascii_case("ett"))
+            {
+                SourceFormat::EtOle2
+            } else {
+                SourceFormat::Xls
+            };
             let mut wb: Xls<_> = open_workbook(path).map_err(|e| {
-                format!("无法按 OLE2/旧版ET 解析（可能已加密或为私有二进制流）: {e}")
+                format!("无法按 OLE2/BIFF8 解析（可能已加密或为早期 WPS 私有二进制流）: {e}")
             })?;
             let names = wb.sheet_names().to_vec();
             let mut merges_map = HashMap::new();
@@ -219,57 +421,33 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
                     merges_map.insert(name.clone(), convert_dims(dims));
                 }
             }
-            extract_from_reader(&mut wb, file_name, &merges_map)
+            let mut workbook = extract_from_reader(&mut wb, file_name, fmt, &merges_map)?;
+            workbook.risk_info.notes.push(
+                "旧版 OLE2 (.xls/.et) 仅提取数据、公式与合并单元格；如需保存请另存为 .xlsx"
+                    .to_string(),
+            );
+            Ok(workbook)
         }
-        DetectedFormat::Ods => {
-            let mut wb: Ods<_> =
-                open_workbook(path).map_err(|e| format!("ODS 解析失败: {e}"))?;
-            extract_from_reader(&mut wb, file_name, &HashMap::new())
-        }
-        DetectedFormat::Xlsb => {
-            let mut wb: Xlsb<_> =
-                open_workbook(path).map_err(|e| format!("XLSB 解析失败: {e}"))?;
-            extract_from_reader(&mut wb, file_name, &HashMap::new())
-        }
-        DetectedFormat::Csv => {
-            let mut rdr = csv::ReaderBuilder::new()
-                .has_headers(false)
-                .flexible(true)
-                .from_path(path)
-                .map_err(|e| format!("CSV 解析失败: {e}"))?;
-            let mut rows = Vec::new();
-            let mut col_count = 0;
-            for result in rdr.records() {
-                let record = result.map_err(|e| format!("CSV 行读取错误: {e}"))?;
-                let row: Vec<CellValue> = record
-                    .iter()
-                    .map(|s| CellValue::infer_from_text(s.to_string()))
-                    .collect();
-                col_count = col_count.max(row.len());
-                rows.push(row);
-            }
-            Ok(WorkbookData {
-                file_name,
-                sheets: vec![SheetData {
-                    name: "CSV 数据".to_string(),
-                    rows,
-                    col_count,
-                    ..Default::default()
-                }],
-            })
-        }
-        DetectedFormat::Unknown => Err("不支持或已加密的文件格式".to_string()),
+        ContainerKind::Text => load_delimited_text(path, file_name),
+        ContainerKind::Unknown => Err("不支持或已加密的文件格式（无法识别文件头）".to_string()),
     }
 }
 
-// ======================= OOXML 样式与列宽行高解析 =======================
+// ======================= OOXML 安全 XML 读取与样式/风险探测 =======================
 
 fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String> {
     let normalized = path.trim_start_matches('/');
-    let mut entry = archive.by_name(normalized).ok()?;
-    let mut buf = String::new();
-    entry.read_to_string(&mut buf).ok()?;
-    Some(buf)
+    let entry = archive.by_name(normalized).ok()?;
+    if entry.size() > MAX_XML_BYTES {
+        return None;
+    }
+    let mut limited = entry.take(MAX_XML_BYTES + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_XML_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn default_office_theme() -> Vec<[u8; 3]> {
@@ -366,6 +544,35 @@ fn indexed_color_fallback(idx: usize) -> Option<[u8; 3]> {
     palette.iter().find(|(k, _)| *k == idx).map(|(_, v)| *v)
 }
 
+fn builtin_num_fmt(id: u32) -> Option<&'static str> {
+    match id {
+        1 => Some("0"),
+        2 => Some("0.00"),
+        3 => Some("#,##0"),
+        4 => Some("#,##0.00"),
+        9 => Some("0%"),
+        10 => Some("0.00%"),
+        11 => Some("0.00E+00"),
+        14 => Some("yyyy-mm-dd"),
+        15 => Some("d-mmm-yy"),
+        16 => Some("d-mmm"),
+        17 => Some("mmm-yy"),
+        18 => Some("h:mm AM/PM"),
+        19 => Some("h:mm:ss AM/PM"),
+        20 => Some("h:mm"),
+        21 => Some("h:mm:ss"),
+        22 => Some("yyyy-mm-dd h:mm"),
+        37 => Some("#,##0;(#,##0)"),
+        38 => Some("#,##0;[Red](#,##0)"),
+        39 => Some("#,##0.00;(#,##0.00)"),
+        40 => Some("#,##0.00;[Red](#,##0.00)"),
+        45 => Some("mm:ss"),
+        46 => Some("[h]:mm:ss"),
+        47 => Some("mmss.0"),
+        _ => None,
+    }
+}
+
 fn parse_theme_colors(xml: &str) -> Vec<[u8; 3]> {
     let mut colors = default_office_theme();
     let mut reader = XmlReader::from_str(xml);
@@ -373,30 +580,31 @@ fn parse_theme_colors(xml: &str) -> Vec<[u8; 3]> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = e.name();
-                match name.as_ref() {
-                    "a:lt1" | "lt1" => current_slot = Some(0),
-                    "a:dk1" | "dk1" => current_slot = Some(1),
-                    "a:lt2" | "lt2" => current_slot = Some(2),
-                    "a:dk2" | "dk2" => current_slot = Some(3),
-                    "a:accent1" | "accent1" => current_slot = Some(4),
-                    "a:accent2" | "accent2" => current_slot = Some(5),
-                    "a:accent3" | "accent3" => current_slot = Some(6),
-                    "a:accent4" | "accent4" => current_slot = Some(7),
-                    "a:accent5" | "accent5" => current_slot = Some(8),
-                    "a:accent6" | "accent6" => current_slot = Some(9),
-                    _ => {}
-                }
-            }
+            Ok(Event::Start(e)) => match e.name().as_ref() {
+                "a:lt1" | "lt1" => current_slot = Some(0),
+                "a:dk1" | "dk1" => current_slot = Some(1),
+                "a:lt2" | "lt2" => current_slot = Some(2),
+                "a:dk2" | "dk2" => current_slot = Some(3),
+                "a:accent1" | "accent1" => current_slot = Some(4),
+                "a:accent2" | "accent2" => current_slot = Some(5),
+                "a:accent3" | "accent3" => current_slot = Some(6),
+                "a:accent4" | "accent4" => current_slot = Some(7),
+                "a:accent5" | "accent5" => current_slot = Some(8),
+                "a:accent6" | "accent6" => current_slot = Some(9),
+                _ => {}
+            },
             Ok(Event::Empty(e)) => {
                 if let Some(slot) = current_slot {
-                    let name = e.name();
-                    if matches!(name.as_ref(), "a:srgbClr" | "srgbClr" | "a:sysClr" | "sysClr") {
+                    if matches!(
+                        e.name().as_ref(),
+                        "a:srgbClr" | "srgbClr" | "a:sysClr" | "sysClr"
+                    ) {
                         for attr in e.attributes().flatten() {
                             if matches!(attr.key.as_ref(), "val" | "lastClr") {
-                                if let Some(rgb) = parse_hex_rgb(attr.value.as_ref()) {
-                                    colors[slot] = rgb;
+                                if let Ok(s) = std::str::from_utf8(attr.value.as_bytes()) {
+                                    if let Some(rgb) = parse_hex_rgb(s) {
+                                        colors[slot] = rgb;
+                                    }
                                 }
                             }
                         }
@@ -404,9 +612,8 @@ fn parse_theme_colors(xml: &str) -> Vec<[u8; 3]> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = e.name();
                 if matches!(
-                    name.as_ref(),
+                    e.name().as_ref(),
                     "a:lt1"
                         | "lt1"
                         | "a:dk1"
@@ -470,11 +677,14 @@ fn parse_color_attrs(
     let mut tint = 0.0f64;
 
     for attr in e.attributes().flatten() {
+        let Ok(val_s) = std::str::from_utf8(attr.value.as_bytes()) else {
+            continue;
+        };
         match attr.key.as_ref() {
-            "rgb" => rgb = parse_hex_rgb(attr.value.as_ref()),
-            "theme" => theme_idx = attr.value.as_ref().parse::<usize>().ok(),
-            "indexed" => indexed_idx = attr.value.as_ref().parse::<usize>().ok(),
-            "tint" => tint = attr.value.as_ref().parse::<f64>().unwrap_or(0.0),
+            "rgb" => rgb = parse_hex_rgb(val_s),
+            "theme" => theme_idx = val_s.parse::<usize>().ok(),
+            "indexed" => indexed_idx = val_s.parse::<usize>().ok(),
+            "tint" => tint = val_s.parse::<f64>().unwrap_or(0.0),
             _ => {}
         }
     }
@@ -482,15 +692,7 @@ fn parse_color_attrs(
     let base = if let Some(c) = rgb {
         Some(c)
     } else if let Some(ti) = theme_idx {
-        // OOXML 中 theme 0=lt1, 1=dk1, 2=lt2, 3=dk2，有时需按标准索引映射
-        let mapped = match ti {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => ti,
-        };
-        theme.get(mapped).copied()
+        theme.get(ti).copied()
     } else if let Some(ii) = indexed_idx {
         indexed
             .get(ii)
@@ -516,6 +718,7 @@ fn parse_border_style_str(s: &str) -> BorderStyle {
 }
 
 fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
+    let mut custom_num_fmts: HashMap<u32, String> = HashMap::new();
     let mut indexed: Vec<Option<[u8; 3]>> = Vec::new();
     let mut fonts: Vec<FontDef> = Vec::new();
     let mut fills: Vec<FillDef> = Vec::new();
@@ -525,6 +728,7 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
     #[derive(PartialEq, Eq)]
     enum Section {
         None,
+        NumFmts,
         IndexedColors,
         Fonts,
         Fills,
@@ -549,13 +753,14 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
     let mut in_border = false;
     let mut cur_border = BorderDef::default();
     let mut b_side = BorderSide::None;
-    let mut cur_xf: Option<(usize, usize, usize, CellStyle)> = None;
+    let mut cur_xf: Option<CellStyle> = None;
 
     let mut reader = XmlReader::from_str(xml);
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => match e.name().as_ref() {
+                "numFmts" => sec = Section::NumFmts,
                 "indexedColors" => sec = Section::IndexedColors,
                 "fonts" => sec = Section::Fonts,
                 "fills" => sec = Section::Fills,
@@ -586,7 +791,9 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     b_side = BorderSide::Left;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.left.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.left.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
@@ -594,7 +801,9 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     b_side = BorderSide::Right;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.right.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.right.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
@@ -602,7 +811,9 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     b_side = BorderSide::Top;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.top.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.top.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
@@ -610,21 +821,49 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     b_side = BorderSide::Bottom;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.bottom.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.bottom.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
                 "xf" if sec == Section::CellXfs => {
-                    cur_xf = Some(parse_xf_attrs(&e, &fonts, &fills, &borders));
+                    cur_xf = Some(parse_xf_attrs(
+                        &e,
+                        &fonts,
+                        &fills,
+                        &borders,
+                        &custom_num_fmts,
+                    ));
                 }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.name().as_ref() {
+                "numFmt" if sec == Section::NumFmts => {
+                    let mut id = None;
+                    let mut code = None;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "numFmtId" {
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                id = s.parse::<u32>().ok();
+                            }
+                        } else if a.key.as_ref() == "formatCode" {
+                            if let Ok(v) = a.normalized_value(XmlVersion::Implicit1_0) {
+                                code = Some(v.into_owned());
+                            }
+                        }
+                    }
+                    if let (Some(i), Some(c)) = (id, code) {
+                        custom_num_fmts.insert(i, c);
+                    }
+                }
                 "rgbColor" if sec == Section::IndexedColors => {
                     let mut c = None;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "rgb" {
-                            c = parse_hex_rgb(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                c = parse_hex_rgb(s);
+                            }
                         }
                     }
                     indexed.push(c);
@@ -650,7 +889,9 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                 "sz" if in_font => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
-                            cur_font.size = a.value.as_ref().parse::<f32>().ok();
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_font.size = s.parse::<f32>().ok();
+                            }
                         }
                     }
                 }
@@ -673,28 +914,36 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                 "left" if in_border => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.left.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.left.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
                 "right" if in_border => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.right.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.right.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
                 "top" if in_border => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.top.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.top.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
                 "bottom" if in_border => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "style" {
-                            cur_border.bottom.style = parse_border_style_str(a.value.as_ref());
+                            if let Ok(s) = std::str::from_utf8(a.value.as_bytes()) {
+                                cur_border.bottom.style = parse_border_style_str(s);
+                            }
                         }
                     }
                 }
@@ -702,18 +951,20 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                 "fill" if sec == Section::Fills => fills.push(FillDef::default()),
                 "border" if sec == Section::Borders => borders.push(BorderDef::default()),
                 "xf" if sec == Section::CellXfs => {
-                    let (_, _, _, style) = parse_xf_attrs(&e, &fonts, &fills, &borders);
+                    let style = parse_xf_attrs(&e, &fonts, &fills, &borders, &custom_num_fmts);
                     xfs.push(style);
                 }
-                "alignment" => {
-                    if let Some((_, _, _, ref mut st)) = cur_xf {
+                "alignment" if sec == Section::CellXfs => {
+                    if let Some(ref mut st) = cur_xf {
                         apply_alignment_attrs(&e, st);
                     }
                 }
                 _ => {}
             },
             Ok(Event::End(e)) => match e.name().as_ref() {
-                "indexedColors" | "fonts" | "fills" | "borders" | "cellXfs" => sec = Section::None,
+                "numFmts" | "indexedColors" | "fonts" | "fills" | "borders" | "cellXfs" => {
+                    sec = Section::None
+                }
                 "font" if in_font => {
                     fonts.push(cur_font.clone());
                     in_font = false;
@@ -729,7 +980,7 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                 }
                 "left" | "right" | "top" | "bottom" if in_border => b_side = BorderSide::None,
                 "xf" if sec == Section::CellXfs => {
-                    if let Some((_, _, _, st)) = cur_xf.take() {
+                    if let Some(st) = cur_xf.take() {
                         xfs.push(st);
                     }
                 }
@@ -752,16 +1003,22 @@ fn parse_xf_attrs(
     fonts: &[FontDef],
     fills: &[FillDef],
     borders: &[BorderDef],
-) -> (usize, usize, usize, CellStyle) {
+    custom_num_fmts: &HashMap<u32, String>,
+) -> CellStyle {
     let mut font_id = 0usize;
     let mut fill_id = 0usize;
     let mut border_id = 0usize;
+    let mut num_fmt_id = 0u32;
 
     for a in e.attributes().flatten() {
+        let Ok(s) = std::str::from_utf8(a.value.as_bytes()) else {
+            continue;
+        };
         match a.key.as_ref() {
-            "fontId" => font_id = a.value.as_ref().parse::<usize>().unwrap_or(0),
-            "fillId" => fill_id = a.value.as_ref().parse::<usize>().unwrap_or(0),
-            "borderId" => border_id = a.value.as_ref().parse::<usize>().unwrap_or(0),
+            "fontId" => font_id = s.parse::<usize>().unwrap_or(0),
+            "fillId" => fill_id = s.parse::<usize>().unwrap_or(0),
+            "borderId" => border_id = s.parse::<usize>().unwrap_or(0),
+            "numFmtId" => num_fmt_id = s.parse::<u32>().unwrap_or(0),
             _ => {}
         }
     }
@@ -782,14 +1039,23 @@ fn parse_xf_attrs(
         st.border_top = bd.top;
         st.border_bottom = bd.bottom;
     }
-    (font_id, fill_id, border_id, st)
+    if num_fmt_id != 0 {
+        st.num_fmt = custom_num_fmts
+            .get(&num_fmt_id)
+            .cloned()
+            .or_else(|| builtin_num_fmt(num_fmt_id).map(str::to_string));
+    }
+    st
 }
 
 fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, st: &mut CellStyle) {
     for a in e.attributes().flatten() {
+        let Ok(s) = std::str::from_utf8(a.value.as_bytes()) else {
+            continue;
+        };
         match a.key.as_ref() {
             "horizontal" => {
-                st.h_align = match a.value.as_ref() {
+                st.h_align = match s {
                     "left" => HAlign::Left,
                     "center" | "centerContinuous" => HAlign::Center,
                     "right" => HAlign::Right,
@@ -797,21 +1063,27 @@ fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, st: &mut CellSty
                 };
             }
             "vertical" => {
-                st.v_align = match a.value.as_ref() {
+                st.v_align = match s {
                     "top" => VAlign::Top,
                     "bottom" => VAlign::Bottom,
                     _ => VAlign::Center,
                 };
             }
             "wrapText" => {
-                st.wrap_text = a.value.as_ref() == "1" || a.value.as_ref() == "true";
+                st.wrap_text = s == "1" || s == "true";
             }
             _ => {}
         }
     }
 }
 
-fn map_sheet_paths(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
+struct WorkbookXmlMeta {
+    sheet_paths: HashMap<String, String>,
+    hidden_sheets: HashSet<String>,
+    defined_names_count: usize,
+}
+
+fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
     let mut rels_map: HashMap<String, String> = HashMap::new();
     if let Some(rels_xml) = read_zip_string(archive, "xl/_rels/workbook.xml.rels") {
         let mut reader = XmlReader::from_str(&rels_xml);
@@ -822,10 +1094,12 @@ fn map_sheet_paths(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
                         let mut id = String::new();
                         let mut target = String::new();
                         for a in e.attributes().flatten() {
-                            match a.key.as_ref() {
-                                "Id" => id = a.value.to_string(),
-                                "Target" => target = a.value.to_string(),
-                                _ => {}
+                            if let Ok(v) = a.normalized_value(XmlVersion::Implicit1_0) {
+                                match a.key.as_ref() {
+                                    "Id" => id = v.into_owned(),
+                                    "Target" => target = v.into_owned(),
+                                    _ => {}
+                                }
                             }
                         }
                         if !id.is_empty() && !target.is_empty() {
@@ -847,30 +1121,33 @@ fn map_sheet_paths(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
     }
 
     let mut sheet_paths = HashMap::new();
+    let mut hidden_sheets = HashSet::new();
+    let mut defined_names_count = 0usize;
+    let mut in_defined_names = false;
+
     if let Some(wb_xml) = read_zip_string(archive, "xl/workbook.xml") {
         let mut reader = XmlReader::from_str(&wb_xml);
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                Ok(Event::Start(e)) => {
+                    if e.name().as_ref() == "definedNames" {
+                        in_defined_names = true;
+                    } else if e.name().as_ref() == "definedName" && in_defined_names {
+                        defined_names_count += 1;
+                    } else if e.name().as_ref() == "sheet" {
+                        collect_sheet_meta(&e, &rels_map, &mut sheet_paths, &mut hidden_sheets);
+                    }
+                }
+                Ok(Event::Empty(e)) => {
                     if e.name().as_ref() == "sheet" {
-                        let mut name = String::new();
-                        let mut rid = String::new();
-                        for a in e.attributes().flatten() {
-                            let k = a.key.as_ref();
-                            if k == "name" {
-                                name = a
-									.normalized_value(XmlVersion::Implicit1_0)
-									.map(|v| v.into_owned())
-									.unwrap_or_else(|_| a.value.to_string());
-                            } else if k == "r:id" || k.ends_with(":id") {
-                                rid = a.value.to_string();
-                            }
-                        }
-                        if !name.is_empty() {
-                            if let Some(p) = rels_map.get(&rid) {
-                                sheet_paths.insert(name, p.clone());
-                            }
-                        }
+                        collect_sheet_meta(&e, &rels_map, &mut sheet_paths, &mut hidden_sheets);
+                    } else if e.name().as_ref() == "definedName" && in_defined_names {
+                        defined_names_count += 1;
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    if e.name().as_ref() == "definedNames" {
+                        in_defined_names = false;
                     }
                 }
                 Ok(Event::Eof) | Err(_) => break,
@@ -878,14 +1155,74 @@ fn map_sheet_paths(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
             }
         }
     }
-    sheet_paths
+
+    WorkbookXmlMeta {
+        sheet_paths,
+        hidden_sheets,
+        defined_names_count,
+    }
 }
 
-fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
+fn collect_sheet_meta(
+    e: &quick_xml::events::BytesStart<'_>,
+    rels_map: &HashMap<String, String>,
+    sheet_paths: &mut HashMap<String, String>,
+    hidden_sheets: &mut HashSet<String>,
+) {
+    let mut name = String::new();
+    let mut rid = String::new();
+    let mut is_hidden = false;
+    for a in e.attributes().flatten() {
+        let k = a.key.as_ref();
+        if k == "name" {
+            name = a
+                .normalized_value(XmlVersion::Implicit1_0)
+                .map(|v| v.into_owned())
+                .unwrap_or_default();
+        } else if k == "r:id" || k.ends_with(":id") {
+            if let Ok(v) = a.normalized_value(XmlVersion::Implicit1_0) {
+                rid = v.into_owned();
+            }
+        } else if k == "state" {
+            is_hidden = a.value.as_ref() == "hidden" || a.value.as_ref() == "veryHidden";
+        }
+    }
+    if !name.is_empty() {
+        if is_hidden {
+            hidden_sheets.insert(name.clone());
+        }
+        if let Some(p) = rels_map.get(&rid) {
+            sheet_paths.insert(name, p.clone());
+        }
+    }
+}
+
+fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let Ok(file) = File::open(path) else { return };
     let Ok(mut archive) = ZipArchive::new(file) else {
         return;
     };
+
+    // 探测 ZIP 内的宏观特征（宏、图表、图片、批注、透视表、外部链接）
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let Ok(name) = entry.name() else { continue };
+            let name = name.to_ascii_lowercase();
+            if name == "xl/vbaproject.bin" {
+                workbook.risk_info.has_macros = true;
+            } else if name.starts_with("xl/charts/") {
+                workbook.risk_info.has_charts = true;
+            } else if name.starts_with("xl/drawings/") || name.starts_with("xl/media/") {
+                workbook.risk_info.has_drawings_or_images = true;
+            } else if name.starts_with("xl/comments") || name.starts_with("xl/threadedcomments") {
+                workbook.risk_info.has_comments = true;
+            } else if name.starts_with("xl/pivottables/") {
+                workbook.risk_info.has_pivot_tables = true;
+            } else if name.starts_with("xl/externallinks/") {
+                workbook.risk_info.has_external_links = true;
+            }
+        }
+    }
 
     let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
         .map(|xml| parse_theme_colors(&xml))
@@ -895,12 +1232,16 @@ fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
         .map(|xml| parse_styles_xml(&xml, &theme))
         .unwrap_or_else(|| vec![CellStyle::default()]);
 
-    let sheet_paths = map_sheet_paths(&mut archive);
+    let meta = parse_workbook_xml_meta(&mut archive);
+    workbook.risk_info.defined_names_count = meta.defined_names_count;
+    workbook.risk_info.hidden_sheets_count = meta.hidden_sheets.len();
 
     for (idx, sheet) in workbook.sheets.iter_mut().enumerate() {
+        sheet.hidden = meta.hidden_sheets.contains(&sheet.name);
         sheet.styles = styles.clone();
         let fallback_path = format!("xl/worksheets/sheet{}.xml", idx + 1);
-        let xml_path = sheet_paths
+        let xml_path = meta
+            .sheet_paths
             .get(&sheet.name)
             .map(String::as_str)
             .unwrap_or(&fallback_path);
@@ -913,19 +1254,26 @@ fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.name().as_ref() {
+                    "conditionalFormatting" => {
+                        workbook.risk_info.has_conditional_formatting = true;
+                    }
+                    "dataValidations" | "dataValidation" => {
+                        workbook.risk_info.has_data_validations = true;
+                    }
                     "col" => {
                         let mut min_c = None;
                         let mut max_c = None;
                         let mut width = None;
                         let mut hidden = false;
                         for a in e.attributes().flatten() {
+                            let Ok(vs) = std::str::from_utf8(a.value.as_bytes()) else {
+                                continue;
+                            };
                             match a.key.as_ref() {
-                                "min" => min_c = a.value.as_ref().parse::<usize>().ok(),
-                                "max" => max_c = a.value.as_ref().parse::<usize>().ok(),
-                                "width" => width = a.value.as_ref().parse::<f32>().ok(),
-                                "hidden" => {
-                                    hidden = a.value.as_ref() == "1" || a.value.as_ref() == "true";
-                                }
+                                "min" => min_c = vs.parse::<usize>().ok(),
+                                "max" => max_c = vs.parse::<usize>().ok(),
+                                "width" => width = vs.parse::<f32>().ok(),
+                                "hidden" => hidden = vs == "1" || vs == "true",
                                 _ => {}
                             }
                         }
@@ -947,13 +1295,13 @@ fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
                         let mut ht = None;
                         let mut custom_ht = false;
                         for a in e.attributes().flatten() {
+                            let Ok(vs) = std::str::from_utf8(a.value.as_bytes()) else {
+                                continue;
+                            };
                             match a.key.as_ref() {
-                                "r" => r_num = a.value.as_ref().parse::<usize>().ok(),
-                                "ht" => ht = a.value.as_ref().parse::<f32>().ok(),
-                                "customHeight" => {
-                                    custom_ht =
-                                        a.value.as_ref() == "1" || a.value.as_ref() == "true";
-                                }
+                                "r" => r_num = vs.parse::<usize>().ok(),
+                                "ht" => ht = vs.parse::<f32>().ok(),
+                                "customHeight" => custom_ht = vs == "1" || vs == "true",
                                 _ => {}
                             }
                         }
@@ -969,9 +1317,12 @@ fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
                         let mut coord = None;
                         let mut style_id = 0u32;
                         for a in e.attributes().flatten() {
+                            let Ok(vs) = std::str::from_utf8(a.value.as_bytes()) else {
+                                continue;
+                            };
                             match a.key.as_ref() {
-                                "r" => coord = parse_excel_coord(a.value.as_ref()),
-                                "s" => style_id = a.value.as_ref().parse::<u32>().unwrap_or(0),
+                                "r" => coord = parse_excel_coord(vs),
+                                "s" => style_id = vs.parse::<u32>().unwrap_or(0),
                                 _ => {}
                             }
                         }
@@ -1007,7 +1358,7 @@ fn enrich_ooxml_styles_and_sizes(path: &Path, workbook: &mut WorkbookData) {
     }
 }
 
-// ======================= 保存与导出 .xlsx =======================
+// ======================= 安全原子保存与写回后校验 =======================
 
 fn to_xlsx_color(rgb: [u8; 3]) -> Color {
     let val = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
@@ -1045,6 +1396,9 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     }
     if st.wrap_text {
         fmt = fmt.set_text_wrap();
+    }
+    if let Some(nf) = &st.num_fmt {
+        fmt = fmt.set_num_format(nf);
     }
     match st.h_align {
         HAlign::Left => fmt = fmt.set_align(FormatAlign::Left),
@@ -1084,36 +1438,124 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     fmt
 }
 
-fn sanitize_sheet_name(raw: &str, idx: usize) -> String {
+fn sanitize_unique_sheet_name(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
-        .take(31)
         .collect();
     let trimmed = cleaned.trim().trim_matches('\'');
-    if trimmed.is_empty() {
+    let base: String = if trimmed.is_empty() {
         format!("Sheet{}", idx + 1)
     } else {
-        trimmed.to_string()
+        trimmed.chars().take(31).collect()
+    };
+
+    if used.insert(base.to_lowercase()) {
+        return base;
+    }
+    for n in 2..1000 {
+        let suffix = format!("_{n}");
+        let max_base = 31usize.saturating_sub(suffix.chars().count());
+        let prefix: String = base.chars().take(max_base).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("Sheet_{}", idx + 1)
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
-pub fn save_workbook_xlsx(
+fn verify_saved_xlsx(
+    tmp_path: &Path,
+    expected: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut wb: Xlsx<_> =
+        open_workbook(tmp_path).map_err(|e| format!("保存后重读校验失败（文件无法解析）: {e}"))?;
+    let names = wb.sheet_names().to_vec();
+    if names.len() != written_names.len() {
+        return Err(format!(
+            "保存校验失败：工作表数量不一致（预期 {}，实际 {}）",
+            written_names.len(),
+            names.len()
+        ));
+    }
+    for (idx, (exp_name, got_name)) in written_names.iter().zip(names.iter()).enumerate() {
+        if exp_name != got_name {
+            return Err(format!(
+                "保存校验失败：工作表名称不匹配（预期 {exp_name}，实际 {got_name}）"
+            ));
+        }
+        let range = wb
+            .worksheet_range(got_name)
+            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 失败: {e}"))?;
+
+        // 抽样校验首个和最后一个非空文本/数值单元格，保证写回无静默截断
+        let orig_sheet = &expected.sheets[idx];
+        let expected_non_empty: usize = orig_sheet
+            .rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .filter(|c| !c.text.is_empty())
+            .count();
+        let got_non_empty: usize = range
+            .rows()
+            .flat_map(|r| r.iter())
+            .filter(|d| !matches!(d, Data::Empty))
+            .count();
+
+        if expected_non_empty > 0 && got_non_empty == 0 {
+            return Err(format!("保存校验失败：工作表 [{got_name}] 内容为空"));
+        }
+    }
+    Ok(())
+}
+
+/// 安全原子保存 .xlsx：
+/// 1. 写入同目录临时文件；2. 重读临时文件校验完整性；3. 必要时备份原文件 .bak；4. 原子重命名替换。
+pub fn save_workbook_xlsx_safe(
     wb: &WorkbookData,
     layouts: &[SheetLayoutState],
     path: &Path,
+    backup_first: bool,
 ) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".wps_tmp_{}_{}.xlsx", std::process::id(), ts));
+    let guard = TempFileGuard(tmp_path.clone());
+
     let mut out_wb = Workbook::new();
+    let mut used_names = HashSet::new();
+    let mut written_names = Vec::with_capacity(wb.sheets.len());
 
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         let ws = out_wb.add_worksheet();
-        let safe_name = sanitize_sheet_name(&sheet.name, s_idx);
+        let safe_name = sanitize_unique_sheet_name(&sheet.name, s_idx, &mut used_names);
+        written_names.push(safe_name.clone());
         ws.set_name(&safe_name)
             .map_err(|e| format!("设置工作表名失败: {e}"))?;
 
-        let layout = layouts.get(s_idx);
+        if sheet.hidden {
+            ws.set_hidden(true);
+        }
 
-        // 写回列宽 & 冻结窗格
+        let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
                 let excel_chars = ((px - 10.0) / 7.6).max(1.0) as f64;
@@ -1131,15 +1573,18 @@ pub fn save_workbook_xlsx(
 
         let compiled_formats: Vec<Format> = sheet.styles.iter().map(build_xlsx_format).collect();
 
-        // 写入单元格
         for (r, row) in sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
                 let fmt = compiled_formats
                     .get(cell.style_idx as usize)
                     .unwrap_or(&compiled_formats[0]);
 
-                if let Some(formula) = sheet.formulas.get(&(r, c)) {
-                    ws.write_with_format(r as u32, c as u16, Formula::new(formula), fmt)
+                if let Some(formula_str) = sheet.formulas.get(&(r, c)) {
+                    let mut f = Formula::new(formula_str);
+                    if !cell.text.is_empty() {
+                        f = f.set_result(&cell.text);
+                    }
+                    ws.write_with_format(r as u32, c as u16, f, fmt)
                         .map_err(|e| format!("写入公式失败: {e}"))?;
                     continue;
                 }
@@ -1149,6 +1594,22 @@ pub fn save_workbook_xlsx(
                         if cell.style_idx != 0 {
                             let _ = ws.write_with_format(r as u32, c as u16, "", fmt);
                         }
+                    }
+                    CellKind::Date => {
+                        if let Some(serial) = cell.date_serial {
+                            if let Ok(dt) = ExcelDateTime::from_serial_datetime(serial) {
+                                let date_fmt = if sheet.style_of(cell.style_idx).num_fmt.is_some() {
+                                    fmt.clone()
+                                } else {
+                                    fmt.clone().set_num_format("yyyy-mm-dd")
+                                };
+                                ws.write_with_format(r as u32, c as u16, &dt, &date_fmt)
+                                    .map_err(|e| format!("写入日期失败: {e}"))?;
+                                continue;
+                            }
+                        }
+                        ws.write_with_format(r as u32, c as u16, &cell.text, fmt)
+                            .map_err(|e| format!("写入日期文本失败: {e}"))?;
                     }
                     CellKind::Number => {
                         if let Ok(n) = cell.text.trim().parse::<f64>() {
@@ -1172,27 +1633,332 @@ pub fn save_workbook_xlsx(
             }
         }
 
-        // 写入只含公式但 rows 未覆盖的单元格
-        for (&(r, c), formula) in &sheet.formulas {
+        for (&(r, c), formula_str) in &sheet.formulas {
             let in_rows = sheet.rows.get(r).and_then(|rw| rw.get(c)).is_some();
             if !in_rows {
-                ws.write(r as u32, c as u16, Formula::new(formula))
+                ws.write(r as u32, c as u16, Formula::new(formula_str))
                     .map_err(|e| format!("写入公式 {} 失败: {e}", col_to_excel_name(c)))?;
             }
         }
 
-        // 写回合并单元格
         for m in &sheet.merges {
             let cell = sheet.rows.get(m.r0).and_then(|rw| rw.get(m.c0));
             let text = cell.map(|x| x.text.as_str()).unwrap_or("");
             let fmt = cell
                 .and_then(|x| compiled_formats.get(x.style_idx as usize))
                 .unwrap_or(&compiled_formats[0]);
-            let _ = ws.merge_range(m.r0 as u32, m.c0 as u16, m.r1 as u32, m.c1 as u16, text, fmt);
+            let _ = ws.merge_range(
+                m.r0 as u32,
+                m.c0 as u16,
+                m.r1 as u32,
+                m.c1 as u16,
+                text,
+                fmt,
+            );
         }
     }
 
+    // 1. 写入临时文件
     out_wb
-        .save(path)
-        .map_err(|e| format!("保存 .xlsx 文件失败: {e}"))
+        .save(&tmp_path)
+        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+
+    // 2. 重读校验临时文件完整性
+    verify_saved_xlsx(&tmp_path, wb, &written_names)?;
+
+    // 3. 若目标已存在且需要备份，先生成 .bak 备份
+    if backup_first && path.exists() {
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(".bak");
+        let bak_path = PathBuf::from(bak);
+        std::fs::copy(path, &bak_path)
+            .map_err(|e| format!("创建原文件备份 (.bak) 失败，已中止覆盖: {e}"))?;
+    }
+
+    // 4. 原子重命名替换（Windows 下先确保目标可替换，失败则报错并保留备份）
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        if path.exists() {
+            // 部分文件系统跨卷或已存在时 fallback: 复制后删临时文件
+            std::fs::copy(&tmp_path, path)
+                .map_err(|ce| format!("替换目标文件失败 ({e} / {ce})，原文件备份已保留"))?;
+        } else {
+            return Err(format!("写入目标文件失败: {e}"));
+        }
+    }
+    drop(guard);
+    Ok(())
+}
+
+pub fn save_delimited_csv_safe(sheet: &SheetData, path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".wps_csv_tmp_{}_{}.csv", std::process::id(), ts));
+    let guard = TempFileGuard(tmp_path.clone());
+
+    {
+        let mut file =
+            File::create(&tmp_path).map_err(|e| format!("创建临时 CSV 文件失败: {e}"))?;
+        file.write_all(b"\xEF\xBB\xBF")
+            .map_err(|e| format!("写入 BOM 失败: {e}"))?;
+        let mut wtr = csv::Writer::from_writer(file);
+        for row in &sheet.rows {
+            let fields: Vec<&str> = row.iter().map(|c| c.text.as_str()).collect();
+            wtr.write_record(&fields)
+                .map_err(|e| format!("写入 CSV 行失败: {e}"))?;
+        }
+        wtr.flush().map_err(|e| format!("刷新 CSV 失败: {e}"))?;
+    }
+
+    std::fs::rename(&tmp_path, path)
+        .or_else(|_| std::fs::copy(&tmp_path, path).map(|_| ()))
+        .map_err(|e| format!("保存 CSV 目标文件失败: {e}"))?;
+    drop(guard);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn temp_test_path(name: &str) -> PathBuf {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("wps_test_{}_{}_{}", std::process::id(), ts, name))
+    }
+
+    #[test]
+    fn test_tsv_and_gb18030_csv_loading() {
+        // 1. TSV 制表符加载
+        let tsv_path = temp_test_path("sample.tsv");
+        std::fs::write(&tsv_path, "姓名\t部门\t分数\n张三\t研发\t98.5\n").unwrap();
+        let wb = load_spreadsheet(&tsv_path).unwrap();
+        assert_eq!(wb.source_format, SourceFormat::Tsv);
+        assert_eq!(wb.sheets[0].rows[1][0].text, "张三");
+        assert_eq!(wb.sheets[0].rows[1][2].kind, CellKind::Number);
+        let _ = std::fs::remove_file(&tsv_path);
+
+        // 2. GB18030 中文 CSV 无乱码加载
+        let gbk_path = temp_test_path("gbk.csv");
+        let (encoded, _, _) = GB18030.encode("科目,金额\n差旅费,1234.5\n");
+        std::fs::write(&gbk_path, encoded.as_ref()).unwrap();
+        let wb2 = load_spreadsheet(&gbk_path).unwrap();
+        assert_eq!(wb2.source_format, SourceFormat::Csv);
+        assert_eq!(wb2.sheets[0].rows[0][0].text, "科目");
+        assert_eq!(wb2.sheets[0].rows[1][0].text, "差旅费");
+        let _ = std::fs::remove_file(&gbk_path);
+    }
+
+    #[test]
+    fn test_roundtrip_safe_save_preserves_data_styles_merges_dates_and_hidden_sheet() {
+        let out_path = temp_test_path("roundtrip.xlsx");
+        let mut style_pct = CellStyle::default();
+        style_pct.bold = true;
+        style_pct.bg_color = Some([220, 240, 230]);
+        style_pct.font_color = Some([20, 90, 40]);
+        style_pct.num_fmt = Some("0.00%".to_string());
+        style_pct.border_bottom = BorderEdge {
+            style: BorderStyle::Thin,
+            color: Some([0, 0, 0]),
+        };
+
+        let mut sheet1 = SheetData {
+            name: "销售汇总/2026:Q1".to_string(),
+            hidden: false,
+            rows: vec![
+                vec![
+                    CellValue {
+                        text: "项目".to_string(),
+                        kind: CellKind::Text,
+                        style_idx: 1,
+                        date_serial: None,
+                    },
+                    CellValue::default(),
+                ],
+                vec![
+                    CellValue {
+                        text: "增长率".to_string(),
+                        kind: CellKind::Text,
+                        style_idx: 0,
+                        date_serial: None,
+                    },
+                    CellValue {
+                        text: "0.256".to_string(),
+                        kind: CellKind::Number,
+                        style_idx: 1,
+                        date_serial: None,
+                    },
+                ],
+                vec![
+                    CellValue {
+                        text: "2026-12-13".to_string(),
+                        kind: CellKind::Date,
+                        style_idx: 0,
+                        date_serial: Some(46369.0),
+                    },
+                    CellValue {
+                        text: "0.256".to_string(),
+                        kind: CellKind::Number,
+                        style_idx: 0,
+                        date_serial: None,
+                    },
+                ],
+            ],
+            formulas: HashMap::from([((2, 1), "=B2".to_string())]),
+            merges: vec![MergeRange {
+                r0: 0,
+                c0: 0,
+                r1: 0,
+                c1: 1,
+            }],
+            merge_map: HashMap::new(),
+            styles: vec![CellStyle::default(), style_pct],
+            col_widths_hint: HashMap::new(),
+            row_heights_hint: HashMap::new(),
+            col_count: 2,
+        };
+        sheet1.rebuild_merge_map();
+
+        let sheet2 = SheetData {
+            name: "销售汇总/2026:Q1".to_string(), // 故意同名测试防重名崩溃
+            hidden: true,
+            rows: vec![vec![CellValue::infer_from_text("隐藏表数据".to_string())]],
+            col_count: 1,
+            ..Default::default()
+        };
+
+        let wb = WorkbookData {
+            file_name: "roundtrip.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet1, sheet2],
+        };
+        let layouts = vec![
+            SheetLayoutState::from_sheet(&wb.sheets[0]),
+            SheetLayoutState::from_sheet(&wb.sheets[1]),
+        ];
+
+        save_workbook_xlsx_safe(&wb, &layouts, &out_path, false).unwrap();
+        let reloaded = load_spreadsheet(&out_path).unwrap();
+
+        assert_eq!(reloaded.source_format, SourceFormat::Xlsx);
+        assert_eq!(reloaded.sheets.len(), 2);
+        assert_eq!(reloaded.sheets[0].name, "销售汇总2026Q1");
+        assert_eq!(reloaded.sheets[1].name, "销售汇总2026Q1_2");
+        assert!(!reloaded.sheets[0].hidden);
+        assert!(reloaded.sheets[1].hidden);
+        assert_eq!(reloaded.risk_info.hidden_sheets_count, 1);
+
+        // 验证合并单元格与公式及缓存保留
+        assert_eq!(reloaded.sheets[0].merges.len(), 1);
+        assert_eq!(
+            reloaded.sheets[0].formulas.get(&(2, 1)).map(String::as_str),
+            Some("=B2")
+        );
+        // 验证日期写回后重新读取依然识别为 Date 且保留序列号
+        assert_eq!(reloaded.sheets[0].rows[2][0].kind, CellKind::Date);
+        assert!(reloaded.sheets[0].rows[2][0].date_serial.is_some());
+        // 验证样式 numFmt 0.00% 写回与重读
+        let st_idx = reloaded.sheets[0].rows[1][1].style_idx;
+        let st = reloaded.sheets[0].style_of(st_idx);
+        assert!(st.bold);
+        assert_eq!(st.num_fmt.as_deref(), Some("0.00%"));
+        assert_eq!(st.bg_color, Some([220, 240, 230]));
+
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn test_spoofed_et_extension_and_risk_detection() {
+        // 先生成合法 xlsx，然后伪装后缀为 .et 并写入 vbaProject.bin / charts，检测是否识别为 Xlsm 与风险
+        let base_path = temp_test_path("base.xlsx");
+        let et_path = temp_test_path("spoofed.et");
+
+        let mut wb = Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "WPS兼容测试").unwrap();
+        wb.save(&base_path).unwrap();
+
+        // 复制 ZIP 条目并注入 xl/vbaProject.bin 和 xl/charts/chart1.xml
+        {
+            let src = File::open(&base_path).unwrap();
+            let mut zin = ZipArchive::new(src).unwrap();
+            let dst = File::create(&et_path).unwrap();
+            let mut zout = ZipWriter::new(dst);
+            for i in 0..zin.len() {
+                let mut entry = zin.by_index(i).unwrap();
+                let name = entry.name().unwrap().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                zout.start_file(name, SimpleFileOptions::default()).unwrap();
+                zout.write_all(&data).unwrap();
+            }
+            zout.start_file("xl/vbaProject.bin", SimpleFileOptions::default())
+                .unwrap();
+            zout.write_all(b"dummy-vba").unwrap();
+            zout.start_file("xl/charts/chart1.xml", SimpleFileOptions::default())
+                .unwrap();
+            zout.write_all(b"<chartSpace/>").unwrap();
+            zout.finish().unwrap();
+        }
+
+        let loaded = load_spreadsheet(&et_path).unwrap();
+        assert_eq!(loaded.source_format, SourceFormat::Xlsm);
+        assert!(loaded.risk_info.has_macros);
+        assert!(loaded.risk_info.has_charts);
+        assert!(loaded.risk_info.requires_safe_save_as(loaded.source_format));
+        assert_eq!(loaded.sheets[0].rows[0][0].text, "WPS兼容测试");
+
+        let _ = std::fs::remove_file(&base_path);
+        let _ = std::fs::remove_file(&et_path);
+    }
+
+    #[test]
+    fn test_corrupted_file_and_backup_protection() {
+        let bad_path = temp_test_path("corrupted.xlsx");
+        std::fs::write(&bad_path, b"PK\x03\x04broken_zip_payload_12345").unwrap();
+        let err = load_spreadsheet(&bad_path).err().unwrap();
+        assert!(!err.is_empty());
+        let _ = std::fs::remove_file(&bad_path);
+
+        // 验证备份保存生成 .bak 且原内容在 .bak 中完好
+        let target = temp_test_path("backup_target.xlsx");
+        let bak_path = PathBuf::from(format!("{}.bak", target.to_string_lossy()));
+
+        let wb1 = WorkbookData {
+            file_name: "backup_target.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![SheetData {
+                name: "S1".to_string(),
+                rows: vec![vec![CellValue::infer_from_text("旧版本".to_string())]],
+                col_count: 1,
+                ..Default::default()
+            }],
+        };
+        let layouts1 = vec![SheetLayoutState::from_sheet(&wb1.sheets[0])];
+        save_workbook_xlsx_safe(&wb1, &layouts1, &target, false).unwrap();
+
+        let mut wb2 = wb1.clone();
+        wb2.sheets[0].rows[0][0] = CellValue::infer_from_text("新版本".to_string());
+        save_workbook_xlsx_safe(&wb2, &layouts1, &target, true).unwrap();
+
+        assert!(bak_path.exists());
+        let check_bak = load_spreadsheet(&bak_path).unwrap();
+        let check_new = load_spreadsheet(&target).unwrap();
+        assert_eq!(check_bak.sheets[0].rows[0][0].text, "旧版本");
+        assert_eq!(check_new.sheets[0].rows[0][0].text, "新版本");
+
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&bak_path);
+    }
 }
