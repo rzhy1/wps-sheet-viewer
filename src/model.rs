@@ -48,6 +48,8 @@ pub struct WorkbookRiskInfo {
     pub has_external_links: bool,
     /// 元数据扫描不完整时必须禁止覆盖原文件，避免把未知扩展内容当成不存在。
     pub metadata_scan_incomplete: bool,
+    /// 当前模型/写入器无法保留的 OOXML 扩展部件或工作表功能。
+    pub has_unsupported_parts: bool,
     pub defined_names_count: usize,
     pub hidden_sheets_count: usize,
     pub notes: Vec<String>,
@@ -114,6 +116,9 @@ impl WorkbookRiskInfo {
         if self.metadata_scan_incomplete {
             list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
         }
+        if self.has_unsupported_parts {
+            list.push("检测到当前程序无法完整保留的 OOXML 扩展部件或工作表功能（例如超链接、表格、隐藏行列、页面设置等）；请另存为 .xlsx，原文件不会被覆盖。".to_string());
+        }
         list
     }
 
@@ -128,6 +133,7 @@ impl WorkbookRiskInfo {
             || self.has_data_validations
             || self.has_external_links
             || self.metadata_scan_incomplete
+            || self.has_unsupported_parts
             || self.defined_names_count > 0
     }
 }

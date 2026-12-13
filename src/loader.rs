@@ -1243,9 +1243,20 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
 
     // 探测 ZIP 内的宏观特征（宏、图表、图片、批注、透视表、外部链接）
     for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            let Ok(name) = entry.name() else { continue };
-            let name = name.to_ascii_lowercase();
+        let entry = match archive.by_index(i) {
+            Ok(entry) => entry,
+            Err(_) => {
+                workbook.risk_info.metadata_scan_incomplete = true;
+                continue;
+            }
+        };
+        let name = match entry.name() {
+            Ok(name) => name.to_ascii_lowercase(),
+            Err(_) => {
+                workbook.risk_info.metadata_scan_incomplete = true;
+                continue;
+            }
+        };
             if name == "xl/vbaproject.bin" {
                 workbook.risk_info.has_macros = true;
             } else if name.starts_with("xl/charts/") {
@@ -1259,7 +1270,23 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             } else if name.starts_with("xl/externallinks/") {
                 workbook.risk_info.has_external_links = true;
             }
-        }
+
+            // 当前写入器会重建 OOXML 包，只能保证保留明确建模的核心部件。
+            // 其他 xl/ 部件（如表格、超链接关系、切片器、嵌入对象、查询和打印设置）
+            // 均视为可能丢失，禁止直接覆盖原文件。
+            let supported_core_part = matches!(
+                name.as_str(),
+                "xl/workbook.xml"
+                    | "xl/_rels/workbook.xml.rels"
+                    | "xl/styles.xml"
+                    | "xl/theme/theme1.xml"
+                    | "xl/sharedstrings.xml"
+            ) || (name.starts_with("xl/worksheets/sheet")
+                && name.ends_with(".xml")
+                && !name.contains("/_rels/"));
+            if name.starts_with("xl/") && !supported_core_part {
+                workbook.risk_info.has_unsupported_parts = true;
+            }
     }
 
     let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
@@ -1301,6 +1328,11 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     "conditionalFormatting" => {
                         workbook.risk_info.has_conditional_formatting = true;
                     }
+                    "hyperlink" | "autoFilter" | "sheetProtection" | "tableParts"
+                    | "pageSetup" | "pageMargins" | "printOptions" | "headerFooter"
+                    | "drawing" | "legacyDrawing" | "oleObjects" | "controls" | "extLst" => {
+                        workbook.risk_info.has_unsupported_parts = true;
+                    }
                     "dataValidations" | "dataValidation" => {
                         workbook.risk_info.has_data_validations = true;
                     }
@@ -1321,6 +1353,9 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                 _ => {}
                             }
                         }
+                        if hidden {
+                            workbook.risk_info.has_unsupported_parts = true;
+                        }
                         if let (Some(c0), Some(c1), Some(w)) = (min_c, max_c, width) {
                             let px = if hidden {
                                 8.0
@@ -1338,6 +1373,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                         let mut r_num = None;
                         let mut ht = None;
                         let mut custom_ht = false;
+                        let mut hidden = false;
                         for a in e.attributes().flatten() {
                             let Ok(vs) = std::str::from_utf8(a.value.as_bytes()) else {
                                 continue;
@@ -1346,8 +1382,12 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                 "r" => r_num = vs.parse::<usize>().ok(),
                                 "ht" => ht = vs.parse::<f32>().ok(),
                                 "customHeight" => custom_ht = vs == "1" || vs == "true",
+                                "hidden" => hidden = vs == "1" || vs == "true",
                                 _ => {}
                             }
+                        }
+                        if hidden {
+                            workbook.risk_info.has_unsupported_parts = true;
                         }
                         if let (Some(r), Some(h)) = (r_num, ht) {
                             if r > 0 && (custom_ht || h > 16.0) {
@@ -1969,6 +2009,14 @@ mod tests {
         risk.metadata_scan_incomplete = true;
         assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
         assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|w| w.contains("扫描不完整")));
+    }
+
+    #[test]
+    fn test_unsupported_ooxml_parts_force_safe_save_as() {
+        let mut risk = WorkbookRiskInfo::default();
+        risk.has_unsupported_parts = true;
+        assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
+        assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|w| w.contains("无法完整保留")));
     }
 
     #[test]
