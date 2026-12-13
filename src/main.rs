@@ -12,7 +12,7 @@ use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
     CellKind, CellValue, FilterModalState, RibbonTab, SelectionStats, SheetData, SheetLayoutState,
-    SheetSnapshot, SourceFormat, UndoAction, WorkbookData,
+    SheetSnapshot, SourceFormat, UndoAction, WorkbookData, WorkbookRiskInfo,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,6 +96,7 @@ pub struct ViewerApp {
     // 弹窗与确认
     pub filter_modal: Option<FilterModalState>,
     pub pending_overwrite_path: Option<PathBuf>,
+    pub pending_open_path: Option<PathBuf>,
 
     // 就地单元格编辑
     pub editing_cell: Option<(usize, usize)>,
@@ -153,6 +154,7 @@ impl ViewerApp {
             last_find_signature: String::new(),
             filter_modal: None,
             pending_overwrite_path: None,
+            pending_open_path: None,
             editing_cell: None,
             editing_text: String::new(),
             editing_just_started: false,
@@ -170,6 +172,15 @@ impl ViewerApp {
     }
 
     pub fn start_async_open(&mut self, path: PathBuf) {
+        if (self.is_dirty || self.editing_cell.is_some()) && self.workbook.is_some() {
+            self.pending_open_path = Some(path);
+            return;
+        }
+        self.begin_async_open(path);
+    }
+
+    pub(crate) fn begin_async_open(&mut self, path: PathBuf) {
+        self.pending_open_path = None;
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -289,10 +300,16 @@ impl ViewerApp {
         };
         match save_workbook_xlsx_safe(wb, &self.sheet_layouts, path, backup_first) {
             Ok(()) => {
+                wb.source_format = SourceFormat::Xlsx;
+                wb.file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "工作簿.xlsx".to_string());
+                wb.risk_info = WorkbookRiskInfo::default();
                 self.is_dirty = false;
                 self.current_path = Some(path.to_path_buf());
                 self.status_toast = Some("已通过临时文件校验并安全保存 .xlsx".to_string());
-            }
+           }
             Err(e) => {
                 self.error_msg = Some(e);
             }
@@ -1465,6 +1482,7 @@ impl eframe::App for ViewerApp {
         self.draw_bottom_bars(ui);
         self.draw_filter_modal(ui.ctx());
         self.draw_save_confirm_modal(ui.ctx());
+        self.draw_open_confirm_modal(ui.ctx());
 
         egui::CentralPanel::default()
             .frame(

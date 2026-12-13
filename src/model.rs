@@ -46,6 +46,8 @@ pub struct WorkbookRiskInfo {
     pub has_conditional_formatting: bool,
     pub has_data_validations: bool,
     pub has_external_links: bool,
+    /// 元数据扫描不完整时必须禁止覆盖原文件，避免把未知扩展内容当成不存在。
+    pub metadata_scan_incomplete: bool,
     pub defined_names_count: usize,
     pub hidden_sheets_count: usize,
     pub notes: Vec<String>,
@@ -109,6 +111,9 @@ impl WorkbookRiskInfo {
                 self.defined_names_count
             ));
         }
+        if self.metadata_scan_incomplete {
+            list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
+        }
         list
     }
 
@@ -122,6 +127,7 @@ impl WorkbookRiskInfo {
             || self.has_conditional_formatting
             || self.has_data_validations
             || self.has_external_links
+            || self.metadata_scan_incomplete
             || self.defined_names_count > 0
     }
 }
