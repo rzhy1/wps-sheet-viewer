@@ -1155,15 +1155,18 @@ fn write_workbook_xlsx(
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
                 let excel_chars = ((px - 10.0) / 7.6).max(1.0) as f64;
-                let _ = ws.set_column_width(c as u16, excel_chars);
+                ws.set_column_width(c as u16, excel_chars)
+                    .map_err(|e| format!("设置第 {} 列列宽失败: {e}", c + 1))?;
             }
             for (r, &px) in l.row_heights.iter().enumerate() {
                 if (px - 24.0).abs() > 1.0 && r < sheet.rows.len() {
-                    let _ = ws.set_row_height(r as u32, (px / 1.333) as f64);
+                    ws.set_row_height(r as u32, (px / 1.333) as f64)
+                        .map_err(|e| format!("设置第 {} 行行高失败: {e}", r + 1))?;
                 }
             }
             if l.freeze_rows > 0 || l.freeze_cols > 0 {
-                let _ = ws.set_freeze_panes(l.freeze_rows as u32, l.freeze_cols as u16);
+                ws.set_freeze_panes(l.freeze_rows as u32, l.freeze_cols as u16)
+                    .map_err(|e| format!("设置冻结窗格失败: {e}"))?;
             }
         }
 
@@ -1229,7 +1232,8 @@ fn write_workbook_xlsx(
                 .and_then(|x| compiled_formats.get(x.style_idx as usize))
                 .or_else(|| compiled_formats.first())
                 .unwrap_or(&fallback_format);
-            let _ = ws.merge_range(m.r0 as u32, m.c0 as u16, m.r1 as u32, m.c1 as u16, text, fmt);
+            ws.merge_range(m.r0 as u32, m.c0 as u16, m.r1 as u32, m.c1 as u16, text, fmt)
+                .map_err(|e| format!("写入合并区域失败: {e}"))?;
         }
     }
 
@@ -1301,14 +1305,11 @@ pub fn save_workbook_xlsx(
             let expected_formula_count = wb.sheets[idx].formulas.len();
             let actual_formula_count = check
                 .worksheet_formula(name)
-                .map(|range| {
-                    range
-                        .rows()
-                        .flatten()
-                        .filter(|formula| !formula.is_empty())
-                        .count()
-                })
-                .unwrap_or(0);
+                .map_err(|e| format!("保存后校验失败：工作表 [{name}] 公式读取失败: {e}"))?
+                .rows()
+                .flatten()
+                .filter(|formula| !formula.is_empty())
+                .count();
             if actual_formula_count != expected_formula_count {
                 return Err(format!(
                     "保存后校验失败：工作表 [{name}] 公式数量不一致，预期 {expected_formula_count} 个，实际 {actual_formula_count} 个"
@@ -1317,8 +1318,8 @@ pub fn save_workbook_xlsx(
             let expected_merge_count = wb.sheets[idx].merges.len();
             let actual_merge_count = check
                 .merge_cells_by_sheet_name(name)
-                .map(|ranges| ranges.len())
-                .unwrap_or(0);
+                .map_err(|e| format!("保存后校验失败：工作表 [{name}] 合并区域读取失败: {e}"))?
+                .len();
             if actual_merge_count != expected_merge_count {
                 return Err(format!(
                     "保存后校验失败：工作表 [{name}] 合并区域数量不一致，预期 {expected_merge_count} 个，实际 {actual_merge_count} 个"
