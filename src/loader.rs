@@ -282,10 +282,7 @@ fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String>
         return None;
     }
     let mut buf = String::new();
-    entry
-        .take(MAX_OOXML_ENTRY_BYTES + 1)
-        .read_to_string(&mut buf)
-        .ok()?;
+    entry.take(MAX_OOXML_ENTRY_BYTES + 1).read_to_string(&mut buf).ok()?;
     if buf.len() as u64 > MAX_OOXML_ENTRY_BYTES {
         return None;
     }
@@ -1248,27 +1245,15 @@ pub fn save_workbook_xlsx(
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str())
         .ok_or_else(|| "目标文件名无效，无法安全保存".to_string())?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
 
     let mut temp = None;
     for n in 0..100u32 {
-        let candidate = parent.join(format!(
-            ".{file_name}.{}.{}.{}.tmp.xlsx",
-            std::process::id(),
-            nonce,
-            n
-        ));
+        let candidate = parent.join(format!(".{file_name}.{}.{}.{}.tmp.xlsx", std::process::id(), nonce, n));
         if !candidate.exists() {
             temp = Some(candidate);
             break;
@@ -1285,29 +1270,17 @@ pub fn save_workbook_xlsx(
             .map_err(|e| format!("保存后校验失败：生成的 XLSX 无法重新打开: {e}"))?;
         let actual = check.sheet_names().to_vec();
         let mut used = HashSet::new();
-        let expected: Vec<String> = wb
-            .sheets
-            .iter()
-            .enumerate()
-            .map(|(i, sh)| unique_sheet_name(&sh.name, i, &mut used))
-            .collect();
+        let expected: Vec<String> = wb.sheets.iter().enumerate()
+            .map(|(i, sh)| unique_sheet_name(&sh.name, i, &mut used)).collect();
         if actual != expected {
             return Err(format!("保存后校验失败：工作表列表不一致，预期 {} 张，实际 {} 张", expected.len(), actual.len()));
         }
         for (idx, name) in actual.iter().enumerate() {
-            check
-                .worksheet_range(name)
+            check.worksheet_range(name)
                 .map_err(|e| format!("保存后校验失败：工作表 [{name}] 无法读取: {e}"))?;
             let expected_formula_count = wb.sheets[idx].formulas.len();
-            let actual_formula_count = check
-                .worksheet_formula(name)
-                .map(|range| {
-                    range
-                        .rows()
-                        .flatten()
-                        .filter(|formula| !formula.is_empty())
-                        .count()
-                })
+            let actual_formula_count = check.worksheet_formula(name)
+                .map(|range| range.rows().flatten().filter(|formula| !formula.is_empty()).count())
                 .unwrap_or(0);
             if actual_formula_count != expected_formula_count {
                 return Err(format!(
@@ -1315,8 +1288,7 @@ pub fn save_workbook_xlsx(
                 ));
             }
             let expected_merge_count = wb.sheets[idx].merges.len();
-            let actual_merge_count = check
-                .merge_cells_by_sheet_name(name)
+            let actual_merge_count = check.merge_cells_by_sheet_name(name)
                 .map(|ranges| ranges.len())
                 .unwrap_or(0);
             if actual_merge_count != expected_merge_count {
@@ -1340,11 +1312,7 @@ pub fn save_workbook_xlsx(
             let _ = fs::remove_file(&temp);
             return Err(format!("创建原文件备份失败，已取消覆盖: {e}"));
         }
-        let rollback = parent.join(format!(
-            ".{file_name}.{}.{}.rollback",
-            std::process::id(),
-            nonce
-        ));
+        let rollback = parent.join(format!(".{file_name}.{}.{}.rollback", std::process::id(), nonce));
         if let Err(e) = fs::rename(path, &rollback) {
             let _ = fs::remove_file(&temp);
             return Err(format!("无法安全暂存原文件，已取消覆盖: {e}"));
@@ -1354,10 +1322,7 @@ pub fn save_workbook_xlsx(
             let _ = fs::remove_file(&temp);
             return Err(match restore {
                 Ok(()) => format!("替换文件失败，原文件已恢复: {e}"),
-                Err(re) => format!(
-                    "替换失败: {e}；原文件恢复失败: {re}，原文件暂存于 {}",
-                    rollback.display()
-                ),
+                Err(re) => format!("替换失败: {e}；原文件恢复失败: {re}，原文件暂存于 {}", rollback.display()),
             });
         }
         let _ = fs::remove_file(&rollback);
