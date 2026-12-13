@@ -851,7 +851,7 @@ impl ViewerApp {
             return;
         };
         let mut open = true;
-        let mut choice = 0u8; // 1=直接覆盖, 2=备份后覆盖, 3=另存为
+        let mut choice = 0u8; // 1=安全覆盖, 3=另存为
 
         egui::Window::new("确认保存覆盖原文件")
             .open(&mut open)
@@ -864,16 +864,13 @@ impl ViewerApp {
                 ));
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("注意：重新写回会保留数据、公式、合并单元格、列宽及常见样式，但复杂图表/宏不会被保留。")
+                    egui::RichText::new("保存会重建工作簿；复杂图表、宏及未支持的扩展内容不会保留。覆盖前会自动生成 .bak 备份，并在替换前重新打开校验。")
                         .color(WPS_TEXT_MUTED)
                         .size(12.0),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("备份(.bak)并覆盖").clicked() {
-                        choice = 2;
-                    }
-                    if ui.button("直接覆盖").clicked() {
+                    if ui.button("确认覆盖（自动备份并校验）").clicked() {
                         choice = 1;
                     }
                     if ui.button("另存为新文件").clicked() {
@@ -884,10 +881,7 @@ impl ViewerApp {
 
         if choice == 1 {
             self.pending_overwrite_path = None;
-            self.execute_save_xlsx(&target_path, false);
-        } else if choice == 2 {
-            self.pending_overwrite_path = None;
-            self.execute_save_xlsx(&target_path, true);
+            self.execute_save_xlsx(&target_path);
         } else if choice == 3 {
             self.pending_overwrite_path = None;
             self.save_as_xlsx();

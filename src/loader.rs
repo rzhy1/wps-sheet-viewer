@@ -23,6 +23,14 @@ enum DetectedFormat {
     Unknown,
 }
 
+fn csv_delimiter(path: &Path) -> u8 {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("tsv") => b'\\t',
+        _ => b',',
+    }
+}
+
+
 fn detect_format(path: &Path) -> std::io::Result<DetectedFormat> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 8];
@@ -235,8 +243,9 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
             let mut rdr = csv::ReaderBuilder::new()
                 .has_headers(false)
                 .flexible(true)
+                .delimiter(csv_delimiter(path))
                 .from_path(path)
-                .map_err(|e| format!("CSV 解析失败: {e}"))?;
+                .map_err(|e| format!("CSV/TSV 解析失败: {e}"))?;
             let mut rows = Vec::new();
             let mut col_count = 0;
             for result in rdr.records() {
@@ -264,11 +273,20 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
 
 // ======================= OOXML 样式与列宽行高解析 =======================
 
+const MAX_OOXML_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String> {
     let normalized = path.trim_start_matches('/');
     let mut entry = archive.by_name(normalized).ok()?;
+    // 限制 XML 条目解压后的大小，降低 ZIP 炸弹导致内存耗尽的风险。
+    if entry.size() > MAX_OOXML_ENTRY_BYTES {
+        return None;
+    }
     let mut buf = String::new();
-    entry.read_to_string(&mut buf).ok()?;
+    entry.take(MAX_OOXML_ENTRY_BYTES + 1).read_to_string(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_OOXML_ENTRY_BYTES {
+        return None;
+    }
     Some(buf)
 }
 
@@ -1098,7 +1116,7 @@ fn sanitize_sheet_name(raw: &str, idx: usize) -> String {
     }
 }
 
-pub fn save_workbook_xlsx(
+fn write_workbook_xlsx(
     wb: &WorkbookData,
     layouts: &[SheetLayoutState],
     path: &Path,
@@ -1195,4 +1213,102 @@ pub fn save_workbook_xlsx(
     out_wb
         .save(path)
         .map_err(|e| format!("保存 .xlsx 文件失败: {e}"))
+}
+
+/// 使用同目录临时文件保存，重新打开校验后才替换目标文件。
+/// 覆盖已有文件时始终先创建 .bak；替换失败则尝试恢复原文件。
+pub fn save_workbook_xlsx(
+    wb: &WorkbookData,
+    layouts: &[SheetLayoutState],
+    path: &Path,
+) -> Result<(), String> {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str())
+        .ok_or_else(|| "目标文件名无效，无法安全保存".to_string())?;
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0);
+
+    let mut temp = None;
+    for n in 0..100u32 {
+        let candidate = parent.join(format!(".{file_name}.{}.{}.{}.tmp.xlsx", std::process::id(), nonce, n));
+        if !candidate.exists() {
+            temp = Some(candidate);
+            break;
+        }
+    }
+    let temp = temp.ok_or_else(|| "无法分配安全的临时保存文件名".to_string())?;
+    if let Err(e) = write_workbook_xlsx(wb, layouts, &temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+
+    let validation = (|| -> Result<(), String> {
+        let mut check: Xlsx<_> = open_workbook(&temp)
+            .map_err(|e| format!("保存后校验失败：生成的 XLSX 无法重新打开: {e}"))?;
+        let actual = check.sheet_names().to_vec();
+        let expected: Vec<String> = wb.sheets.iter().enumerate()
+            .map(|(i, sh)| sanitize_sheet_name(&sh.name, i)).collect();
+        if actual != expected {
+            return Err(format!("保存后校验失败：工作表列表不一致，预期 {} 张，实际 {} 张", expected.len(), actual.len()));
+        }
+        for name in &actual {
+            check.worksheet_range(name)
+                .map_err(|e| format!("保存后校验失败：工作表 [{name}] 无法读取: {e}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = validation {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+
+    if path.exists() {
+        let mut backup_os = path.as_os_str().to_os_string();
+        backup_os.push(".bak");
+        let backup = std::path::PathBuf::from(backup_os);
+        if let Err(e) = fs::copy(path, &backup) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("创建原文件备份失败，已取消覆盖: {e}"));
+        }
+        let rollback = parent.join(format!(".{file_name}.{}.{}.rollback", std::process::id(), nonce));
+        if let Err(e) = fs::rename(path, &rollback) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("无法安全暂存原文件，已取消覆盖: {e}"));
+        }
+        if let Err(e) = fs::rename(&temp, path) {
+            let restore = fs::rename(&rollback, path);
+            let _ = fs::remove_file(&temp);
+            return Err(match restore {
+                Ok(()) => format!("替换文件失败，原文件已恢复: {e}"),
+                Err(re) => format!("替换失败: {e}；原文件恢复失败: {re}，原文件暂存于 {}", rollback.display()),
+            });
+        }
+        let _ = fs::remove_file(&rollback);
+    } else if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("移动已校验文件失败: {e}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod file_safety_tests {
+    use super::*;
+
+    #[test]
+    fn tsv_uses_tab_delimiter_case_insensitively() {
+        assert_eq!(csv_delimiter(Path::new("sample.tsv")), b'\\t');
+        assert_eq!(csv_delimiter(Path::new("SAMPLE.TSV")), b'\\t');
+        assert_eq!(csv_delimiter(Path::new("sample.csv")), b',');
+    }
+
+    #[test]
+    fn sheet_names_are_sanitized_to_excel_constraints() {
+        assert_eq!(sanitize_sheet_name("A/B:C*D?E[F]G", 0), "ABCDEFG");
+        assert_eq!(sanitize_sheet_name("   ", 1), "Sheet2");
+        assert_eq!(sanitize_sheet_name("abcdefghijklmnopqrstuvwxyz123456789", 0).len(), 31);
+    }
 }

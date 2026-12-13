@@ -280,21 +280,13 @@ impl ViewerApp {
             return;
         };
 
-        self.execute_save_xlsx(&save_path, false);
+        self.execute_save_xlsx(&save_path);
     }
 
-    pub fn execute_save_xlsx(&mut self, path: &Path, backup_first: bool) {
+    pub fn execute_save_xlsx(&mut self, path: &Path) {
         let Some(wb) = &mut self.workbook else {
             return;
         };
-        if backup_first && path.exists() {
-            let mut bak = path.as_os_str().to_os_string();
-            bak.push(".bak");
-            if let Err(e) = std::fs::copy(path, PathBuf::from(bak)) {
-                self.error_msg = Some(format!("创建 .bak 备份失败: {e}"));
-                return;
-            }
-        }
         match save_workbook_xlsx(wb, &self.sheet_layouts, path) {
             Ok(()) => {
                 self.is_dirty = false;
@@ -302,7 +294,7 @@ impl ViewerApp {
                 if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) {
                     wb.file_name = name;
                 }
-                self.status_toast = Some("已成功保存为 .xlsx 文件".to_string());
+                self.status_toast = Some("已安全保存为 .xlsx 文件（覆盖时自动备份为 .bak，并已重新打开校验）".to_string());
             }
             Err(e) => {
                 self.error_msg = Some(e);
