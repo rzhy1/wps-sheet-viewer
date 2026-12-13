@@ -493,19 +493,55 @@ fn shift_formula_refs(
                     if valid && row_1based > 0 && col_idx > 0 {
                         let mut r0 = row_1based - 1;
                         let mut c0 = col_idx - 1;
+                        let prev_non_space = formula[..start]
+                            .bytes()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let next_non_space = formula[j..]
+                            .bytes()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let is_range_end = prev_non_space == Some(b':');
+                        let is_range_start = next_non_space == Some(b':');
+                        let mut deleted_reference = false;
+
                         if let Some((at, delta)) = row_shift {
                             if delta > 0 && r0 >= at {
                                 r0 += delta as usize;
-                            } else if delta < 0 && r0 > at {
-                                r0 = r0.saturating_sub((-delta) as usize);
+                            } else if delta < 0 {
+                                if r0 > at {
+                                    r0 = r0.saturating_sub((-delta) as usize);
+                                } else if r0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        r0 = r0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
                             }
                         }
                         if let Some((at, delta)) = col_shift {
                             if delta > 0 && c0 >= at {
                                 c0 += delta as usize;
-                            } else if delta < 0 && c0 > at {
-                                c0 = c0.saturating_sub((-delta) as usize);
+                            } else if delta < 0 {
+                                if c0 > at {
+                                    c0 = c0.saturating_sub((-delta) as usize);
+                                } else if c0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        c0 = c0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
                             }
+                        }
+                        if deleted_reference {
+                            out.push_str("#REF!");
+                            i = row_end;
+                            continue;
                         }
                         if col_dollar {
                             out.push('$');
@@ -797,4 +833,50 @@ pub enum UndoAction {
         before: SheetSnapshot,
         after: SheetSnapshot,
     },
+}
+
+
+#[cfg(test)]
+mod formula_reference_edit_tests {
+    use super::shift_formula_refs;
+
+    #[test]
+    fn deleting_referenced_row_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=A3+1", Some((2, -1)), None),
+            "=#REF!+1"
+        );
+    }
+
+    #[test]
+    fn deleting_range_end_shrinks_range() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A1:A3)", Some((2, -1)), None),
+            "=SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn deleting_range_start_keeps_next_row_at_range_start() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A3:A5)", Some((2, -1)), None),
+            "=SUM(A3:A4)"
+        );
+    }
+
+    #[test]
+    fn deleting_referenced_column_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=B1+2", None, Some((1, -1))),
+            "=#REF!+2"
+        );
+    }
+
+    #[test]
+    fn references_inside_string_literals_are_not_changed() {
+        assert_eq!(
+            shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
+            "=\"A3\"&#REF!"
+        );
+    }
 }
