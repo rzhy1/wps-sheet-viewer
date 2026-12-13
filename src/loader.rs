@@ -7,7 +7,7 @@ use calamine::{open_workbook, Data, Dimensions, Ods, Reader, Xls, Xlsb, Xlsx};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Formula, Workbook};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -82,8 +82,7 @@ fn convert_cell(cell: &Data) -> CellValue {
             let text = if f.fract() == 0.0 && f.abs() < 1e15 {
                 format!("{:.0}", f)
             } else {
-                let s = format!("{:.10}", f);
-                s.trim_end_matches('0').trim_end_matches('.').to_string()
+                f.to_string()
             };
             CellValue {
                 text,
@@ -1116,6 +1115,23 @@ fn sanitize_sheet_name(raw: &str, idx: usize) -> String {
     }
 }
 
+fn unique_sheet_name(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
+    let base = sanitize_sheet_name(raw, idx);
+    if used.insert(base.to_lowercase()) {
+        return base;
+    }
+    for suffix_idx in 2..=9999 {
+        let suffix = format!(" ({suffix_idx})");
+        let keep = 31usize.saturating_sub(suffix.chars().count());
+        let prefix: String = base.chars().take(keep).collect();
+        let candidate = format!("{prefix}{suffix}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!("Sheet{}", idx + 1)
+}
+
 fn write_workbook_xlsx(
     wb: &WorkbookData,
     layouts: &[SheetLayoutState],
@@ -1123,9 +1139,10 @@ fn write_workbook_xlsx(
 ) -> Result<(), String> {
     let mut out_wb = Workbook::new();
 
+    let mut used_sheet_names = HashSet::new();
     for (s_idx, sheet) in wb.sheets.iter().enumerate() {
         let ws = out_wb.add_worksheet();
-        let safe_name = sanitize_sheet_name(&sheet.name, s_idx);
+        let safe_name = unique_sheet_name(&sheet.name, s_idx, &mut used_sheet_names);
         ws.set_name(&safe_name)
             .map_err(|e| format!("设置工作表名失败: {e}"))?;
 
@@ -1148,13 +1165,15 @@ fn write_workbook_xlsx(
         }
 
         let compiled_formats: Vec<Format> = sheet.styles.iter().map(build_xlsx_format).collect();
+        let fallback_format = Format::new();
 
         // 写入单元格
         for (r, row) in sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
                 let fmt = compiled_formats
                     .get(cell.style_idx as usize)
-                    .unwrap_or(&compiled_formats[0]);
+                    .or_else(|| compiled_formats.first())
+                    .unwrap_or(&fallback_format);
 
                 if let Some(formula) = sheet.formulas.get(&(r, c)) {
                     ws.write_with_format(r as u32, c as u16, Formula::new(formula), fmt)
@@ -1205,7 +1224,8 @@ fn write_workbook_xlsx(
             let text = cell.map(|x| x.text.as_str()).unwrap_or("");
             let fmt = cell
                 .and_then(|x| compiled_formats.get(x.style_idx as usize))
-                .unwrap_or(&compiled_formats[0]);
+                .or_else(|| compiled_formats.first())
+                .unwrap_or(&fallback_format);
             let _ = ws.merge_range(m.r0 as u32, m.c0 as u16, m.r1 as u32, m.c1 as u16, text, fmt);
         }
     }
@@ -1249,14 +1269,33 @@ pub fn save_workbook_xlsx(
         let mut check: Xlsx<_> = open_workbook(&temp)
             .map_err(|e| format!("保存后校验失败：生成的 XLSX 无法重新打开: {e}"))?;
         let actual = check.sheet_names().to_vec();
+        let mut used = HashSet::new();
         let expected: Vec<String> = wb.sheets.iter().enumerate()
-            .map(|(i, sh)| sanitize_sheet_name(&sh.name, i)).collect();
+            .map(|(i, sh)| unique_sheet_name(&sh.name, i, &mut used)).collect();
         if actual != expected {
             return Err(format!("保存后校验失败：工作表列表不一致，预期 {} 张，实际 {} 张", expected.len(), actual.len()));
         }
-        for name in &actual {
+        for (idx, name) in actual.iter().enumerate() {
             check.worksheet_range(name)
                 .map_err(|e| format!("保存后校验失败：工作表 [{name}] 无法读取: {e}"))?;
+            let expected_formula_count = wb.sheets[idx].formulas.len();
+            let actual_formula_count = check.worksheet_formula(name)
+                .map(|range| range.rows().flatten().filter(|formula| !formula.is_empty()).count())
+                .unwrap_or(0);
+            if actual_formula_count != expected_formula_count {
+                return Err(format!(
+                    "保存后校验失败：工作表 [{name}] 公式数量不一致，预期 {expected_formula_count} 个，实际 {actual_formula_count} 个"
+                ));
+            }
+            let expected_merge_count = wb.sheets[idx].merges.len();
+            let actual_merge_count = check.merge_cells_by_sheet_name(name)
+                .map(|ranges| ranges.len())
+                .unwrap_or(0);
+            if actual_merge_count != expected_merge_count {
+                return Err(format!(
+                    "保存后校验失败：工作表 [{name}] 合并区域数量不一致，预期 {expected_merge_count} 个，实际 {actual_merge_count} 个"
+                ));
+            }
         }
         Ok(())
     })();
@@ -1299,6 +1338,12 @@ mod file_safety_tests {
     use super::*;
 
     #[test]
+    fn floating_point_values_keep_available_precision() {
+        let value = convert_cell(&Data::Float(0.123456789012345));
+        assert_eq!(value.text, "0.123456789012345");
+    }
+
+    #[test]
     fn tsv_uses_tab_delimiter_case_insensitively() {
         assert_eq!(csv_delimiter(Path::new("sample.tsv")), b'\\t');
         assert_eq!(csv_delimiter(Path::new("SAMPLE.TSV")), b'\\t');
@@ -1310,5 +1355,8 @@ mod file_safety_tests {
         assert_eq!(sanitize_sheet_name("A/B:C*D?E[F]G", 0), "ABCDEFG");
         assert_eq!(sanitize_sheet_name("   ", 1), "Sheet2");
         assert_eq!(sanitize_sheet_name("abcdefghijklmnopqrstuvwxyz123456789", 0).len(), 31);
+        let mut used = HashSet::new();
+        assert_eq!(unique_sheet_name("A/B", 0, &mut used), "AB");
+        assert_eq!(unique_sheet_name("AB", 1, &mut used), "AB (2)");
     }
 }
