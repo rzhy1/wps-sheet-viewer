@@ -1275,7 +1275,15 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         return;
     };
 
-    let names: HashSet<String> = archive.file_names().map(str::to_string).collect();
+    let mut names = HashSet::new();
+    for name in archive.file_names() {
+        match name {
+            Ok(name) => {
+                names.insert(name.to_ascii_lowercase());
+            }
+            Err(_) => workbook.risk_info.metadata_scan_incomplete = true,
+        }
+    }
     for required in ["xl/workbook.xml", "xl/_rels/workbook.xml.rels"] {
         match read_zip_string(&mut archive, required) {
             Some(xml) if is_well_formed_xml(&xml) => {}
