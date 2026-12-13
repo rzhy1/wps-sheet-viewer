@@ -111,7 +111,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
             continue;
         }
         match c {
-            '#' if chars.get(i..i + 5).is_some_and(|s| s.iter().collect::<String>().eq_ignore_ascii_case("#REF!")) => {
+            '#' if chars.get(i..i + 5).is_some_and(|s| s.iter().copied().collect::<String>().eq_ignore_ascii_case("#REF!")) => {
                 tokens.push(Tok::RefError);
                 i += 5;
             }
