@@ -294,10 +294,7 @@ impl ViewerApp {
                 if let Some(name) = path.file_name().map(|s| s.to_string_lossy().to_string()) {
                     wb.file_name = name;
                 }
-                self.status_toast = Some(
-                    "已安全保存为 .xlsx 文件（覆盖时自动备份为 .bak，并已重新打开校验）"
-                        .to_string(),
-                );
+                self.status_toast = Some("已安全保存为 .xlsx 文件（覆盖时自动备份为 .bak，并已重新打开校验）".to_string());
             }
             Err(e) => {
                 self.error_msg = Some(e);

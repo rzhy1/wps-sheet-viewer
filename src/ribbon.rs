@@ -864,9 +864,7 @@ impl ViewerApp {
                 ));
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(
-                        "保存会重建工作簿；复杂图表、宏及未支持的扩展内容不会保留。覆盖前会自动生成 .bak 备份，并在替换前重新打开校验。"
-                    )
+                    egui::RichText::new("保存会重建工作簿；复杂图表、宏及未支持的扩展内容不会保留。覆盖前会自动生成 .bak 备份，并在替换前重新打开校验。")
                         .color(WPS_TEXT_MUTED)
                         .size(12.0),
                 );
