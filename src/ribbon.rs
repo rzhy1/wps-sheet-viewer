@@ -1,0 +1,898 @@
+use crate::model::{CellKind, NumFormatMode, RibbonTab};
+use crate::theme::{
+    col_to_excel_name, format_with_commas, parse_excel_coord, WPS_GREEN, WPS_GREEN_DARK,
+    WPS_GRID_LINE, WPS_TAB_BAR_BG, WPS_TEXT, WPS_TEXT_MUTED, WPS_TOP_BG,
+};
+use crate::ViewerApp;
+use eframe::egui;
+
+impl ViewerApp {
+    pub fn draw_top_bars(&mut self, ui: &mut egui::Ui) {
+        // 1. WPS 品牌翠绿顶栏 + Ribbon 选项卡
+        egui::Panel::top("wps_brand_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(WPS_GREEN)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("⊞ WPS 表格")
+                            .color(egui::Color32::WHITE)
+                            .strong()
+                            .size(14.0),
+                    );
+                    ui.add_space(12.0);
+
+                    let tabs = [
+                        (RibbonTab::File, "文件"),
+                        (RibbonTab::Home, "开始"),
+                        (RibbonTab::View, "视图"),
+                        (RibbonTab::Data, "数据"),
+                    ];
+                    for (tab, label) in tabs {
+                        let active = self.ribbon_tab == tab && !self.ribbon_collapsed;
+                        let bg = if active {
+                            WPS_TOP_BG
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let fg = if active {
+                            WPS_GREEN_DARK
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(egui::RichText::new(label).color(fg).size(12.5))
+                                .fill(bg)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(3)),
+                        );
+                        if resp.clicked() {
+                            if self.ribbon_tab == tab {
+                                self.ribbon_collapsed = !self.ribbon_collapsed;
+                            } else {
+                                self.ribbon_tab = tab;
+                                self.ribbon_collapsed = false;
+                            }
+                        }
+                    }
+
+                    if let Some(wb) = &self.workbook {
+                        ui.add_space(10.0);
+                        let title = if self.is_dirty {
+                            format!("{} *", wb.file_name)
+                        } else {
+                            wb.file_name.clone()
+                        };
+                        egui::Frame::default()
+                            .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 38))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .color(egui::Color32::WHITE)
+                                        .size(12.0),
+                                );
+                            });
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_txt = if self.ribbon_collapsed {
+                            "▾ 展开功能区"
+                        } else {
+                            "▴ 收起"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(toggle_txt)
+                                        .color(egui::Color32::WHITE)
+                                        .size(11.5),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            self.ribbon_collapsed = !self.ribbon_collapsed;
+                        }
+                    });
+                });
+            });
+
+        // 2. Ribbon 功能区
+        if !self.ribbon_collapsed {
+            egui::Panel::top("wps_ribbon_body")
+                .frame(
+                    egui::Frame::default()
+                        .fill(WPS_TOP_BG)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(226, 229, 234))),
+                )
+                .show(ui, |ui| {
+                    let has_wb = self.workbook.is_some();
+                    let active_col = self.focus_cell().map(|(_, c)| c).unwrap_or(0);
+
+                    ui.horizontal(|ui| match self.ribbon_tab {
+                        RibbonTab::File => {
+                            if ui.button("📂 打开表格").clicked() {
+                                self.pick_and_open();
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("💾 保存 (Ctrl+S)"))
+                                .clicked()
+                            {
+                                self.trigger_save_current();
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("📑 另存为 .xlsx"))
+                                .clicked()
+                            {
+                                self.save_as_xlsx();
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("导出 CSV"))
+                                .clicked()
+                            {
+                                self.export_current_sheet_csv();
+                            }
+                            if ui
+                                .add_enabled(self.current_path.is_some(), egui::Button::new("🔄 刷新"))
+                                .clicked()
+                            {
+                                if let Some(p) = self.current_path.clone() {
+                                    self.start_async_open(p);
+                                }
+                            }
+                            if !self.recent_files.is_empty() {
+                                ui.separator();
+                                ui.label(egui::RichText::new("最近:").color(WPS_TEXT_MUTED).size(12.0));
+                                let recents = self.recent_files.clone();
+                                for p in recents.into_iter().take(3) {
+                                    let name = p
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    if ui.button(name).clicked() {
+                                        self.start_async_open(p);
+                                    }
+                                }
+                            }
+                        }
+
+                        RibbonTab::Home => {
+                            if ui.button("📂 打开").clicked() {
+                                self.pick_and_open();
+                            }
+                            if ui
+                                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶ 撤销"))
+                                .clicked()
+                            {
+                                self.perform_undo();
+                            }
+                            if ui
+                                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷ 重做"))
+                                .clicked()
+                            {
+                                self.perform_redo();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("📋 复制"))
+                                .clicked()
+                            {
+                                self.copy_selection_to_clipboard(ui.ctx());
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("🔍 查找替换"))
+                                .clicked()
+                            {
+                                self.show_find_bar = !self.show_find_bar;
+                                self.focus_find_input = self.show_find_bar;
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("↑ 升序"))
+                                .clicked()
+                            {
+                                self.sort_by_column(active_col, true);
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("↓ 降序"))
+                                .clicked()
+                            {
+                                self.sort_by_column(active_col, false);
+                            }
+                            let can_restore = self
+                                .sheet_layouts
+                                .get(self.active_sheet)
+                                .is_some_and(|l| l.original_rows_backup.is_some());
+                            if ui
+                                .add_enabled(can_restore, egui::Button::new("↺ 恢复原序"))
+                                .clicked()
+                            {
+                                self.restore_original_order();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("↔ 自适应列宽"))
+                                .clicked()
+                            {
+                                self.autofit_all_columns();
+                            }
+
+                            ui.separator();
+                            let cur_fmt = self
+                                .sheet_layouts
+                                .get(self.active_sheet)
+                                .and_then(|l| l.col_formats.get(&active_col).copied())
+                                .unwrap_or(NumFormatMode::Auto);
+                            let mut set_fmt: Option<NumFormatMode> = None;
+                            if ui
+                                .add_enabled(
+                                    has_wb,
+                                    egui::Button::new("常规").selected(cur_fmt == NumFormatMode::Auto),
+                                )
+                                .clicked()
+                            {
+                                set_fmt = Some(NumFormatMode::Auto);
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_wb,
+                                    egui::Button::new("千分位 ,")
+                                        .selected(cur_fmt == NumFormatMode::Thousands),
+                                )
+                                .clicked()
+                            {
+                                set_fmt = Some(NumFormatMode::Thousands);
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_wb,
+                                    egui::Button::new(".00")
+                                        .selected(cur_fmt == NumFormatMode::TwoDecimals),
+                                )
+                                .clicked()
+                            {
+                                set_fmt = Some(NumFormatMode::TwoDecimals);
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_wb,
+                                    egui::Button::new("%")
+                                        .selected(cur_fmt == NumFormatMode::Percent),
+                                )
+                                .clicked()
+                            {
+                                set_fmt = Some(NumFormatMode::Percent);
+                            }
+                            if let Some(fmt) = set_fmt {
+                                let bounds = self.selection_bounds();
+                                if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    let (c0, c1) = match bounds {
+                                        Some((_, a, _, b)) => (a, b),
+                                        None => (active_col, active_col),
+                                    };
+                                    for c in c0..=c1 {
+                                        layout.col_formats.insert(c, fmt);
+                                    }
+                                }
+                            }
+                        }
+
+                        RibbonTab::View => {
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("❄ 冻结首行"))
+                                .clicked()
+                            {
+                                if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    l.freeze_rows = 1;
+                                    l.freeze_cols = 0;
+                                    self.status_toast = Some("已冻结首行".to_string());
+                                }
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("❄ 冻结首列"))
+                                .clicked()
+                            {
+                                if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    l.freeze_rows = 0;
+                                    l.freeze_cols = 1;
+                                    self.status_toast = Some("已冻结首列".to_string());
+                                }
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("❄ 冻结至当前格"))
+                                .clicked()
+                            {
+                                if let Some((r, c)) = self.focus_cell() {
+                                    if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                        l.freeze_rows = r;
+                                        l.freeze_cols = c;
+                                        self.status_toast =
+                                            Some(format!("已冻结前 {r} 行、前 {c} 列"));
+                                    }
+                                }
+                            }
+                            let is_frozen = self
+                                .sheet_layouts
+                                .get(self.active_sheet)
+                                .is_some_and(|l| l.freeze_rows > 0 || l.freeze_cols > 0);
+                            if ui
+                                .add_enabled(is_frozen, egui::Button::new("取消冻结"))
+                                .clicked()
+                            {
+                                if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    l.freeze_rows = 0;
+                                    l.freeze_cols = 0;
+                                    self.status_toast = Some("已取消冻结窗格".to_string());
+                                }
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.show_gridlines, "网格线");
+                            ui.checkbox(&mut self.show_formulas, "显示公式");
+                            ui.separator();
+                            if ui.button("重置列宽").clicked() {
+                                self.reset_all_sizes();
+                            }
+                            if ui.button("100% 缩放").clicked() {
+                                self.zoom = 1.0;
+                            }
+                        }
+
+                        RibbonTab::Data => {
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("▽ 按列筛选"))
+                                .clicked()
+                            {
+                                self.open_column_filter_modal(active_col);
+                            }
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("筛选当前格值"))
+                                .clicked()
+                            {
+                                if let Some((r, c)) = self.focus_cell() {
+                                    self.filter_by_cell_value(r, c);
+                                }
+                            }
+                            let has_filters = self
+                                .sheet_layouts
+                                .get(self.active_sheet)
+                                .is_some_and(|l| !l.col_filters.is_empty())
+                                || self.filter_only_matching;
+                            if ui
+                                .add_enabled(has_filters, egui::Button::new("清除全部筛选"))
+                                .clicked()
+                            {
+                                self.clear_all_filters();
+                            }
+                            ui.separator();
+                            ui.checkbox(&mut self.sort_has_header, "数据包含首行标题");
+                            ui.separator();
+                            if ui
+                                .add_enabled(has_wb, egui::Button::new("隐藏当前列"))
+                                .clicked()
+                            {
+                                if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    l.hidden_cols.insert(active_col);
+                                }
+                            }
+                            let has_hidden = self
+                                .sheet_layouts
+                                .get(self.active_sheet)
+                                .is_some_and(|l| !l.hidden_cols.is_empty());
+                            if ui
+                                .add_enabled(has_hidden, egui::Button::new("取消隐藏全部列"))
+                                .clicked()
+                            {
+                                if let Some(l) = self.sheet_layouts.get_mut(self.active_sheet) {
+                                    l.hidden_cols.clear();
+                                }
+                            }
+                        }
+                    });
+                });
+        }
+
+        // 3. 名称框 + 可编辑 fx 公式栏
+        egui::Panel::top("wps_formula_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(egui::Color32::WHITE)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.name_box_text)
+                            .desired_width(82.0)
+                            .align(egui::Align2::CENTER_CENTER)
+                            .hint_text("A1"),
+                    );
+                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some((r, c)) = parse_excel_coord(&self.name_box_text) {
+                            self.select_single_cell(Some((r, c)), true);
+                        } else {
+                            self.update_name_box_for_selection();
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("fx")
+                            .italics()
+                            .strong()
+                            .color(WPS_TEXT_MUTED)
+                            .size(13.5),
+                    );
+                    ui.separator();
+
+                    let has_focus = self.workbook.is_some() && self.focus_cell().is_some();
+                    let fx_resp = ui.add_enabled(
+                        has_focus,
+                        egui::TextEdit::singleline(&mut self.formula_bar_text)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("可在此输入内容或 =SUM(B2:B10) 公式后按回车生效")
+                            .frame(egui::Frame::NONE),
+                    );
+                    if fx_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some((r, c)) = self.focus_cell() {
+                            let input = self.formula_bar_text.clone();
+                            self.apply_cell_input(r, c, input, true);
+                        }
+                    }
+                });
+            });
+
+        // 4. 查找与替换栏（Ctrl+F / Ctrl+H）
+        if self.show_find_bar {
+            self.refresh_find_matches_if_ready();
+            egui::Panel::top("wps_find_bar")
+                .frame(
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgb(252, 253, 255))
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("查找:");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .hint_text("输入关键字...")
+                                .desired_width(170.0),
+                        );
+                        if resp.changed() {
+                            self.mark_search_dirty();
+                        }
+                        if self.focus_find_input {
+                            resp.request_focus();
+                            self.focus_find_input = false;
+                        }
+                        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.jump_find(true);
+                        }
+
+                        if ui.button("⬆ 上一个").clicked() {
+                            self.jump_find(false);
+                        }
+                        if ui.button("⬇ 下一个").clicked() {
+                            self.jump_find(true);
+                        }
+
+                        if !self.search_query.trim().is_empty() {
+                            let info = if self.find_matches.is_empty() {
+                                "0 匹配".to_string()
+                            } else {
+                                format!(
+                                    "{}/{}",
+                                    (self.find_cursor + 1).min(self.find_matches.len()),
+                                    self.find_matches.len()
+                                )
+                            };
+                            ui.label(egui::RichText::new(info).color(WPS_GREEN_DARK).size(12.0));
+                        }
+
+                        ui.separator();
+                        ui.label("替换为:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.replace_query)
+                                .hint_text("新内容...")
+                                .desired_width(130.0),
+                        );
+                        if ui.button("替换").clicked() {
+                            self.replace_current_match();
+                        }
+                        if ui.button("全部替换").clicked() {
+                            self.replace_all_matches();
+                        }
+
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.filter_only_matching, "仅看匹配行")
+                            .changed()
+                        {
+                            self.mark_search_dirty();
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕ 关闭").clicked() {
+                                self.show_find_bar = false;
+                            }
+                        });
+                    });
+                });
+        }
+    }
+
+    pub fn draw_bottom_bars(&mut self, ui: &mut egui::Ui) {
+        let stats = self.compute_selection_stats();
+
+        egui::Panel::bottom("wps_status_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(WPS_TOP_BG)
+                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("●").color(WPS_GREEN).size(10.0));
+                    ui.label(egui::RichText::new("就绪").color(WPS_TEXT_MUTED).size(11.5));
+
+                    if let Some(toast) = &self.status_toast {
+                        ui.separator();
+                        ui.label(egui::RichText::new(toast).color(WPS_GREEN_DARK).size(11.5));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+").clicked() {
+                            self.zoom = (self.zoom + 0.1).min(1.8);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                                .color(WPS_TEXT_MUTED)
+                                .size(11.5),
+                        );
+                        if ui.small_button("−").clicked() {
+                            self.zoom = (self.zoom - 0.1).max(0.6);
+                        }
+
+                        if let Some(wb) = &self.workbook {
+                            if let Some(sheet) = wb.sheets.get(self.active_sheet) {
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}行×{}列",
+                                        sheet.rows.len(),
+                                        sheet.col_count
+                                    ))
+                                    .color(WPS_TEXT_MUTED)
+                                    .size(11.5),
+                                );
+                            }
+                        }
+
+                        if let Some(st) = stats {
+                            ui.separator();
+                            let fmt_n = |v: f64| {
+                                format_with_commas(
+                                    format!("{v:.4}").trim_end_matches('0').trim_end_matches('.'),
+                                )
+                            };
+                            let stat_str = if st.numeric_count > 0 {
+                                format!(
+                                    "平均值: {:.2}   计数: {}   数值: {}   最小: {}   最大: {}   求和: {}",
+                                    st.avg,
+                                    st.count,
+                                    st.numeric_count,
+                                    fmt_n(st.min),
+                                    fmt_n(st.max),
+                                    fmt_n(st.sum),
+                                )
+                            } else {
+                                format!("计数: {}", st.count)
+                            };
+                            ui.label(egui::RichText::new(stat_str).color(WPS_TEXT).size(11.5));
+                        } else if let Some((r, c)) = self.focus_cell() {
+                            if let Some(wb) = &self.workbook {
+                                if let Some(sheet) = wb.sheets.get(self.active_sheet) {
+                                    let kind = sheet
+                                        .rows
+                                        .get(r)
+                                        .and_then(|rw| rw.get(c))
+                                        .map(|cell| cell.kind)
+                                        .unwrap_or(CellKind::Empty);
+                                    let k_str = if sheet.formulas.contains_key(&(r, c)) {
+                                        "公式"
+                                    } else {
+                                        match kind {
+                                            CellKind::Empty => "空",
+                                            CellKind::Text => "文本",
+                                            CellKind::Number => "数值",
+                                            CellKind::Bool => "布尔",
+                                            CellKind::Date => "日期",
+                                            CellKind::Error => "错误",
+                                        }
+                                    };
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!("类型: {k_str}"))
+                                            .color(WPS_TEXT_MUTED)
+                                            .size(11.5),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        let sheet_names: Vec<String> = match &self.workbook {
+            Some(wb) => wb.sheets.iter().map(|s| s.name.clone()).collect(),
+            None => return,
+        };
+
+        let mut switch_to: Option<usize> = None;
+        let current_active = self.active_sheet;
+
+        egui::Panel::bottom("wps_sheet_tabs")
+            .frame(
+                egui::Frame::default()
+                    .fill(WPS_TAB_BAR_BG)
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("sheet_tabs_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (idx, name) in sheet_names.iter().enumerate() {
+                                let active = idx == current_active;
+                                let bg = if active {
+                                    egui::Color32::WHITE
+                                } else {
+                                    egui::Color32::from_rgb(230, 234, 240)
+                                };
+                                let text_color = if active { WPS_GREEN_DARK } else { WPS_TEXT };
+
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(name)
+                                            .color(text_color)
+                                            .strong()
+                                            .size(12.0),
+                                    )
+                                    .fill(bg)
+                                    .corner_radius(egui::CornerRadius::ZERO)
+                                    .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE))
+                                    .min_size(egui::vec2(64.0, 26.0)),
+                                );
+
+                                if active {
+                                    let r = resp.rect;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(r.left() + 1.0, r.bottom() - 1.5),
+                                            egui::pos2(r.right() - 1.0, r.bottom() - 1.5),
+                                        ],
+                                        egui::Stroke::new(2.5, WPS_GREEN),
+                                    );
+                                }
+
+                                if resp.clicked() && !active {
+                                    switch_to = Some(idx);
+                                }
+                            }
+                        });
+                    });
+            });
+
+        if let Some(idx) = switch_to {
+            self.commit_edit_cell(false);
+            self.active_sheet = idx;
+            self.last_find_signature.clear();
+            self.filter_modal = None;
+            self.select_single_cell(Some((0, 0)), true);
+            self.resizing_col = None;
+            self.resizing_row = None;
+        }
+    }
+
+    pub fn draw_empty_welcome(&mut self, ui: &mut egui::Ui) {
+        ui.centered_and_justified(|ui| {
+            egui::Frame::default()
+                .fill(egui::Color32::WHITE)
+                .corner_radius(egui::CornerRadius::same(8))
+                .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE))
+                .inner_margin(egui::Margin::same(32))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("⊞ WPS 表格查看器")
+                                .size(24.0)
+                                .strong()
+                                .color(WPS_GREEN_DARK),
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "将 .et / .ett / .xlsx / .xls / .ods / .csv 文件拖拽到此窗口",
+                            )
+                            .size(14.5)
+                            .color(WPS_TEXT_MUTED),
+                        );
+                        ui.add_space(18.0);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("  📂 选择本地表格文件  ")
+                                        .color(egui::Color32::WHITE)
+                                        .size(14.0),
+                                )
+                                .fill(WPS_GREEN)
+                                .min_size(egui::vec2(180.0, 36.0)),
+                            )
+                            .clicked()
+                        {
+                            self.pick_and_open();
+                        }
+                    });
+                });
+        });
+    }
+
+    pub fn draw_filter_modal(&mut self, ctx: &egui::Context) {
+        let Some(modal) = &mut self.filter_modal else {
+            return;
+        };
+        let col_name = col_to_excel_name(modal.col);
+        let mut open = true;
+        let mut apply_filter = false;
+        let mut clear_col_filter = false;
+        let mut cancel_modal = false;
+
+        egui::Window::new(format!("筛选列 {col_name}"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(290.0)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut modal.search)
+                        .hint_text("搜索本列值...")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.checkbox(&mut modal.keep_header, "首行作为表头（始终保留第1行）");
+
+                ui.horizontal(|ui| {
+                    if ui.small_button("全选").clicked() {
+                        for v in &modal.all_values {
+                            modal.checked.insert(v.clone());
+                        }
+                    }
+                    if ui.small_button("全不选").clicked() {
+                        modal.checked.clear();
+                    }
+                    if ui.small_button("清除此列筛选").clicked() {
+                        clear_col_filter = true;
+                    }
+                });
+
+                ui.separator();
+                let q = modal.search.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for val in &modal.all_values {
+                            if !q.is_empty() && !val.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            let mut is_on = modal.checked.contains(val);
+                            let label = if val.is_empty() { "(空白)" } else { val.as_str() };
+                            if ui.checkbox(&mut is_on, label).changed() {
+                                if is_on {
+                                    modal.checked.insert(val.clone());
+                                } else {
+                                    modal.checked.remove(val);
+                                }
+                            }
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("✓ 确定应用").clicked() {
+                        apply_filter = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel_modal = true;
+                    }
+                });
+            });
+
+        if clear_col_filter {
+            let col = modal.col;
+            if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet) {
+                layout.col_filters.remove(&col);
+            }
+            self.filter_modal = None;
+            self.last_find_signature.clear();
+        } else if apply_filter {
+            let col = modal.col;
+            let checked = modal.checked.clone();
+            let all_len = modal.all_values.len();
+            let keep_header = modal.keep_header;
+            if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet) {
+                layout.filter_keep_header = keep_header;
+                if checked.len() == all_len {
+                    layout.col_filters.remove(&col);
+                } else {
+                    layout.col_filters.insert(col, checked);
+                }
+            }
+            self.filter_modal = None;
+            self.last_find_signature.clear();
+        } else if cancel_modal || !open {
+            self.filter_modal = None;
+        }
+    }
+
+    pub fn draw_save_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(target_path) = self.pending_overwrite_path.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut choice = 0u8; // 1=直接覆盖, 2=备份后覆盖, 3=另存为
+
+        egui::Window::new("确认保存覆盖原文件")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "即将覆盖原文件：\n{}",
+                    target_path.to_string_lossy()
+                ));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("注意：重新写回会保留数据、公式、合并单元格、列宽及常见样式，但复杂图表/宏不会被保留。")
+                        .color(WPS_TEXT_MUTED)
+                        .size(12.0),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("备份(.bak)并覆盖").clicked() {
+                        choice = 2;
+                    }
+                    if ui.button("直接覆盖").clicked() {
+                        choice = 1;
+                    }
+                    if ui.button("另存为新文件").clicked() {
+                        choice = 3;
+                    }
+                });
+            });
+
+        if choice == 1 {
+            self.pending_overwrite_path = None;
+            self.execute_save_xlsx(&target_path, false);
+        } else if choice == 2 {
+            self.pending_overwrite_path = None;
+            self.execute_save_xlsx(&target_path, true);
+        } else if choice == 3 {
+            self.pending_overwrite_path = None;
+            self.save_as_xlsx();
+        } else if !open {
+            self.pending_overwrite_path = None;
+        }
+    }
+}

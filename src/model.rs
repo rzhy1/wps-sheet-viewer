@@ -1,0 +1,549 @@
+use crate::theme::{
+    col_to_excel_name, format_with_commas, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, MIN_DISPLAY_COLS,
+    MIN_DISPLAY_ROWS,
+};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellKind {
+    #[default]
+    Empty,
+    Text,
+    Number,
+    Bool,
+    Date,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    #[default]
+    None,
+    Thin,
+    Medium,
+    Thick,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct BorderEdge {
+    pub style: BorderStyle,
+    pub color: Option<[u8; 3]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum HAlign {
+    #[default]
+    General,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum VAlign {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct CellStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub font_size: Option<f32>,
+    pub font_color: Option<[u8; 3]>,
+    pub bg_color: Option<[u8; 3]>,
+    pub border_top: BorderEdge,
+    pub border_bottom: BorderEdge,
+    pub border_left: BorderEdge,
+    pub border_right: BorderEdge,
+    pub h_align: HAlign,
+    pub v_align: VAlign,
+    pub wrap_text: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct CellValue {
+    pub text: String,
+    pub kind: CellKind,
+    /// 指向 SheetData::styles 的索引；0 代表默认无特殊样式
+    pub style_idx: u32,
+}
+
+impl CellValue {
+    pub fn is_trivially_empty(&self) -> bool {
+        self.kind == CellKind::Empty && self.text.is_empty() && self.style_idx == 0
+    }
+
+    pub fn infer_from_text(text: String) -> Self {
+        let trimmed = text.trim();
+        let kind = if text.is_empty() {
+            CellKind::Empty
+        } else if trimmed.parse::<f64>().is_ok() {
+            CellKind::Number
+        } else if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+            CellKind::Bool
+        } else if trimmed.starts_with('#') {
+            CellKind::Error
+        } else {
+            CellKind::Text
+        };
+        Self {
+            text,
+            kind,
+            style_idx: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MergeRange {
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+}
+
+#[derive(Clone)]
+pub struct SheetData {
+    pub name: String,
+    pub rows: Vec<Vec<CellValue>>,
+    pub formulas: HashMap<(usize, usize), String>,
+    pub merges: Vec<MergeRange>,
+    pub merge_map: HashMap<(usize, usize), usize>,
+    pub styles: Vec<CellStyle>,
+    pub col_widths_hint: HashMap<usize, f32>,
+    pub row_heights_hint: HashMap<usize, f32>,
+    pub col_count: usize,
+}
+
+impl Default for SheetData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            rows: Vec::new(),
+            formulas: HashMap::new(),
+            merges: Vec::new(),
+            merge_map: HashMap::new(),
+            styles: vec![CellStyle::default()],
+            col_widths_hint: HashMap::new(),
+            row_heights_hint: HashMap::new(),
+            col_count: 0,
+        }
+    }
+}
+
+impl SheetData {
+    pub fn rebuild_merge_map(&mut self) {
+        self.merge_map.clear();
+        for (idx, m) in self.merges.iter().enumerate() {
+            for r in m.r0..=m.r1 {
+                for c in m.c0..=m.c1 {
+                    self.merge_map.insert((r, c), idx);
+                }
+            }
+        }
+    }
+
+    pub fn style_of(&self, style_idx: u32) -> &CellStyle {
+        self.styles
+            .get(style_idx as usize)
+            .unwrap_or_else(|| &self.styles[0])
+    }
+
+    pub fn set_cell_text_preserve_style(&mut self, r: usize, c: usize, new_text: String) {
+        if self.rows.len() <= r {
+            self.rows.resize_with(r + 1, Vec::new);
+        }
+        if self.rows[r].len() <= c {
+            self.rows[r].resize_with(c + 1, CellValue::default);
+        }
+        let style_idx = self.rows[r][c].style_idx;
+        let mut cell = CellValue::infer_from_text(new_text);
+        cell.style_idx = style_idx;
+        self.rows[r][c] = cell;
+        self.col_count = self.col_count.max(c + 1);
+    }
+
+    /// 删除/插入行时同步修正合并区和公式坐标
+    pub fn insert_row_at(&mut self, at: usize) {
+        if at <= self.rows.len() {
+            self.rows.insert(at, Vec::new());
+        }
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((r, c), f) in old_formulas {
+            let nr = if r >= at { r + 1 } else { r };
+            self.formulas.insert((nr, c), shift_formula_refs(&f, Some((at, 1)), None));
+        }
+        for m in &mut self.merges {
+            if m.r0 >= at {
+                m.r0 += 1;
+                m.r1 += 1;
+            } else if m.r1 >= at {
+                m.r1 += 1;
+            }
+        }
+        self.rebuild_merge_map();
+    }
+
+    pub fn delete_row_at(&mut self, at: usize) {
+        if at < self.rows.len() {
+            self.rows.remove(at);
+        }
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((r, c), f) in old_formulas {
+            if r == at {
+                continue;
+            }
+            let nr = if r > at { r - 1 } else { r };
+            self.formulas.insert((nr, c), shift_formula_refs(&f, Some((at, -1)), None));
+        }
+        self.merges.retain_mut(|m| {
+            if m.r0 == at && m.r1 == at {
+                return false;
+            }
+            if m.r0 > at {
+                m.r0 -= 1;
+                m.r1 -= 1;
+            } else if m.r1 >= at {
+                m.r1 -= 1;
+            }
+            m.r0 <= m.r1
+        });
+        self.rebuild_merge_map();
+    }
+
+    pub fn insert_col_at(&mut self, at: usize) {
+        for row in &mut self.rows {
+            if at <= row.len() {
+                row.insert(at, CellValue::default());
+            }
+        }
+        self.col_count += 1;
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((r, c), f) in old_formulas {
+            let nc = if c >= at { c + 1 } else { c };
+            self.formulas.insert((r, nc), shift_formula_refs(&f, None, Some((at, 1))));
+        }
+        for m in &mut self.merges {
+            if m.c0 >= at {
+                m.c0 += 1;
+                m.c1 += 1;
+            } else if m.c1 >= at {
+                m.c1 += 1;
+            }
+        }
+        self.rebuild_merge_map();
+    }
+
+    pub fn delete_col_at(&mut self, at: usize) {
+        for row in &mut self.rows {
+            if at < row.len() {
+                row.remove(at);
+            }
+        }
+        self.col_count = self.col_count.saturating_sub(1);
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((r, c), f) in old_formulas {
+            if c == at {
+                continue;
+            }
+            let nc = if c > at { c - 1 } else { c };
+            self.formulas.insert((r, nc), shift_formula_refs(&f, None, Some((at, -1))));
+        }
+        self.merges.retain_mut(|m| {
+            if m.c0 == at && m.c1 == at {
+                return false;
+            }
+            if m.c0 > at {
+                m.c0 -= 1;
+                m.c1 -= 1;
+            } else if m.c1 >= at {
+                m.c1 -= 1;
+            }
+            m.c0 <= m.c1
+        });
+        self.rebuild_merge_map();
+    }
+}
+
+/// 在插入/删除行列时轻量偏移公式中的 A1 引用（跳过引号内文本）
+fn shift_formula_refs(
+    formula: &str,
+    row_shift: Option<(usize, isize)>,
+    col_shift: Option<(usize, isize)>,
+) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 4);
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // 尝试匹配 [$]?[A-Za-z]{1,3}[$]?[0-9]{1,7}
+        let prev_is_ident = i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let col_dollar = bytes.get(j) == Some(&b'$');
+            if col_dollar {
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_end = j;
+            let row_dollar = bytes.get(j) == Some(&b'$');
+            if row_dollar {
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let row_end = j;
+
+            let next_is_fn_or_ident = j < bytes.len()
+                && ((bytes[j] as char) == '(' || (bytes[j] as char).is_ascii_alphanumeric() || bytes[j] == b'_');
+
+            if !next_is_fn_or_ident
+                && col_end > col_start
+                && col_end - col_start <= 3
+                && row_end > row_start
+            {
+                let col_str = &formula[col_start..col_end].to_ascii_uppercase();
+                if let Ok(row_1based) = formula[row_start..row_end].parse::<usize>() {
+                    let mut col_idx = 0usize;
+                    let mut valid = true;
+                    for b in col_str.bytes() {
+                        if let Some(next) = col_idx.checked_mul(26).and_then(|v| v.checked_add((b - b'A') as usize + 1)) {
+                            col_idx = next;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && row_1based > 0 && col_idx > 0 {
+                        let mut r0 = row_1based - 1;
+                        let mut c0 = col_idx - 1;
+                        if let Some((at, delta)) = row_shift {
+                            if delta > 0 && r0 >= at {
+                                r0 += delta as usize;
+                            } else if delta < 0 && r0 > at {
+                                r0 = r0.saturating_sub((-delta) as usize);
+                            }
+                        }
+                        if let Some((at, delta)) = col_shift {
+                            if delta > 0 && c0 >= at {
+                                c0 += delta as usize;
+                            } else if delta < 0 && c0 > at {
+                                c0 = c0.saturating_sub((-delta) as usize);
+                            }
+                        }
+                        if col_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&col_to_excel_name(c0));
+                        if row_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&(r0 + 1).to_string());
+                        i = row_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&formula[start..start + 1]);
+            i = start + 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+pub struct WorkbookData {
+    pub file_name: String,
+    pub sheets: Vec<SheetData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumFormatMode {
+    #[default]
+    Auto,
+    Thousands,
+    TwoDecimals,
+    Percent,
+}
+
+impl NumFormatMode {
+    pub fn format_cell(self, cell: &CellValue) -> String {
+        if cell.kind != CellKind::Number || self == NumFormatMode::Auto {
+            return cell.text.clone();
+        }
+        let Ok(v) = cell.text.parse::<f64>() else {
+            return cell.text.clone();
+        };
+        match self {
+            NumFormatMode::Auto => cell.text.clone(),
+            NumFormatMode::Thousands => {
+                let rounded = format!("{v:.4}");
+                let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+                format_with_commas(trimmed)
+            }
+            NumFormatMode::TwoDecimals => format_with_commas(&format!("{v:.2}")),
+            NumFormatMode::Percent => format!("{:.2}%", v * 100.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    File,
+    Home,
+    View,
+    Data,
+}
+
+#[derive(Clone)]
+pub struct SheetLayoutState {
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub hidden_cols: HashSet<usize>,
+    pub freeze_rows: usize,
+    pub freeze_cols: usize,
+    pub col_formats: HashMap<usize, NumFormatMode>,
+    pub col_filters: HashMap<usize, HashSet<String>>,
+    pub filter_keep_header: bool,
+    pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+}
+
+impl SheetLayoutState {
+    pub fn from_sheet(sheet: &SheetData) -> Self {
+        let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
+        let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
+        let col_widths = (0..cols)
+            .map(|c| {
+                if let Some(&hint) = sheet.col_widths_hint.get(&c) {
+                    hint.clamp(16.0, 480.0)
+                } else {
+                    estimate_col_width(sheet, c)
+                }
+            })
+            .collect();
+        let row_heights = (0..rows)
+            .map(|r| {
+                sheet
+                    .row_heights_hint
+                    .get(&r)
+                    .copied()
+                    .unwrap_or(DEFAULT_ROW_HEIGHT)
+                    .clamp(14.0, 300.0)
+            })
+            .collect();
+
+        Self {
+            col_widths,
+            row_heights,
+            hidden_cols: HashSet::new(),
+            freeze_rows: 0,
+            freeze_cols: 0,
+            col_formats: HashMap::new(),
+            col_filters: HashMap::new(),
+            filter_keep_header: true,
+            original_rows_backup: None,
+        }
+    }
+}
+
+pub fn estimate_col_width(sheet: &SheetData, col: usize) -> f32 {
+    let mut max_units: f32 = 0.0;
+    for (r_idx, row) in sheet.rows.iter().take(250).enumerate() {
+        if let Some(&m_idx) = sheet.merge_map.get(&(r_idx, col)) {
+            if let Some(m) = sheet.merges.get(m_idx) {
+                if m.c1 > m.c0 {
+                    continue;
+                }
+            }
+        }
+        if let Some(cell) = row.get(col) {
+            let units: f32 = cell
+                .text
+                .chars()
+                .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+                .sum();
+            max_units = max_units.max(units);
+        }
+    }
+    if max_units <= 0.0 {
+        DEFAULT_COL_WIDTH
+    } else {
+        (max_units + 18.0).clamp(64.0, 240.0)
+    }
+}
+
+pub struct FilterModalState {
+    pub col: usize,
+    pub search: String,
+    pub all_values: Vec<String>,
+    pub checked: HashSet<String>,
+    pub keep_header: bool,
+}
+
+pub struct SelectionStats {
+    pub count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone)]
+pub struct SheetSnapshot {
+    pub sheet_idx: usize,
+    pub rows: Vec<Vec<CellValue>>,
+    pub formulas: HashMap<(usize, usize), String>,
+    pub merges: Vec<MergeRange>,
+    pub col_count: usize,
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub focus: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub enum UndoAction {
+    CellEdit {
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        old_cell: CellValue,
+        old_formula: Option<String>,
+        new_cell: CellValue,
+        new_formula: Option<String>,
+    },
+    SheetState {
+        before: SheetSnapshot,
+        after: SheetSnapshot,
+    },
+}
