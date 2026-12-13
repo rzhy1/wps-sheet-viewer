@@ -2048,7 +2048,7 @@ mod tests {
     #[test]
     fn test_1904_date_serial_is_normalized_for_xlsx_output() {
         let date = CellValue {
-            text: "1905-03-25".to_string(),
+            text: "1905-03-24".to_string(),
             kind: CellKind::Date,
             style_idx: 0,
             date_serial: Some(normalize_date_serial(448.0, true)),
@@ -2068,7 +2068,7 @@ mod tests {
         let layouts = vec![SheetLayoutState::from_sheet(&wb.sheets[0])];
         save_workbook_xlsx_safe(&wb, &layouts, &out, false).unwrap();
         let reopened = load_spreadsheet(&out).unwrap();
-        assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-25");
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
         let _ = std::fs::remove_file(&out);
     }
