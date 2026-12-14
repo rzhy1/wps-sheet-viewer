@@ -910,32 +910,128 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
     }
 }
 
+/// 单工作表兼容入口，供不持有 WorkbookData 的独立调用方使用。
+pub fn recalculate_sheet(sheet: &mut SheetData) {
+    let mut workbook = WorkbookData::default();
+    workbook.sheets.push(sheet.clone());
+    recalculate_workbook(&mut workbook);
+    if let Some(updated) = workbook.sheets.into_iter().next() {
+        *sheet = updated;
+    }
+}
+
 #[cfg(test)]
 mod ref_error_tests {
-    use super::recalculate_sheet;
-    use crate::model::{CellKind, SheetData};
+    use super::recalculate_workbook;
+    use crate::model::{CellKind, SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
 
     #[test]
     fn ref_error_is_evaluated_as_excel_error_value() {
-        let mut sheet = SheetData::default();
-        sheet.set_cell_text_preserve_style(0, 0, "=#REF!".to_string());
-        sheet.formulas.insert((0, 0), "=#REF!".to_string());
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=#REF!");
 
-        recalculate_sheet(&mut sheet);
+        recalculate_workbook(&mut workbook);
 
-        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
-        assert_eq!(sheet.rows[0][0].text, "#REF!");
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[idx].rows[0][0].text, "#REF!");
     }
 
     #[test]
     fn ref_error_propagates_through_arithmetic() {
-        let mut sheet = SheetData::default();
-        sheet.set_cell_text_preserve_style(0, 0, "=#REF!+1".to_string());
-        sheet.formulas.insert((0, 0), "=#REF!+1".to_string());
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=#REF!+1");
 
-        recalculate_sheet(&mut sheet);
+        recalculate_workbook(&mut workbook);
 
-        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
-        assert_eq!(sheet.rows[0][0].text, "#REF!");
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[idx].rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn evaluates_unquoted_cross_sheet_reference() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_value(&mut workbook.sheets[second], 0, 0, "41");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Sheet2!A1+1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "42");
+    }
+
+    #[test]
+    fn evaluates_quoted_sheet_names_and_escaped_apostrophes() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let spaced = add_sheet(&mut workbook, "销售 数据");
+        let escaped = add_sheet(&mut workbook, "客户'资料");
+        set_value(&mut workbook.sheets[spaced], 2, 1, "12");
+        set_value(&mut workbook.sheets[escaped], 0, 0, "30");
+        set_formula(&mut workbook.sheets[first], 0, 0, "='销售 数据'!B3+'客户''资料'!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "42");
+    }
+
+    #[test]
+    fn evaluates_sum_over_cross_sheet_range() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_value(&mut workbook.sheets[second], 0, 0, "1");
+        set_value(&mut workbook.sheets[second], 0, 1, "2");
+        set_value(&mut workbook.sheets[second], 1, 0, "3");
+        set_value(&mut workbook.sheets[second], 1, 1, "4");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=SUM(Sheet2!A1:B2)");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "10");
+    }
+
+    #[test]
+    fn missing_sheet_returns_ref_error() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Missing!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn detects_cross_sheet_circular_references() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Sheet2!A1");
+        set_formula(&mut workbook.sheets[second], 0, 0, "=Sheet1!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "#CYCLE!");
+        assert_eq!(workbook.sheets[second].rows[0][0].text, "#CYCLE!");
     }
 }
