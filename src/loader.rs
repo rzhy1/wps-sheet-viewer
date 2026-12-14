@@ -1879,7 +1879,15 @@ fn parse_external_workbook_link(
             _ => {}
         }
     }
-    Some(ExternalWorkbookLink { supbook_index: None, target, sheet_names, defined_names })
+    Some(ExternalWorkbookLink {
+        supbook_index: None,
+        target,
+        sheet_names,
+        defined_names,
+        ooxml_part_path: None,
+        ooxml_xml: None,
+        ooxml_rels_xml: None,
+    })
 }
 
 
@@ -3747,16 +3755,8 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
 
     let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
     let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
-    let rewrite_path = path.with_extension("external-links.tmp.xlsx");
-    let guard = TempFileGuard(rewrite_path.clone());
-    let target = File::create(&rewrite_path).map_err(|e| format!("创建外部链接恢复文件失败: {e}"))?;
-    let mut writer = ZipWriter::new(target);
-
-    let mut workbook_xml = None;
-    let mut workbook_rels_xml = None;
-    let mut content_types_xml = None;
+    let mut entries: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(archive.len() + links.len() * 2);
     let mut existing_names = HashSet::new();
-
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
         let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
@@ -3764,25 +3764,21 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
         let is_dir = entry.is_dir();
         let mut data = Vec::new();
         entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
-        if !is_dir {
-            match name.as_str() {
-                "xl/workbook.xml" => workbook_xml = Some(String::from_utf8(data.clone()).map_err(|e| format!("工作簿 XML 编码错误: {e}"))?),
-                "xl/_rels/workbook.xml.rels" => workbook_rels_xml = Some(String::from_utf8(data.clone()).map_err(|e| format!("工作簿关系 XML 编码错误: {e}"))?),
-                "[Content_Types].xml" => content_types_xml = Some(String::from_utf8(data.clone()).map_err(|e| format!("内容类型 XML 编码错误: {e}"))?),
-                _ => {}
-            }
-        }
-        if is_dir {
-            writer.add_directory(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
-        } else {
-            writer.start_file(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
-            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
-        }
+        entries.push((name, is_dir, data));
     }
 
-    let mut workbook_xml = workbook_xml.ok_or_else(|| "导出 XLSX 缺少 xl/workbook.xml".to_string())?;
-    let mut workbook_rels_xml = workbook_rels_xml.ok_or_else(|| "导出 XLSX 缺少 xl/_rels/workbook.xml.rels".to_string())?;
-    let mut content_types_xml = content_types_xml.ok_or_else(|| "导出 XLSX 缺少 [Content_Types].xml".to_string())?;
+    let mut workbook_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "xl/workbook.xml")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 xl/workbook.xml".to_string())?
+    ).map_err(|e| format!("工作簿 XML 编码错误: {e}"))?;
+    let mut workbook_rels_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "xl/_rels/workbook.xml.rels")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 xl/_rels/workbook.xml.rels".to_string())?
+    ).map_err(|e| format!("工作簿关系 XML 编码错误: {e}"))?;
+    let mut content_types_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "[Content_Types].xml")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 [Content_Types].xml".to_string())?
+    ).map_err(|e| format!("内容类型 XML 编码错误: {e}"))?;
 
     let mut reference_nodes = String::new();
     let mut relationship_nodes = String::new();
@@ -3801,8 +3797,9 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
         if existing_names.contains(part) || existing_names.contains(&rels_path) {
             return Err(format!("导出 XLSX 已存在外部链接部件，拒绝覆盖: {part}"));
         }
-        if !is_well_formed_xml(std::str::from_utf8(xml).map_err(|e| format!("外部链接 XML 编码错误: {e}"))?)
-            || !is_well_formed_xml(std::str::from_utf8(rels).map_err(|e| format!("外部链接关系 XML 编码错误: {e}"))?) {
+        let xml_text = std::str::from_utf8(xml).map_err(|e| format!("外部链接 XML 编码错误: {e}"))?;
+        let rels_text = std::str::from_utf8(rels).map_err(|e| format!("外部链接关系 XML 编码错误: {e}"))?;
+        if !is_well_formed_xml(xml_text) || !is_well_formed_xml(rels_text) {
             return Err(format!("外部链接原始 XML 不合法: {part}"));
         }
 
@@ -3837,60 +3834,29 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
     let types_insert = content_types_xml.find("</Types>").ok_or_else(|| "内容类型 XML 缺少结束标签".to_string())?;
     content_types_xml.insert_str(types_insert, &content_type_nodes);
 
+    let rewrite_path = path.with_extension("external-links.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target_file = File::create(&rewrite_path).map_err(|e| format!("创建外部链接恢复文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target_file);
+    for (name, is_dir, original_data) in entries {
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
+            continue;
+        }
+        writer.start_file(name.as_str(), SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
+        let replacement = match name.as_str() {
+            "xl/workbook.xml" => workbook_xml.as_bytes(),
+            "xl/_rels/workbook.xml.rels" => workbook_rels_xml.as_bytes(),
+            "[Content_Types].xml" => content_types_xml.as_bytes(),
+            _ => original_data.as_slice(),
+        };
+        writer.write_all(replacement).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+    }
     for (name, bytes) in restored_parts {
         writer.start_file(name, SimpleFileOptions::default()).map_err(|e| format!("添加外部链接部件失败: {e}"))?;
         writer.write_all(&bytes).map_err(|e| format!("写入外部链接部件失败: {e}"))?;
     }
-    for (name, xml) in [
-        ("xl/workbook.xml", workbook_xml),
-        ("xl/_rels/workbook.xml.rels", workbook_rels_xml),
-        ("[Content_Types].xml", content_types_xml),
-    ] {
-        // 这些部件已在 ZIP 中写入；重新创建一个 ZIP 时不能重复添加。
-        // 通过上方复制阶段保留的内容需要在复制时替换，因此此处不重复写入。
-        let _ = (name, xml);
-    }
-
     writer.finish().map_err(|e| format!("完成外部链接 ZIP 恢复失败: {e}"))?;
-    // 上面的 ZIP 复制已完成；为避免重复条目，XML 更新由独立的第二遍重写完成。
-    rewrite_external_link_metadata_xml(&rewrite_path, &workbook_xml, &workbook_rels_xml, &content_types_xml)?;
-    replace_file_safely(&rewrite_path, path, false)?;
-    drop(guard);
-    Ok(())
-}
-
-fn rewrite_external_link_metadata_xml(
-    path: &Path,
-    workbook_xml: &str,
-    workbook_rels_xml: &str,
-    content_types_xml: &str,
-) -> Result<(), String> {
-    let source = File::open(path).map_err(|e| format!("重新打开外部链接临时 XLSX 失败: {e}"))?;
-    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取外部链接临时 XLSX 失败: {e}"))?;
-    let rewrite_path = path.with_extension("external-links-xml.tmp.xlsx");
-    let guard = TempFileGuard(rewrite_path.clone());
-    let target = File::create(&rewrite_path).map_err(|e| format!("创建外部链接 XML 重写文件失败: {e}"))?;
-    let mut writer = ZipWriter::new(target);
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
-        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
-        let is_dir = entry.is_dir();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
-        let replacement = match name.as_str() {
-            "xl/workbook.xml" => Some(workbook_xml.as_bytes()),
-            "xl/_rels/workbook.xml.rels" => Some(workbook_rels_xml.as_bytes()),
-            "[Content_Types].xml" => Some(content_types_xml.as_bytes()),
-            _ => None,
-        };
-        if is_dir {
-            writer.add_directory(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
-        } else {
-            writer.start_file(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
-            writer.write_all(replacement.unwrap_or(&data)).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
-        }
-    }
-    writer.finish().map_err(|e| format!("完成外部链接 XML ZIP 重写失败: {e}"))?;
     replace_file_safely(&rewrite_path, path, false)?;
     drop(guard);
     Ok(())
