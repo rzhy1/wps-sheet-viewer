@@ -181,7 +181,7 @@ fn biff_defined_name_formula(
         let link = supbooks.get(supbook_index as usize)?.as_ref()?;
         let target = link.target.as_deref()?;
         let sheet = link.sheet_names.get(sheet_index)?;
-        let target = target.strip_prefix("file:///").unwrap_or(target).replace('/', char::from(92));
+        let target = target.strip_prefix("file:///").unwrap_or(target).replace('/', "\\");
         let (directory, file_name) = target.rsplit_once(char::from(92)).unwrap_or(("", target.as_str()));
         if file_name.is_empty() { return None; }
         let qualifier = if directory.is_empty() {
