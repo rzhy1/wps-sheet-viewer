@@ -1,4 +1,4 @@
-use crate::model::{CellKind, CellValue, SheetData};
+use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
 use crate::theme::parse_excel_coord;
 use std::collections::{HashMap, HashSet};
 
@@ -80,6 +80,8 @@ enum Tok {
     Num(f64),
     Str(String),
     Ident(String),
+    QuotedIdent(String),
+    Bang,
     Plus,
     Minus,
     Star,
@@ -154,6 +156,34 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
             ':' => {
                 tokens.push(Tok::Colon);
                 i += 1;
+            }
+            '!' => {
+                tokens.push(Tok::Bang);
+                i += 1;
+            }
+            '\'' => {
+                i += 1;
+                let mut name = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            name.push('\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err(());
+                }
+                tokens.push(Tok::QuotedIdent(name));
             }
             '=' => {
                 tokens.push(Tok::Eq);
@@ -237,7 +267,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
 
 enum EvalArg {
     Val(FVal),
-    Range((usize, usize), (usize, usize)),
+    Range { sheet_idx: usize, start: (usize, usize), end: (usize, usize) },
 }
 
 enum EvalOutcome {
@@ -245,42 +275,78 @@ enum EvalOutcome {
     Unsupported,
 }
 
+enum RefParse {
+    NotRef,
+    Valid { sheet_idx: usize, row: usize, col: usize, consumed: usize },
+    MissingSheet { consumed: usize },
+}
+
 struct Evaluator<'a> {
-    sheet: &'a SheetData,
-    cache: &'a mut HashMap<(usize, usize), Result<FVal, ()>>,
-    visiting: &'a mut HashSet<(usize, usize)>,
+    workbook: &'a WorkbookData,
+    current_sheet_idx: usize,
+    cache: &'a mut HashMap<(usize, usize, usize), Result<FVal, ()>>,
+    visiting: &'a mut HashSet<(usize, usize, usize)>,
 }
 
 impl<'a> Evaluator<'a> {
-    fn eval_cell(&mut self, r: usize, c: usize) -> Result<FVal, ()> {
-        if let Some(cached) = self.cache.get(&(r, c)) {
+    fn find_sheet(&self, name: &str) -> Option<usize> {
+        let target = name.to_lowercase();
+        self.workbook.sheets.iter().position(|sheet| sheet.name.to_lowercase() == target)
+    }
+
+    fn parse_reference_at(&self, tokens: &[Tok], pos: usize, default_sheet: usize) -> RefParse {
+        match (tokens.get(pos), tokens.get(pos + 1), tokens.get(pos + 2)) {
+            (Some(Tok::Ident(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord)))
+            | (Some(Tok::QuotedIdent(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord))) => {
+                let Some((row, col)) = parse_excel_coord(coord) else { return RefParse::NotRef; };
+                match self.find_sheet(sheet_name) {
+                    Some(sheet_idx) => RefParse::Valid { sheet_idx, row, col, consumed: 3 },
+                    None => RefParse::MissingSheet { consumed: 3 },
+                }
+            }
+            (Some(Tok::Ident(coord)), _, _) => match parse_excel_coord(coord) {
+                Some((row, col)) => RefParse::Valid { sheet_idx: default_sheet, row, col, consumed: 1 },
+                None => RefParse::NotRef,
+            },
+            _ => RefParse::NotRef,
+        }
+    }
+
+    fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, ()> {
+        let key = (sheet_idx, r, c);
+        if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
-        if let Some(formula) = self.sheet.formulas.get(&(r, c)) {
-            if !self.visiting.insert((r, c)) {
+        let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
+            return Ok(FVal::Err("#REF!"));
+        };
+        if let Some(formula) = sheet.formulas.get(&(r, c)).cloned() {
+            if !self.visiting.insert(key) {
                 return Ok(FVal::Err("#CYCLE!"));
             }
-            let res = self.eval_formula_str(formula);
-            self.visiting.remove(&(r, c));
+            let previous_sheet = self.current_sheet_idx;
+            self.current_sheet_idx = sheet_idx;
+            let res = self.eval_formula_str(&formula);
+            self.current_sheet_idx = previous_sheet;
+            self.visiting.remove(&key);
             match res {
                 EvalOutcome::Value(v) => {
-                    self.cache.insert((r, c), Ok(v.clone()));
+                    self.cache.insert(key, Ok(v.clone()));
                     Ok(v)
                 }
                 EvalOutcome::Unsupported => {
-                    // 遇到尚未支持的复杂函数，保留原缓存展示值
-                    let fallback = self.raw_cell_to_fval(r, c);
-                    self.cache.insert((r, c), Ok(fallback.clone()));
+                    let fallback = self.raw_cell_to_fval(sheet_idx, r, c);
+                    self.cache.insert(key, Ok(fallback.clone()));
                     Err(())
                 }
             }
         } else {
-            Ok(self.raw_cell_to_fval(r, c))
+            Ok(self.raw_cell_to_fval(sheet_idx, r, c))
         }
     }
 
-    fn raw_cell_to_fval(&self, r: usize, c: usize) -> FVal {
-        let Some(cell) = self.sheet.rows.get(r).and_then(|rw| rw.get(c)) else {
+    fn raw_cell_to_fval(&self, sheet_idx: usize, r: usize, c: usize) -> FVal {
+        let Some(cell) = self.workbook.sheets.get(sheet_idx).and_then(|sheet| sheet.rows.get(r)).and_then(|rw| rw.get(c)) else {
             return FVal::Empty;
         };
         match cell.kind {
@@ -427,9 +493,20 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
-        let Some(tok) = t.get(*p).cloned() else {
-            return Err(());
-        };
+        match self.parse_reference_at(t, *p, self.current_sheet_idx) {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                *p += consumed;
+                return self.eval_cell(sheet_idx, row, col)
+                    .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, row, col)));
+            }
+            RefParse::MissingSheet { consumed } => {
+                *p += consumed;
+                return Ok(FVal::Err("#REF!"));
+            }
+            RefParse::NotRef => {}
+        }
+
+        let Some(tok) = t.get(*p).cloned() else { return Err(()); };
         match tok {
             Tok::RefError => {
                 *p += 1;
@@ -446,9 +523,7 @@ impl<'a> Evaluator<'a> {
             Tok::LParen => {
                 *p += 1;
                 let v = self.parse_cmp(t, p)?;
-                if t.get(*p) != Some(&Tok::RParen) {
-                    return Err(());
-                }
+                if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
                 *p += 1;
                 Ok(v)
             }
@@ -467,18 +542,13 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     }
-                    if t.get(*p) != Some(&Tok::RParen) {
-                        return Err(());
-                    }
+                    if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
                     *p += 1;
                     self.eval_function(&name.to_ascii_uppercase(), args)
                 } else if name.eq_ignore_ascii_case("TRUE") {
                     Ok(FVal::Bool(true))
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
-                } else if let Some((r, c)) = parse_excel_coord(&name) {
-                    self.eval_cell(r, c)
-                        .or_else(|_| Ok(self.raw_cell_to_fval(r, c)))
                 } else {
                     Err(())
                 }
@@ -488,16 +558,44 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, ()> {
-        if let (Some(Tok::Ident(a)), Some(Tok::Colon), Some(Tok::Ident(b))) =
-            (t.get(*p), t.get(*p + 1), t.get(*p + 2))
-        {
-            if let (Some((r0, c0)), Some((r1, c1))) = (parse_excel_coord(a), parse_excel_coord(b)) {
-                *p += 3;
-                return Ok(EvalArg::Range(
-                    (r0.min(r1), c0.min(c1)),
-                    (r0.max(r1), c0.max(c1)),
-                ));
+        let first_pos = *p;
+        match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let colon_pos = first_pos + consumed;
+                if t.get(colon_pos) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(t, colon_pos + 1, sheet_idx) {
+                        RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
+                            if end_sheet == sheet_idx => {
+                                *p = colon_pos + 1 + end_consumed;
+                                return Ok(EvalArg::Range {
+                                    sheet_idx,
+                                    start: (row.min(end_row), col.min(end_col)),
+                                    end: (row.max(end_row), col.max(end_col)),
+                                });
+                            }
+                        RefParse::MissingSheet { consumed } => {
+                            *p = colon_pos + 1 + consumed;
+                            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                        }
+                        _ => {}
+                    }
+                }
+                *p = first_pos + consumed;
+                return Ok(EvalArg::Val(self.eval_cell(sheet_idx, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))));
             }
+            RefParse::MissingSheet { consumed } => {
+                *p = first_pos + consumed;
+                if t.get(*p) == Some(&Tok::Colon) {
+                    *p += 1;
+                    if let RefParse::Valid { consumed, .. } | RefParse::MissingSheet { consumed } =
+                        self.parse_reference_at(t, *p, self.current_sheet_idx) {
+                        *p += consumed;
+                    }
+                }
+                return Ok(EvalArg::Val(FVal::Err("#REF!")));
+            }
+            RefParse::NotRef => {}
         }
         Ok(EvalArg::Val(self.parse_cmp(t, p)?))
     }
@@ -510,21 +608,20 @@ impl<'a> Evaluator<'a> {
                     FVal::Num(n) => nums.push(*n),
                     FVal::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
                     FVal::Text(s) => {
-                        if let Ok(n) = s.trim().parse::<f64>() {
-                            nums.push(n);
-                        }
+                        if let Ok(n) = s.trim().parse::<f64>() { nums.push(n); }
                     }
                     FVal::Empty => {}
                     FVal::Err(e) => return Err(e),
                 },
-                EvalArg::Range((r0, c0), (r1, c1)) => {
-                    let max_r = (*r1).min(self.sheet.rows.len().saturating_sub(1));
-                    let max_c = (*c1).min(self.sheet.col_count.saturating_sub(1));
+                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
+                    let max_r = (*r1).min(sheet.rows.len().saturating_sub(1));
+                    let max_c = (*c1).min(sheet.col_count.saturating_sub(1));
+                    if sheet.rows.is_empty() || sheet.col_count == 0 { continue; }
                     for r in *r0..=max_r {
                         for c in *c0..=max_c {
-                            let v = self
-                                .eval_cell(r, c)
-                                .unwrap_or_else(|_| self.raw_cell_to_fval(r, c));
+                            let v = self.eval_cell(*sheet_idx, r, c)
+                                .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, r, c));
                             match v {
                                 FVal::Num(n) => nums.push(n),
                                 FVal::Err(e) => return Err(e),
@@ -543,14 +640,18 @@ impl<'a> Evaluator<'a> {
         for arg in args {
             match arg {
                 EvalArg::Val(v) => vals.push(v.clone()),
-                EvalArg::Range((r0, c0), (r1, c1)) => {
-                    let max_r = (*r1).min(self.sheet.rows.len().saturating_sub(1));
-                    let max_c = (*c1).min(self.sheet.col_count.saturating_sub(1));
+                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                        vals.push(FVal::Err("#REF!"));
+                        continue;
+                    };
+                    let max_r = (*r1).min(sheet.rows.len().saturating_sub(1));
+                    let max_c = (*c1).min(sheet.col_count.saturating_sub(1));
+                    if sheet.rows.is_empty() || sheet.col_count == 0 { continue; }
                     for r in *r0..=max_r {
                         for c in *c0..=max_c {
-                            let v = self
-                                .eval_cell(r, c)
-                                .unwrap_or_else(|_| self.raw_cell_to_fval(r, c));
+                            let v = self.eval_cell(*sheet_idx, r, c)
+                                .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, r, c));
                             vals.push(v);
                         }
                     }
@@ -768,90 +869,169 @@ fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
     FVal::Bool(res)
 }
 
-/// 重新计算工作表内所有支持求值的公式单元格
-pub fn recalculate_sheet(sheet: &mut SheetData) {
-    if sheet.formulas.is_empty() {
-        return;
-    }
-    let coords: Vec<(usize, usize)> = sheet.formulas.keys().copied().collect();
+/// 在整个工作簿范围内重新计算公式，跨表引用与循环检测均以工作表索引区分。
+pub fn recalculate_workbook(workbook: &mut WorkbookData) {
+    let coords: Vec<(usize, usize, usize)> = workbook.sheets.iter().enumerate()
+        .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
+            .map(move |&(r, c)| (sheet_idx, r, c)))
+        .collect();
+    if coords.is_empty() { return; }
+
     let mut cache = HashMap::new();
     let mut visiting = HashSet::new();
-
     {
         let mut eval = Evaluator {
-            sheet,
+            workbook,
+            current_sheet_idx: 0,
             cache: &mut cache,
             visiting: &mut visiting,
         };
-        for &(r, c) in &coords {
-            let _ = eval.eval_cell(r, c);
+        for &(sheet_idx, r, c) in &coords {
+            let _ = eval.eval_cell(sheet_idx, r, c);
         }
     }
 
-    for (r, c) in coords {
-        if let Some(Ok(val)) = cache.get(&(r, c)) {
-            if sheet.rows.len() <= r {
-                sheet.rows.resize_with(r + 1, Vec::new);
-            }
-            if sheet.rows[r].len() <= c {
-                sheet.rows[r].resize_with(c + 1, CellValue::default);
-            }
+    for (sheet_idx, r, c) in coords {
+        if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
+            let Some(sheet) = workbook.sheets.get_mut(sheet_idx) else { continue; };
+            if sheet.rows.len() <= r { sheet.rows.resize_with(r + 1, Vec::new); }
+            if sheet.rows[r].len() <= c { sheet.rows[r].resize_with(c + 1, CellValue::default); }
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) => (clean_float(*n), CellKind::Number),
-                FVal::Text(s) => (
-                    s.clone(),
-                    if s.is_empty() {
-                        CellKind::Empty
-                    } else {
-                        CellKind::Text
-                    },
-                ),
-                FVal::Bool(b) => (
-                    if *b { "TRUE" } else { "FALSE" }.to_string(),
-                    CellKind::Bool,
-                ),
+                FVal::Text(s) => (s.clone(), if s.is_empty() { CellKind::Empty } else { CellKind::Text }),
+                FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
                 FVal::Empty => ("0".to_string(), CellKind::Number),
                 FVal::Err(e) => ((*e).to_string(), CellKind::Error),
             };
-            sheet.rows[r][c] = CellValue {
-                text,
-                kind,
-                style_idx,
-                date_serial: None,
-            };
+            sheet.rows[r][c] = CellValue { text, kind, style_idx, date_serial: None };
             sheet.col_count = sheet.col_count.max(c + 1);
         }
     }
 }
 
+/// 单工作表兼容入口，供不持有 WorkbookData 的独立调用方使用。
+pub fn recalculate_sheet(sheet: &mut SheetData) {
+    let mut workbook = WorkbookData::default();
+    workbook.sheets.push(sheet.clone());
+    recalculate_workbook(&mut workbook);
+    if let Some(updated) = workbook.sheets.into_iter().next() {
+        *sheet = updated;
+    }
+}
 
 #[cfg(test)]
 mod ref_error_tests {
-    use super::recalculate_sheet;
-    use crate::model::{CellKind, SheetData};
+    use super::recalculate_workbook;
+    use crate::model::{CellKind, SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
 
     #[test]
     fn ref_error_is_evaluated_as_excel_error_value() {
-        let mut sheet = SheetData::default();
-        sheet.set_cell_text_preserve_style(0, 0, "=#REF!".to_string());
-        sheet.formulas.insert((0, 0), "=#REF!".to_string());
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=#REF!");
 
-        recalculate_sheet(&mut sheet);
+        recalculate_workbook(&mut workbook);
 
-        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
-        assert_eq!(sheet.rows[0][0].text, "#REF!");
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[idx].rows[0][0].text, "#REF!");
     }
 
     #[test]
     fn ref_error_propagates_through_arithmetic() {
-        let mut sheet = SheetData::default();
-        sheet.set_cell_text_preserve_style(0, 0, "=#REF!+1".to_string());
-        sheet.formulas.insert((0, 0), "=#REF!+1".to_string());
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=#REF!+1");
 
-        recalculate_sheet(&mut sheet);
+        recalculate_workbook(&mut workbook);
 
-        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
-        assert_eq!(sheet.rows[0][0].text, "#REF!");
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[idx].rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn evaluates_unquoted_cross_sheet_reference() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_value(&mut workbook.sheets[second], 0, 0, "41");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Sheet2!A1+1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "42");
+    }
+
+    #[test]
+    fn evaluates_quoted_sheet_names_and_escaped_apostrophes() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let spaced = add_sheet(&mut workbook, "销售 数据");
+        let escaped = add_sheet(&mut workbook, "客户'资料");
+        set_value(&mut workbook.sheets[spaced], 2, 1, "12");
+        set_value(&mut workbook.sheets[escaped], 0, 0, "30");
+        set_formula(&mut workbook.sheets[first], 0, 0, "='销售 数据'!B3+'客户''资料'!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "42");
+    }
+
+    #[test]
+    fn evaluates_sum_over_cross_sheet_range() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_value(&mut workbook.sheets[second], 0, 0, "1");
+        set_value(&mut workbook.sheets[second], 0, 1, "2");
+        set_value(&mut workbook.sheets[second], 1, 0, "3");
+        set_value(&mut workbook.sheets[second], 1, 1, "4");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=SUM(Sheet2!A1:B2)");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "10");
+    }
+
+    #[test]
+    fn missing_sheet_returns_ref_error() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Missing!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn detects_cross_sheet_circular_references() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let second = add_sheet(&mut workbook, "Sheet2");
+        set_formula(&mut workbook.sheets[first], 0, 0, "=Sheet2!A1");
+        set_formula(&mut workbook.sheets[second], 0, 0, "=Sheet1!A1");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[first].rows[0][0].text, "#CYCLE!");
+        assert_eq!(workbook.sheets[second].rows[0][0].text, "#CYCLE!");
     }
 }
