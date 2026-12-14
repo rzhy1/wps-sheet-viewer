@@ -550,6 +550,8 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     }
 
     let mut matched_sheet = false;
+    let mut row_style_cell_budget = 2_000_000usize;
+    let mut row_style_budget_exceeded = false;
     for sheet in &mut workbook.sheets {
         if let Some(widths) = parsed.col_widths_by_sheet.get(&sheet.name) {
             sheet.col_widths_hint = widths.clone();
@@ -599,6 +601,12 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 if end_col <= first_col {
                     continue;
                 }
+                let row_style_cells = end_col - first_col;
+                if row_style_cells > row_style_cell_budget {
+                    row_style_budget_exceeded = true;
+                    continue;
+                }
+                row_style_cell_budget -= row_style_cells;
                 if sheet.rows.len() <= row {
                     sheet.rows.resize_with(row + 1, Vec::new);
                 }
@@ -613,6 +621,12 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 sheet.col_count = sheet.col_count.max(end_col);
             }
         }
+    }
+    if row_style_budget_exceeded {
+        workbook.risk_info.metadata_scan_incomplete = true;
+        workbook.risk_info.notes.push(
+            "BIFF 行默认样式展开超过安全单元格预算，部分空白单元格行格式未展开。".to_string(),
+        );
     }
     matched_sheet
 }
