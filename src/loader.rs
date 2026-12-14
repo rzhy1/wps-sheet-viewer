@@ -52,6 +52,9 @@ struct BiffStyleData {
     unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
     has_external_supbooks: bool,
     defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
+    defined_names: Vec<DefinedName>,
+    defined_name_record_count: usize,
+    unresolved_defined_name_count: usize,
     freeze_panes_by_sheet: HashMap<String, (usize, usize)>,
     auto_filter_ranges_by_sheet: HashMap<String, AutoFilterRange>,
 }
@@ -140,6 +143,121 @@ fn biff_formula_has_unresolvable_xref(
         offset += payload_len;
     }
     false
+}
+
+fn biff_defined_name_formula(
+    tokens: &[u8],
+    local_sheet_id: Option<usize>,
+    extern_sheets: &[(u16, u16, u16)],
+    sheet_offsets: &[(String, usize)],
+) -> Option<(String, bool)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let token = tokens[0];
+    let base = if (0x40..=0x9F).contains(&token) {
+        (token & 0x1F) | 0x20
+    } else {
+        token
+    };
+    let cell_ref = |row: u16, col_word: u16| -> Option<String> {
+        if col_word & 0xC000 != 0 {
+            return None;
+        }
+        let col = (col_word & 0x3FFF) as usize;
+        if row as usize >= 1_048_576 || col >= 16_384 {
+            return None;
+        }
+        Some(format!("${}${}", col_to_excel_name(col), row as usize + 1))
+    };
+    let sheet_prefix = |sheet_index: usize| -> Option<String> {
+        let name = &sheet_offsets.get(sheet_index)?.0;
+        Some(format!("'{}'!", name.replace('\'', "''")))
+    };
+    let unresolved = || Some(("#REF!".to_string(), true));
+
+    match base {
+        0x3B if tokens.len() == 11 => {
+            let xti = biff_u16(tokens, 1)? as usize;
+            let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) else {
+                return unresolved();
+            };
+            if *supbook != 0 || first_sheet != last_sheet {
+                return unresolved();
+            }
+            let Some(prefix) = sheet_prefix(*first_sheet as usize) else {
+                return unresolved();
+            };
+            let Some(first) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 7)?) else {
+                return unresolved();
+            };
+            let Some(last) = cell_ref(biff_u16(tokens, 5)?, biff_u16(tokens, 9)?) else {
+                return unresolved();
+            };
+            Some((format!("{prefix}{first}:{last}"), false))
+        }
+        0x3A if tokens.len() == 7 => {
+            let xti = biff_u16(tokens, 1)? as usize;
+            let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) else {
+                return unresolved();
+            };
+            if *supbook != 0 || first_sheet != last_sheet {
+                return unresolved();
+            }
+            let Some(prefix) = sheet_prefix(*first_sheet as usize) else {
+                return unresolved();
+            };
+            let Some(reference) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 5)?) else {
+                return unresolved();
+            };
+            Some((format!("{prefix}{reference}"), false))
+        }
+        0x25 if tokens.len() == 9 => {
+            let Some(first) = cell_ref(biff_u16(tokens, 1)?, biff_u16(tokens, 5)?) else {
+                return unresolved();
+            };
+            let Some(last) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 7)?) else {
+                return unresolved();
+            };
+            let prefix = local_sheet_id.and_then(|idx| sheet_prefix(idx)).unwrap_or_default();
+            Some((format!("{prefix}{first}:{last}"), false))
+        }
+        0x24 if tokens.len() == 5 => {
+            let Some(reference) = cell_ref(biff_u16(tokens, 1)?, biff_u16(tokens, 3)?) else {
+                return unresolved();
+            };
+            let prefix = local_sheet_id.and_then(|idx| sheet_prefix(idx)).unwrap_or_default();
+            Some((format!("{prefix}{reference}"), false))
+        }
+        0x1E if tokens.len() == 3 => Some((biff_u16(tokens, 1)?.to_string(), false)),
+        0x1F if tokens.len() == 9 => {
+            let value = f64::from_le_bytes(tokens[1..9].try_into().ok()?);
+            value.is_finite().then(|| (value.to_string(), false)).or_else(unresolved)
+        }
+        0x1D if tokens.len() == 2 => Some((if tokens[1] == 0 { "FALSE" } else { "TRUE" }.to_string(), false)),
+        0x1C if tokens.len() == 2 => {
+            let error = match tokens[1] {
+                0x00 => "#NULL!",
+                0x07 => "#DIV/0!",
+                0x0F => "#VALUE!",
+                0x17 => "#REF!",
+                0x1D => "#NAME?",
+                0x24 => "#NUM!",
+                0x2A => "#N/A",
+                _ => "#REF!",
+            };
+            Some((error.to_string(), error == "#REF!" || error == "#NAME?"))
+        }
+        0x17 if tokens.len() >= 3 => {
+            let count = tokens[1] as usize;
+            let flags = tokens[2];
+            let Some(value) = decode_biff8_chars(&tokens[3..], count, flags) else {
+                return unresolved();
+            };
+            Some((format!("\"{}\"", value.replace('"', "\"\"")), false))
+        }
+        _ => unresolved(),
+    }
 }
 
 fn biff_builtin_filter_range(
@@ -344,6 +462,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
     let mut defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)> = Vec::new();
+    let mut raw_defined_names: Vec<(Option<String>, Option<usize>, bool, Vec<u8>)> = Vec::new();
     let mut raw_filter_name_formulas: Vec<Vec<u8>> = Vec::new();
     let mut extern_sheets: Vec<(u16, u16, u16)> = Vec::new();
     let mut has_external_supbooks = false;
@@ -411,23 +530,38 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             0x0018 if payload.len() >= 14 => {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
-                let builtin_name = if flags & 0x0020 != 0 && payload[3] == 1 && payload.len() >= 16 {
-                    biff_builtin_defined_name(payload[15]).map(|name| name.to_string())
+                let is_builtin = flags & 0x0020 != 0;
+                let name_len = payload[3] as usize;
+                let formula_len = biff_u16(payload, 4)? as usize;
+                let local_sheet_id = (local_sheet > 0 && local_sheet < u16::MAX)
+                    .then_some(local_sheet.saturating_sub(1) as usize);
+                let hidden = flags & 0x0001 != 0;
+                let name_flags = *payload.get(14)?;
+                let name_byte_len = if is_builtin {
+                    1
+                } else if name_flags & 0x01 != 0 {
+                    name_len.checked_mul(2)?
+                } else {
+                    name_len
+                };
+                let name = if is_builtin {
+                    payload.get(15).and_then(|code| biff_builtin_defined_name(*code)).map(str::to_string)
+                } else {
+                    decode_biff8_chars(payload.get(15..15usize.checked_add(name_byte_len)?)?, name_len, name_flags)
+                };
+                let formula_start = 15usize.checked_add(name_byte_len)?;
+                if let Some(tokens) = payload.get(formula_start..formula_start.checked_add(formula_len)?) {
+                    if name.as_deref() == Some("_FilterDatabase") {
+                        raw_filter_name_formulas.push(tokens.to_vec());
+                    }
+                    raw_defined_names.push((name, local_sheet_id, hidden, tokens.to_vec()));
+                }
+                let builtin_name = if is_builtin {
+                    payload.get(15).and_then(|code| biff_builtin_defined_name(*code)).map(str::to_string)
                 } else {
                     None
                 };
-                if builtin_name.as_deref() == Some("_FilterDatabase") {
-                    let formula_len = biff_u16(payload, 4)? as usize;
-                    if let Some(tokens) = payload.get(16..16usize.checked_add(formula_len)?) {
-                        raw_filter_name_formulas.push(tokens.to_vec());
-                    }
-                }
-                defined_name_scopes.push((
-                    (local_sheet > 0 && local_sheet < u16::MAX)
-                        .then_some(local_sheet.saturating_sub(1) as usize),
-                    flags & 0x0001 != 0,
-                    builtin_name,
-                ));
+                defined_name_scopes.push((local_sheet_id, hidden, builtin_name));
             }
             0x0085 if payload.len() >= 8 => {
                 let sheet_offset = biff_u32(payload, 0)? as usize;
@@ -510,6 +644,31 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
 
         styles.push(style);
         xf_to_style_idx.push((styles.len() - 1) as u32);
+    }
+
+    let mut defined_names = Vec::new();
+    let mut unresolved_defined_name_count = 0usize;
+    for (name, local_sheet_id, hidden, tokens) in &raw_defined_names {
+        let Some(name) = name.as_ref().filter(|name| !name.trim().is_empty()) else {
+            continue;
+        };
+        let Some((formula, unresolved)) = biff_defined_name_formula(
+            tokens,
+            *local_sheet_id,
+            &extern_sheets,
+            &sheet_offsets,
+        ) else {
+            continue;
+        };
+        if unresolved {
+            unresolved_defined_name_count += 1;
+        }
+        defined_names.push(DefinedName {
+            name: name.clone(),
+            formula,
+            local_sheet_id: *local_sheet_id,
+            hidden: *hidden,
+        });
     }
 
     let mut cells_by_sheet = HashMap::new();
@@ -686,6 +845,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         unresolvable_formula_cells_by_sheet,
         has_external_supbooks,
         defined_name_scopes,
+        defined_name_record_count: raw_defined_names.len(),
+        unresolved_defined_name_count,
+        defined_names,
         freeze_panes_by_sheet,
         auto_filter_ranges_by_sheet,
     })
@@ -713,8 +875,25 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         return false;
     };
 
-    // Calamine 已解析 NAME 记录的名称与公式；这里补回 BIFF 中的局部作用域和 hidden 标记。
-    if parsed.defined_name_scopes.len() == workbook.risk_info.defined_names.len() {
+    // Calamine 对部分 WPS OLE2/BIFF 工作簿不返回 NAME 记录；此时从原始 BIFF NAME 中恢复名称、公式与作用域。
+    if parsed.defined_name_record_count > 0 {
+        workbook.risk_info.defined_names_count = parsed.defined_name_record_count;
+    }
+    if workbook.risk_info.defined_names.is_empty() && !parsed.defined_names.is_empty() {
+        workbook.risk_info.defined_names = parsed.defined_names.clone();
+        workbook.risk_info.notes.push(format!(
+            "已从 BIFF NAME 记录恢复 {} 个命名定义（共检测到 {} 个）。",
+            parsed.defined_names.len(), parsed.defined_name_record_count
+        ));
+        if parsed.unresolved_defined_name_count > 0 {
+            workbook.risk_info.has_external_links = true;
+            workbook.risk_info.has_unsupported_parts = true;
+            workbook.risk_info.notes.push(format!(
+                "其中 {} 个名称公式引用外部工作簿或包含当前解析器不支持的 BIFF 公式标记，已按 #REF! 保存；这些名称的原始计算语义无法保证。",
+                parsed.unresolved_defined_name_count
+            ));
+        }
+    } else if parsed.defined_name_scopes.len() == workbook.risk_info.defined_names.len() {
         for (defined_name, (local_sheet_id, hidden, builtin_name)) in workbook
             .risk_info
             .defined_names
