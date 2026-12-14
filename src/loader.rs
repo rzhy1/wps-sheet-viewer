@@ -275,6 +275,8 @@ where
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
             row_heights_hint: HashMap::new(),
+            hidden_rows_hint: HashSet::new(),
+            hidden_cols_hint: HashSet::new(),
             col_count,
         };
         sheet.rebuild_merge_map();
@@ -1927,12 +1929,7 @@ pub fn save_workbook_xlsx_safe(
                 ws.set_column_width(c as u16, excel_chars)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
-            let hidden_columns: HashSet<usize> = sheet
-                .hidden_cols_hint
-                .union(&l.hidden_cols)
-                .copied()
-                .collect();
-            for c in hidden_columns {
+            for &c in &l.hidden_cols {
                 if c >= 16_384 {
                     return Err(format!("工作表 [{}] 隐藏列坐标超出 XLSX 上限", sheet.name));
                 }
@@ -2405,6 +2402,8 @@ mod tests {
             styles: vec![CellStyle::default(), style_pct],
             col_widths_hint: HashMap::new(),
             row_heights_hint: HashMap::new(),
+            hidden_rows_hint: HashSet::new(),
+            hidden_cols_hint: HashSet::new(),
             col_count: 2,
         };
         sheet1.rebuild_merge_map();
