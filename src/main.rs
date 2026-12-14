@@ -483,6 +483,12 @@ impl ViewerApp {
         }
         let wb = self.workbook.as_ref()?;
         let sheet = wb.sheets.get(self.active_sheet)?;
+        let selected_rows = r1.saturating_sub(r0).saturating_add(1);
+        let selected_cols = c1.saturating_sub(c0).saturating_add(1);
+        // 全选或超大矩形选区不做逐格统计，避免稀疏大表因扫描大量空行而卡死。
+        if selected_rows.saturating_mul(selected_cols) > 150_000 {
+            return None;
+        }
         let r_end = r1.min(sheet.rows.len().saturating_sub(1));
 
         let mut count = 0usize;
@@ -2008,5 +2014,33 @@ mod row_insert_app_regression_tests {
             app.status_toast.as_deref(),
             Some("已在第 3 行上方插入空白行")
         );
+    }
+}
+
+
+#[cfg(test)]
+mod large_selection_stats_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn large_sparse_full_sheet_selection_skips_expensive_stats_scan() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![Vec::new(); 150_001];
+        sheet.col_count = 16_384;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "large-selection.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((150_000, 16_383));
+
+        assert!(app.compute_selection_stats().is_none());
     }
 }
