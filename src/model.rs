@@ -293,6 +293,8 @@ pub struct SheetData {
     pub formulas: HashMap<(usize, usize), String>,
     pub merges: Vec<MergeRange>,
     pub auto_filter_range: Option<AutoFilterRange>,
+    /// 原始 OOXML autoFilter 元素（含 filterColumn / sortState），用于无损往返保留。
+    pub auto_filter_xml: Option<String>,
     pub merge_map: HashMap<(usize, usize), usize>,
     pub styles: Vec<CellStyle>,
     pub col_widths_hint: HashMap<usize, f32>,
@@ -315,6 +317,7 @@ impl Default for SheetData {
             formulas: HashMap::new(),
             merges: Vec::new(),
             auto_filter_range: None,
+            auto_filter_xml: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
