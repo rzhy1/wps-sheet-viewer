@@ -990,19 +990,32 @@ impl ViewerApp {
 
     pub fn insert_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
+        let Some(insert_at) = self
+            .workbook
+            .as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| at.min(sheet.rows.len()))
+        else {
+            return;
+        };
+        if self.workbook.as_ref().and_then(|wb| wb.sheets.get(sheet_idx))
+            .is_some_and(|sheet| sheet.rows.len() >= 1_048_576)
+        {
+            self.status_toast = Some("工作表已达到 Excel 最大行数，无法继续插入".to_string());
+            return;
+        }
         let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
             return;
         };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_row_at(at);
+                sheet.insert_row_at(insert_at);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at <= layout.row_heights.len() {
-                layout.row_heights.insert(at, DEFAULT_ROW_HEIGHT);
-            }
+            let layout_at = insert_at.min(layout.row_heights.len());
+            layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1010,7 +1023,7 @@ impl ViewerApp {
         self.is_dirty = true;
         self.last_find_signature.clear();
         self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", at + 1));
+        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", insert_at + 1));
     }
 
     pub fn delete_row(&mut self, at: usize) {
@@ -1724,10 +1737,7 @@ impl eframe::App for ViewerApp {
                     let warnings = wb.risk_info.loss_warnings(wb.source_format);
                     if !warnings.is_empty() || !wb.risk_info.notes.is_empty() {
                         let summary = if !warnings.is_empty() {
-                            format!(
-                                "兼容性提示：检测到 {} 项暂不支持无损写回的元素（如宏/图表/批注/条件格式等），保存时将自动引导安全另存为。",
-                                warnings.len()
-                            )
+                            format!("兼容性提示：{}", warnings.join("；"))
                         } else {
                             wb.risk_info.notes.join(" | ")
                         };
