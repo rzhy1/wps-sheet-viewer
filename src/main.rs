@@ -549,11 +549,7 @@ impl ViewerApp {
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
                 drop(sheet);
-                if old_formula == new_formula {
-                            recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
-                        } else {
-                            recalculate_workbook_with_graph(wb, &mut self.formula_graph);
-                        }
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(snap.sheet_idx) {
@@ -663,7 +659,11 @@ impl ViewerApp {
                             }
                         }
                         drop(sheet);
-                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                        if old_formula == new_formula {
+                            recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
+                        } else {
+                            recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                        }
                     }
                 }
                 self.active_sheet = sheet_idx;
