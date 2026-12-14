@@ -1941,7 +1941,7 @@ mod selection_format_tests {
 
     #[test]
     fn et_save_as_rejects_original_path_and_non_xlsx_extension() {
-        let source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.et");
+        let source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.xlsx");
         let same_path = validate_xlsx_save_path(Some(&source), SourceFormat::EtOle2, &source)
             .expect_err("must reject overwriting the original ET file");
         assert!(same_path.contains("禁止"));
