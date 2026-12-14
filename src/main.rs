@@ -1854,7 +1854,7 @@ impl eframe::App for ViewerApp {
 #[cfg(test)]
 mod selection_format_tests {
     use super::*;
-    use crate::model::{CellStyle, WorkbookRiskInfo};
+    use crate::model::{BorderStyle, CellStyle, HAlign, VAlign, WorkbookRiskInfo};
 
     #[test]
     fn applying_colors_formats_every_selected_cell_and_undo_restores_styles() {
@@ -1902,4 +1902,64 @@ mod selection_format_tests {
         }
         assert_eq!(sheet.styles.len(), 1);
     }
+    #[test]
+    fn basic_format_and_border_operations_apply_to_the_whole_selection() {
+        let mut sheet = SheetData::default();
+        sheet.name = "格式测试".to_string();
+        sheet.col_count = 2;
+        sheet.rows = vec![vec![CellValue::default(); 2], vec![CellValue::default(); 2]];
+        sheet.styles = vec![CellStyle::default()];
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "format-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 1));
+
+        app.apply_selection_format(
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(HAlign::Center),
+            Some(VAlign::Top),
+        );
+        app.apply_selection_border_mode(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for row in &sheet.rows {
+            for cell in row {
+                let style = sheet.style_of(cell.style_idx);
+                assert!(style.bold && style.italic && style.wrap_text);
+                assert_eq!(style.h_align, HAlign::Center);
+                assert_eq!(style.v_align, VAlign::Top);
+                assert_eq!(style.border_top.style, BorderStyle::Thin);
+                assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+                assert_eq!(style.border_left.style, BorderStyle::Thin);
+                assert_eq!(style.border_right.style, BorderStyle::Thin);
+            }
+        }
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for row in &sheet.rows {
+            for cell in row {
+                assert_eq!(sheet.style_of(cell.style_idx).border_top.style, BorderStyle::None);
+                assert!(sheet.style_of(cell.style_idx).bold);
+            }
+        }
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for row in &sheet.rows {
+            for cell in row {
+                assert!(!sheet.style_of(cell.style_idx).bold);
+            }
+        }
+    }
+
 }
