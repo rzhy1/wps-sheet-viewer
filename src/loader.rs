@@ -4020,7 +4020,10 @@ mod biff8_style_tests {
         assert_eq!(parsed.col_widths_by_sheet["S"].get(&2), Some(&86.0));
         assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
         assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
-        assert_eq!(parsed.defined_name_scopes, vec![(Some(0), true, None)]);
+        assert_eq!(
+            parsed.defined_name_scopes,
+            vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
+        );
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
         let style = &parsed.styles[style_idx];
