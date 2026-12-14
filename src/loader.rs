@@ -720,6 +720,28 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
         return ("=#REF!".to_string(), true);
     }
 
+    fn consume_a1_ref(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start;
+        if bytes.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        let col_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() && i - col_start < 3 {
+            i += 1;
+        }
+        if !(1..=3).contains(&(i - col_start)) {
+            return None;
+        }
+        if bytes.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        let row_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        (i > row_start).then_some(i)
+    }
+
     let bytes = formula.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -746,26 +768,15 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
         if !in_string && bytes[i..].starts_with(b"#REF!") {
             out.extend_from_slice(b"#REF!");
             i += 5;
-            let mut j = i;
-            if bytes.get(j) == Some(&b'$') {
-                j += 1;
-            }
-            let col_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_alphabetic() && j - col_start < 3 {
-                j += 1;
-            }
-            let col_len = j - col_start;
-            if bytes.get(j) == Some(&b'$') {
-                j += 1;
-            }
-            let row_start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if (1..=3).contains(&col_len) && j > row_start {
-                // XTI 指向不存在的工作表时，Calamine 会输出 #REF!A1；Excel 只接受 #REF!。
+            if let Some(mut end) = consume_a1_ref(bytes, i) {
+                // 无效的 3D 区域引用可能是 #REF!A1:B3，两个端点都必须移除。
+                if bytes.get(end) == Some(&b':') {
+                    if let Some(second_end) = consume_a1_ref(bytes, end + 1) {
+                        end = second_end;
+                    }
+                }
                 unresolved = true;
-                i = j;
+                i = end;
             }
             continue;
         }
@@ -3104,6 +3115,10 @@ mod tests {
         assert_eq!(
             normalize_biff_formula("=#REF!AW19*0.45"),
             ("=#REF!*0.45".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=#REF!A1:B3*2"),
+            ("=#REF!*2".to_string(), true)
         );
         assert_eq!(
             normalize_biff_formula("=A1+[PtgNameX]"),
