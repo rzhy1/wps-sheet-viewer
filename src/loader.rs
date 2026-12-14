@@ -2633,11 +2633,14 @@ fn restore_defined_name_hidden_in_workbook_xml(
                         || hidden_value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("true"))
                     {
                         tag.to_string()
-                    } else if let Some(attr_pos) = tag.find("hidden") {
+                    } else if hidden_value.is_some() {
+                        let attr_pos = tag.find(" hidden=")
+                            .map(|offset| offset + 1)
+                            .ok_or_else(|| "定位 definedName hidden 属性失败".to_string())?;
                         let value_start = tag[attr_pos..].find('=')
                             .map(|offset| attr_pos + offset + 1)
                             .ok_or_else(|| "解析 definedName hidden 属性失败".to_string())?;
-                        let quote_pos = tag[value_start..].find(['"', '\''])
+                        let quote_pos = tag[value_start..].find(|ch| ch == '"' || ch == '\'')
                             .map(|offset| value_start + offset)
                             .ok_or_else(|| "解析 definedName hidden 属性引号失败".to_string())?;
                         let quote = tag.as_bytes()[quote_pos] as char;
@@ -4403,11 +4406,16 @@ mod tests {
         source_wb.define_name("HiddenRate", "=0.08").unwrap();
         source_wb.save(&source).unwrap();
 
-        let mut loaded = load_spreadsheet(&source).unwrap();
-        let hidden = loaded.risk_info.defined_names.iter_mut()
-            .find(|name| name.name == "HiddenRate")
-            .expect("HiddenRate should be loaded");
-        hidden.hidden = true;
+        restore_defined_name_hidden_xml(&source, &[DefinedName {
+            name: "HiddenRate".to_string(),
+            formula: "0.08".to_string(),
+            local_sheet_id: None,
+            hidden: true,
+        }]).unwrap();
+        let loaded = load_spreadsheet(&source).unwrap();
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "HiddenRate" && name.hidden && name.formula == "0.08"
+        }));
 
         let layouts = vec![SheetLayoutState::from_sheet(&loaded.sheets[0])];
         save_workbook_xlsx_safe(&loaded, &layouts, &target, false).unwrap();
