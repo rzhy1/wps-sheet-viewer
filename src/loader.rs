@@ -1149,6 +1149,24 @@ struct WorkbookXmlMeta {
     hidden_sheets: HashSet<String>,
     very_hidden_sheets: HashSet<String>,
     defined_names_count: usize,
+    defined_names: Vec<DefinedName>,
+}
+
+fn parse_defined_name_attrs(e: &quick_xml::events::BytesStart<'_>) -> DefinedName {
+    let mut defined = DefinedName::default();
+    for attr in e.attributes().flatten() {
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map(|v| v.into_owned())
+            .unwrap_or_default();
+        match attr.key.as_ref() {
+            "name" => defined.name = value,
+            "localSheetId" => defined.local_sheet_id = value.parse().ok(),
+            "hidden" => defined.hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    defined
 }
 
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
@@ -1201,7 +1219,8 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
     let mut sheet_paths = HashMap::new();
     let mut hidden_sheets = HashSet::new();
     let mut very_hidden_sheets = HashSet::new();
-    let mut defined_names_count = 0usize;
+    let mut defined_names = Vec::new();
+    let mut current_defined_name: Option<DefinedName> = None;
     let mut in_defined_names = false;
 
     if let Some(wb_xml) = read_zip_string(archive, "xl/workbook.xml") {
@@ -1212,7 +1231,7 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                     if e.name().as_ref() == "definedNames" {
                         in_defined_names = true;
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
-                        defined_names_count += 1;
+                        current_defined_name = Some(parse_defined_name_attrs(&e));
                     } else if e.name().as_ref() == "sheet" {
                         collect_sheet_meta(
                             &e,
@@ -1233,11 +1252,33 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                             &mut very_hidden_sheets,
                         );
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
-                        defined_names_count += 1;
+                        defined_names.push(parse_defined_name_attrs(&e));
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        if let Ok(decoded) = e.decode() {
+                            if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
+                                current.formula.push_str(&unescaped);
+                            } else {
+                                current.formula.push_str(&decoded);
+                            }
+                        }
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        if let Ok(decoded) = e.decode() {
+                            current.formula.push_str(&decoded);
+                        }
                     }
                 }
                 Ok(Event::End(e)) => {
-                    if e.name().as_ref() == "definedNames" {
+                    if e.name().as_ref() == "definedName" {
+                        if let Some(current) = current_defined_name.take() {
+                            defined_names.push(current);
+                        }
+                    } else if e.name().as_ref() == "definedNames" {
                         in_defined_names = false;
                     }
                 }
@@ -1247,11 +1288,13 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
         }
     }
 
+    let defined_names_count = defined_names.len();
     WorkbookXmlMeta {
         sheet_paths,
         hidden_sheets,
         very_hidden_sheets,
         defined_names_count,
+        defined_names,
     }
 }
 
