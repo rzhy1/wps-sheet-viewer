@@ -8,7 +8,7 @@ use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
 use quick_xml::XmlVersion;
-use rust_xlsxwriter::{Color, ExcelDateTime, Format, FormatAlign, FormatBorder, Formula, Workbook};
+use rust_xlsxwriter::{Color, ExcelDateTime, Format, FormatAlign, FormatBorder, FormatUnderline, Formula, Workbook};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -37,6 +37,7 @@ struct BiffFontDef {
     height_twips: u16,
     bold: bool,
     italic: bool,
+    underline: bool,
     color_index: u16,
 }
 
@@ -491,6 +492,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         height_twips,
                         bold: bold_weight >= 700,
                         italic: flags & 0x0002 != 0,
+                        underline: payload[10] != 0,
                         color_index,
                     },
                 );
@@ -601,6 +603,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut style = CellStyle {
             bold: font.bold,
             italic: font.italic,
+            underline: font.underline,
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
             font_color: biff_palette_color(&palette, font.color_index),
             h_align: match alignment & 0x07 {
@@ -1868,6 +1871,7 @@ fn parse_theme_colors(xml: &str) -> Vec<[u8; 3]> {
 struct FontDef {
     bold: bool,
     italic: bool,
+    underline: bool,
     size: Option<f32>,
     color: Option<[u8; 3]>,
 }
@@ -2105,6 +2109,15 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     }
                     cur_font.italic = val;
                 }
+                "u" if in_font => {
+                    let mut val = true;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "val" {
+                            val = a.value.as_ref() != "none" && a.value.as_ref() != "0" && a.value.as_ref() != "false";
+                        }
+                    }
+                    cur_font.underline = val;
+                }
                 "sz" if in_font => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
@@ -2246,6 +2259,7 @@ fn parse_xf_attrs(
     if let Some(f) = fonts.get(font_id) {
         st.bold = f.bold;
         st.italic = f.italic;
+        st.underline = f.underline;
         st.font_size = f.size;
         st.font_color = f.color;
     }
@@ -3161,6 +3175,9 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     }
     if st.italic {
         fmt = fmt.set_italic();
+    }
+    if st.underline {
+        fmt = fmt.set_underline(FormatUnderline::Single);
     }
     if let Some(sz) = st.font_size {
         fmt = fmt.set_font_size(sz);
