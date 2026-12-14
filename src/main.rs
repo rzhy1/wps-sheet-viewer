@@ -7,7 +7,7 @@ mod ribbon;
 mod theme;
 
 use eframe::egui;
-use formula::recalculate_sheet;
+use formula::recalculate_workbook;
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
@@ -545,7 +545,8 @@ impl ViewerApp {
                 sheet.merges = snap.merges;
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
-                recalculate_sheet(sheet);
+                drop(sheet);
+                recalculate_workbook(wb);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(snap.sheet_idx) {
@@ -591,7 +592,8 @@ impl ViewerApp {
                                 sheet.formulas.remove(&(r, c));
                             }
                         }
-                        recalculate_sheet(sheet);
+                        drop(sheet);
+                recalculate_workbook(wb);
                     }
                 }
                 self.active_sheet = sheet_idx;
@@ -649,7 +651,8 @@ impl ViewerApp {
                                 sheet.formulas.remove(&(r, c));
                             }
                         }
-                        recalculate_sheet(sheet);
+                        drop(sheet);
+                recalculate_workbook(wb);
                     }
                 }
                 self.active_sheet = sheet_idx;
@@ -694,68 +697,45 @@ impl ViewerApp {
     pub fn apply_cell_input(&mut self, r: usize, c: usize, input: String, move_down: bool) {
         let sheet_idx = self.active_sheet;
         let mut undo_item: Option<UndoAction> = None;
-
         if let Some(wb) = &mut self.workbook {
+            let mut edit_info: Option<(usize, usize, CellValue, Option<String>)> = None;
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 let (tr, tc) = if let Some(&m_idx) = sheet.merge_map.get(&(r, c)) {
                     let m = &sheet.merges[m_idx];
                     (m.r0, m.c0)
-                } else {
-                    (r, c)
-                };
-
-                let old_cell = sheet
-                    .rows
-                    .get(tr)
-                    .and_then(|rw| rw.get(tc))
-                    .cloned()
-                    .unwrap_or_default();
+                } else { (r, c) };
+                let old_cell = sheet.rows.get(tr).and_then(|rw| rw.get(tc)).cloned().unwrap_or_default();
                 let old_formula = sheet.formulas.get(&(tr, tc)).cloned();
-
-                let is_formula = input.trim_start().starts_with('=');
-                if is_formula {
-                    let f = input.trim().to_string();
-                    sheet.formulas.insert((tr, tc), f.clone());
-                    // 先保留公式原文作为待计算展示，若引擎支持则立即替换为求值结果
-                    sheet.set_cell_text_preserve_style(tr, tc, f);
+                if input.trim_start().starts_with('=') {
+                    let formula = input.trim().to_string();
+                    sheet.formulas.insert((tr, tc), formula.clone());
+                    sheet.set_cell_text_preserve_style(tr, tc, formula);
                 } else {
                     sheet.formulas.remove(&(tr, tc));
                     sheet.set_cell_text_preserve_style(tr, tc, input);
                 }
-                recalculate_sheet(sheet);
-
-                let new_cell = sheet
-                    .rows
-                    .get(tr)
-                    .and_then(|rw| rw.get(tc))
-                    .cloned()
-                    .unwrap_or_default();
-                let new_formula = sheet.formulas.get(&(tr, tc)).cloned();
-
-                if old_cell.text != new_cell.text || old_formula != new_formula {
-                    undo_item = Some(UndoAction::CellEdit {
-                        sheet_idx,
-                        r: tr,
-                        c: tc,
-                        old_cell,
-                        old_formula,
-                        new_cell,
-                        new_formula,
-                    });
+                edit_info = Some((tr, tc, old_cell, old_formula));
+            }
+            if let Some((tr, tc, old_cell, old_formula)) = edit_info {
+                recalculate_workbook(wb);
+                if let Some(sheet) = wb.sheets.get(sheet_idx) {
+                    let new_cell = sheet.rows.get(tr).and_then(|rw| rw.get(tc)).cloned().unwrap_or_default();
+                    let new_formula = sheet.formulas.get(&(tr, tc)).cloned();
+                    if old_cell.text != new_cell.text || old_formula != new_formula {
+                        undo_item = Some(UndoAction::CellEdit {
+                            sheet_idx, r: tr, c: tc, old_cell, old_formula, new_cell, new_formula,
+                        });
+                    }
                 }
             }
         }
-
         if let Some(act) = undo_item {
             self.push_undo(act);
             self.is_dirty = true;
             self.last_find_signature.clear();
         }
-        if move_down {
-            self.select_single_cell(Some((r + 1, c)), false);
-        } else {
-            self.sync_formula_bar_from_focus();
-        }
+        if move_down { self.select_single_cell(Some((r + 1, c)), false); }
+        else { self.sync_formula_bar_from_focus(); }
     }
 
     pub fn clear_selection_content(&mut self) {
@@ -784,7 +764,8 @@ impl ViewerApp {
                     }
                 }
                 if changed {
-                    recalculate_sheet(sheet);
+                    drop(sheet);
+                recalculate_workbook(wb);
                 }
             }
         }
@@ -808,7 +789,8 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_row_at(at);
-                recalculate_sheet(sheet);
+                drop(sheet);
+                recalculate_workbook(wb);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -833,7 +815,8 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_row_at(at);
-                recalculate_sheet(sheet);
+                drop(sheet);
+                recalculate_workbook(wb);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -858,7 +841,8 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_col_at(at);
-                recalculate_sheet(sheet);
+                drop(sheet);
+                recalculate_workbook(wb);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -883,7 +867,8 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_col_at(at);
-                recalculate_sheet(sheet);
+                drop(sheet);
+                recalculate_workbook(wb);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -945,7 +930,8 @@ impl ViewerApp {
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
             return;
         }
-        recalculate_sheet(sheet);
+        drop(sheet);
+                recalculate_workbook(wb);
         let old_heights = layout.row_heights.clone();
         let mut reordered_heights: Vec<f32> = order.iter()
             .map(|&old_row| old_heights.get(old_row).copied().unwrap_or(DEFAULT_ROW_HEIGHT))
@@ -986,7 +972,8 @@ impl ViewerApp {
                 sheet.merges = merges;
                 sheet.rebuild_merge_map();
             }
-            recalculate_sheet(sheet);
+            drop(sheet);
+                recalculate_workbook(wb);
             if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
                 self.push_undo(UndoAction::SheetState { before, after });
             }
@@ -1280,7 +1267,8 @@ impl ViewerApp {
                     }
                 }
                 if count > 0 {
-                    recalculate_sheet(sheet);
+                    drop(sheet);
+                recalculate_workbook(wb);
                 }
             }
         }
