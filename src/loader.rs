@@ -1965,15 +1965,77 @@ pub fn save_workbook_xlsx_safe(
                 .and_then(|x| compiled_formats.get(x.style_idx as usize))
                 .or_else(|| compiled_formats.first())
                 .unwrap_or(&fallback_format);
+            // merge_range() 只能写入字符串，会覆盖此前按原类型写入的左上角单元格。
+            // 先建立合并区域，再按原始单元格类型重写锚点，避免数字/日期/布尔值/公式被转成文本。
             ws.merge_range(
                 m.r0 as u32,
                 m.c0 as u16,
                 m.r1 as u32,
                 m.c1 as u16,
-                text,
+                "",
                 fmt,
             )
             .map_err(|e| format!("写入工作表 [{}] 合并区域失败: {e}", sheet.name))?;
+
+            if let Some(formula_str) = sheet.formulas.get(&(m.r0, m.c0)) {
+                let mut formula = Formula::new(formula_str);
+                if !text.is_empty() {
+                    formula = formula.set_result(text);
+                }
+                ws.write_with_format(m.r0 as u32, m.c0 as u16, formula, fmt)
+                    .map_err(|e| format!("写入合并区域公式失败: {e}"))?;
+            } else if let Some(anchor) = cell {
+                match anchor.kind {
+                    CellKind::Empty => {}
+                    CellKind::Text | CellKind::Error => {
+                        ws.write_with_format(m.r0 as u32, m.c0 as u16, text, fmt)
+                            .map_err(|e| format!("写入合并区域文本失败: {e}"))?;
+                    }
+                    CellKind::Number => {
+                        if let Ok(number) = text.trim().parse::<f64>() {
+                            ws.write_with_format(m.r0 as u32, m.c0 as u16, number, fmt)
+                                .map_err(|e| format!("写入合并区域数字失败: {e}"))?;
+                        } else {
+                            ws.write_with_format(m.r0 as u32, m.c0 as u16, text, fmt)
+                                .map_err(|e| format!("写入合并区域文本失败: {e}"))?;
+                        }
+                    }
+                    CellKind::Bool => {
+                        let value = text.eq_ignore_ascii_case("true");
+                        ws.write_with_format(m.r0 as u32, m.c0 as u16, value, fmt)
+                            .map_err(|e| format!("写入合并区域布尔值失败: {e}"))?;
+                    }
+                    CellKind::Date => {
+                        if let Some(serial) = anchor.date_serial {
+                            if let Ok(datetime) = ExcelDateTime::from_serial_datetime(serial) {
+                                let has_number_format = sheet
+                                    .styles
+                                    .get(anchor.style_idx as usize)
+                                    .and_then(|style| style.num_fmt.as_ref())
+                                    .is_some();
+                                let date_format = if has_number_format {
+                                    fmt.clone()
+                                } else {
+                                    fmt.clone().set_num_format("yyyy-mm-dd")
+                                };
+                                ws.write_with_format(
+                                    m.r0 as u32,
+                                    m.c0 as u16,
+                                    &datetime,
+                                    &date_format,
+                                )
+                                .map_err(|e| format!("写入合并区域日期失败: {e}"))?;
+                            } else {
+                                ws.write_with_format(m.r0 as u32, m.c0 as u16, text, fmt)
+                                    .map_err(|e| format!("写入合并区域日期文本失败: {e}"))?;
+                            }
+                        } else {
+                            ws.write_with_format(m.r0 as u32, m.c0 as u16, text, fmt)
+                                .map_err(|e| format!("写入合并区域日期文本失败: {e}"))?;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2071,6 +2133,47 @@ mod tests {
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn test_merged_numeric_anchor_preserves_value_type_on_save() {
+        let mut sheet = SheetData::default();
+        sheet.name = "审批表".to_string();
+        sheet.col_count = 2;
+        sheet.rows.resize_with(7, Vec::new);
+        sheet.rows[6] = vec![
+            CellValue {
+                text: "42".to_string(),
+                kind: CellKind::Number,
+                style_idx: 0,
+                date_serial: None,
+            },
+            CellValue::default(),
+        ];
+        sheet.merges.push(MergeRange {
+            r0: 6,
+            c0: 0,
+            r1: 6,
+            c1: 1,
+        });
+        sheet.rebuild_merge_map();
+
+        let workbook = WorkbookData {
+            file_name: "merged_numeric.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let path = temp_test_path("merged_numeric_anchor.xlsx");
+        let layouts = vec![SheetLayoutState::from_sheet(&workbook.sheets[0])];
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+
+        let reopened = load_spreadsheet(&path).unwrap();
+        let anchor = &reopened.sheets[0].rows[6][0];
+        assert_eq!(anchor.kind, CellKind::Number);
+        assert_eq!(anchor.text, "42");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
