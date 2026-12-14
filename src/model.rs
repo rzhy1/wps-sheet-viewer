@@ -125,9 +125,6 @@ impl WorkbookRiskInfo {
                 self.defined_names.len()
             ));
         }
-        if self.defined_names.iter().any(|name| name.hidden) {
-            list.push("部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string());
-        }
         if self.metadata_scan_incomplete {
             list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
         }
@@ -161,7 +158,6 @@ impl WorkbookRiskInfo {
             || self.metadata_scan_incomplete
             || self.has_unsupported_parts
             || self.defined_names_count > self.defined_names.len()
-            || self.defined_names.iter().any(|name| name.hidden)
     }
 }
 
