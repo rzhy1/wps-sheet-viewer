@@ -652,9 +652,21 @@ pub fn draw_spreadsheet_grid(
         ui.scope_id().with("wps_corner_all"),
         egui::Sense::click(),
     );
-    if corner_resp.clicked() && display_rows > 0 && display_cols > 0 {
+    if corner_resp.clicked() {
+        // 全选采用工作表实际已用范围，不把仅用于显示空白网格的最小行列数
+        // 当成数据范围，避免选区被错误扩张并触发大范围统计/格式操作。
+        let used_rows = sheet.rows.len().max(1);
+        let used_cols = sheet
+            .rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(sheet.col_count)
+            .max(1);
         *sel_anchor = Some((0, 0));
-        *sel_focus = Some((display_rows - 1, display_cols - 1));
+        *sel_focus = Some((used_rows - 1, used_cols - 1));
+        *dragging_selection = false;
     }
 
     (cmd, edit_action)
@@ -1151,6 +1163,7 @@ fn draw_row_headers(
     }
 
     if hdr_resp.secondary_clicked() {
+        *ctx_row = None;
         if let Some(pos) = hdr_resp.interact_pointer_pos() {
             if let Some(vr) = hit_row_body(pos.y) {
                 let real_r = if filtering {
