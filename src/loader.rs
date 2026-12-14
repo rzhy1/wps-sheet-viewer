@@ -1440,17 +1440,16 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                 _ => {}
                             }
                         }
-                        if hidden {
-                            workbook.risk_info.has_unsupported_parts = true;
-                        }
-                        if let (Some(c0), Some(c1), Some(w)) = (min_c, max_c, width) {
-                            let px = if hidden {
-                                8.0
-                            } else {
-                                (w * 7.6 + 10.0).clamp(16.0, 480.0)
-                            };
+                        if let (Some(c0), Some(c1)) = (min_c, max_c) {
                             for c in c0..=c1.min(c0 + 256) {
-                                if c > 0 {
+                                if c == 0 {
+                                    continue;
+                                }
+                                if hidden {
+                                    sheet.hidden_cols_hint.insert(c - 1);
+                                }
+                                if let Some(w) = width {
+                                    let px = (w * 7.6 + 10.0).clamp(16.0, 480.0);
                                     sheet.col_widths_hint.insert(c - 1, px);
                                 }
                             }
@@ -1473,14 +1472,16 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                 _ => {}
                             }
                         }
-                        if hidden {
-                            workbook.risk_info.has_unsupported_parts = true;
-                        }
-                        if let (Some(r), Some(h)) = (r_num, ht) {
-                            if r > 0 && (custom_ht || h > 16.0) {
-                                sheet
-                                    .row_heights_hint
-                                    .insert(r - 1, (h * 1.333).clamp(14.0, 320.0));
+                        if let Some(r) = r_num.filter(|r| *r > 0) {
+                            if hidden {
+                                sheet.hidden_rows_hint.insert(r - 1);
+                            }
+                            if let Some(h) = ht {
+                                if custom_ht || h > 16.0 {
+                                    sheet
+                                        .row_heights_hint
+                                        .insert(r - 1, (h * 1.333).clamp(14.0, 320.0));
+                                }
                             }
                         }
                     }
@@ -1926,11 +1927,30 @@ pub fn save_workbook_xlsx_safe(
                 ws.set_column_width(c as u16, excel_chars)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
+            let hidden_columns: HashSet<usize> = sheet
+                .hidden_cols_hint
+                .union(&l.hidden_cols)
+                .copied()
+                .collect();
+            for c in hidden_columns {
+                if c >= 16_384 {
+                    return Err(format!("工作表 [{}] 隐藏列坐标超出 XLSX 上限", sheet.name));
+                }
+                ws.set_column_hidden(c as u16)
+                    .map_err(|e| format!("隐藏工作表 [{}] 第 {} 列失败: {e}", sheet.name, c + 1))?;
+            }
             for (r, &px) in l.row_heights.iter().enumerate() {
                 if (px - 24.0).abs() > 1.0 && r < sheet.rows.len() {
                     ws.set_row_height(r as u32, (px / 1.333) as f64)
                         .map_err(|e| format!("设置工作表 [{}] 第 {} 行行高失败: {e}", sheet.name, r + 1))?;
                 }
+            }
+            for &r in &sheet.hidden_rows_hint {
+                if r >= 1_048_576 {
+                    return Err(format!("工作表 [{}] 隐藏行坐标超出 XLSX 上限", sheet.name));
+                }
+                ws.set_row_hidden(r as u32)
+                    .map_err(|e| format!("隐藏工作表 [{}] 第 {} 行失败: {e}", sheet.name, r + 1))?;
             }
             if l.freeze_rows > 0 || l.freeze_cols > 0 {
                 ws.set_freeze_panes(l.freeze_rows as u32, l.freeze_cols as u16)
