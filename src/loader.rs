@@ -804,17 +804,28 @@ where
         .iter()
         .map(|meta| (meta.name.clone(), meta.visible))
         .collect();
+    let mut unresolved_biff_formula_count = 0usize;
     let defined_names: Vec<DefinedName> = wb
         .defined_names()
         .iter()
-        .map(|(name, formula)| DefinedName {
-            name: name.clone(),
-            formula: formula.clone(),
-            ..DefinedName::default()
+        .map(|(name, formula)| {
+            let formula = if matches!(source_format, SourceFormat::EtOle2 | SourceFormat::Xls) {
+                let (normalized, unresolved) = normalize_biff_formula(formula);
+                if unresolved {
+                    unresolved_biff_formula_count += 1;
+                }
+                normalized
+            } else {
+                formula.clone()
+            };
+            DefinedName {
+                name: name.clone(),
+                formula,
+                ..DefinedName::default()
+            }
         })
         .collect();
     let defined_names_count = defined_names.len();
-    let mut unresolved_biff_formula_count = 0usize;
     let mut sheets = Vec::with_capacity(sheet_names.len());
 
     for name in sheet_names {
