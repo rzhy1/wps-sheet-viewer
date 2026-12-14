@@ -61,7 +61,8 @@ fn decode_biff8_chars(data: &[u8], char_count: usize, flags: u8) -> Option<Strin
         Some(String::from_utf16_lossy(&units))
     } else {
         let bytes = data.get(..char_count)?;
-        Some(encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned())
+        // BIFF8 的压缩 Unicode 字符串表示 U+0000..U+00FF，不应按 Windows-1252 扩展映射。
+        Some(bytes.iter().map(|byte| char::from(*byte)).collect())
     }
 }
 
@@ -3342,6 +3343,11 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn decodes_biff8_compressed_unicode_as_latin1_codepoints() {
+        assert_eq!(decode_biff8_chars(&[0xE9], 1, 0).as_deref(), Some("é"));
     }
 
     #[test]
