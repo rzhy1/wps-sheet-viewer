@@ -48,6 +48,7 @@ struct BiffStyleData {
     col_widths_by_sheet: HashMap<String, HashMap<usize, f32>>,
     hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
     hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
+    row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
     defined_name_scopes: Vec<(Option<usize>, bool)>,
 }
 
@@ -345,6 +346,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut col_widths_by_sheet = HashMap::new();
     let mut hidden_cols_by_sheet = HashMap::new();
     let mut hidden_rows_by_sheet = HashMap::new();
+    let mut row_styles_by_sheet = HashMap::new();
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
@@ -354,6 +356,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut col_widths = HashMap::new();
         let mut hidden_cols = HashSet::new();
         let mut hidden_rows = HashSet::new();
+        let mut row_styles = HashMap::new();
         let mut sheet_pos = sheet_offset;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
@@ -365,8 +368,14 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             match record_id {
                 0x0208 if payload.len() >= 16 => {
                     let row = biff_u16(payload, 0)? as usize;
+                    let first_col = biff_u16(payload, 2)? as usize;
+                    let last_col = biff_u16(payload, 4)? as usize;
                     let height_twips = biff_u16(payload, 6)?;
                     let flags = biff_u16(payload, 12)?;
+                    let row_xf = biff_u16(payload, 14)?;
+                    if first_col <= last_col && last_col <= 16_384 {
+                        row_styles.insert(row, (first_col, last_col, row_xf));
+                    }
                     if height_twips > 0 {
                         // BIFF 行高使用 twips（1/20 磅）；界面尺寸按像素保存。
                         row_heights.insert(row, height_twips as f32 / 20.0 * (4.0 / 3.0));
@@ -433,7 +442,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
         col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
         hidden_cols_by_sheet.insert(sheet_name.clone(), hidden_cols);
-        hidden_rows_by_sheet.insert(sheet_name, hidden_rows);
+        hidden_rows_by_sheet.insert(sheet_name.clone(), hidden_rows);
+        row_styles_by_sheet.insert(sheet_name, row_styles);
     }
 
     Some(BiffStyleData {
@@ -444,6 +454,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         col_widths_by_sheet,
         hidden_cols_by_sheet,
         hidden_rows_by_sheet,
+        row_styles_by_sheet,
         defined_name_scopes,
     })
 }
@@ -543,6 +554,35 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             }
             sheet.rows[row][col].style_idx = style_idx;
             sheet.col_count = sheet.col_count.max(col + 1);
+        }
+
+        // BIFF ROW 记录还携带整行默认 XF；只给没有显式单元格格式的格子应用，
+        // 这样行背景色/字体等默认格式不会覆盖单元格自己的格式。
+        if let Some(row_styles) = parsed.row_styles_by_sheet.get(&sheet.name) {
+            for (&row, &(first_col, last_col, xf_index)) in row_styles {
+                let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
+                    continue;
+                };
+                if row >= 1_048_576 || first_col >= 16_384 {
+                    continue;
+                }
+                let end_col = last_col.min(16_384);
+                if end_col <= first_col {
+                    continue;
+                }
+                if sheet.rows.len() <= row {
+                    sheet.rows.resize_with(row + 1, Vec::new);
+                }
+                if sheet.rows[row].len() < end_col {
+                    sheet.rows[row].resize_with(end_col, CellValue::default);
+                }
+                for col in first_col..end_col {
+                    if sheet.rows[row][col].style_idx == 0 {
+                        sheet.rows[row][col].style_idx = style_idx;
+                    }
+                }
+                sheet.col_count = sheet.col_count.max(end_col);
+            }
         }
     }
     matched_sheet
@@ -3849,7 +3889,10 @@ mod biff8_style_tests {
 
         let mut row_info = vec![0; 16];
         row_info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        row_info[2..4].copy_from_slice(&0u16.to_le_bytes()); // first column
+        row_info[4..6].copy_from_slice(&4u16.to_le_bytes()); // last column, exclusive
         row_info[6..8].copy_from_slice(&360u16.to_le_bytes()); // 18 pt
+        row_info[14..16].copy_from_slice(&0u16.to_le_bytes()); // default row XF
         row_info[12..14].copy_from_slice(&0x0002u16.to_le_bytes()); // zero-height/hidden
         append_record(&mut stream, 0x0208, &row_info);
 
@@ -4013,6 +4056,8 @@ mod biff8_style_tests {
         assert_eq!(workbook.sheets[0].col_widths_hint.get(&2), Some(&86.0));
         assert!(workbook.sheets[0].hidden_rows_hint.contains(&2));
         assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
+        assert_eq!(workbook.sheets[0].rows[2][0].style_idx, 1);
+        assert_eq!(workbook.sheets[0].rows[2][3].style_idx, 1);
 
         let _ = std::fs::remove_file(&path);
     }
