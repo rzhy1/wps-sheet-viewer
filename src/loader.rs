@@ -44,6 +44,120 @@ struct BiffStyleData {
     styles: Vec<CellStyle>,
     xf_to_style_idx: Vec<u32>,
     cells_by_sheet: HashMap<String, HashMap<(usize, usize), u16>>,
+    row_heights_by_sheet: HashMap<String, HashMap<usize, f32>>,
+    col_widths_by_sheet: HashMap<String, HashMap<usize, f32>>,
+    hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
+    hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
+    row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
+    unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
+    has_external_supbooks: bool,
+    defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
+}
+
+fn biff_formula_has_unresolvable_xref(
+    tokens: &[u8],
+    extern_sheets: &[(u16, u16, u16)],
+) -> bool {
+    let mut offset = 0usize;
+    while offset < tokens.len() {
+        let token = tokens[offset];
+        offset += 1;
+        let base = if (0x40..=0x9F).contains(&token) {
+            (token & 0x1F) | 0x20
+        } else {
+            token
+        };
+
+        let mut payload_len = match base {
+            0x01 => 4, // PtgExp
+            0x03..=0x16 => 0,
+            0x17 => {
+                if offset + 2 > tokens.len() {
+                    return false;
+                }
+                let char_count = tokens[offset] as usize;
+                let flags = tokens[offset + 1];
+                2 + char_count * if flags & 0x01 != 0 { 2 } else { 1 }
+            }
+            0x18 => 5,
+            0x19 => {
+                if offset >= tokens.len() {
+                    return false;
+                }
+                let attr = tokens[offset];
+                match attr {
+                    0x01 | 0x02 | 0x08 | 0x20 | 0x21 | 0x10 | 0x40 | 0x41 => 3,
+                    0x04 => {
+                        if offset + 3 > tokens.len() {
+                            return false;
+                        }
+                        3 + 2 * (u16::from_le_bytes([tokens[offset + 1], tokens[offset + 2]]) as usize + 1)
+                    }
+                    _ => return false,
+                }
+            }
+            0x1C | 0x1D => 1,
+            0x1E => 2,
+            0x1F => 8,
+            0x20 => 7,
+            0x21 => 2,
+            0x22 => 3,
+            0x23 => 4,
+            0x24 | 0x2C => 4,
+            0x25 | 0x2D => 8,
+            0x26 | 0x27 | 0x28 => 6,
+            0x29 => 2,
+            0x2A => 4,
+            0x2B => 8,
+            0x39 | 0x3A => 6,
+            0x3B => 10,
+            0x3C => 6,
+            0x3D => 10,
+            _ => return false,
+        };
+
+        if matches!(base, 0x39 | 0x3A | 0x3B) {
+            if offset + 2 > tokens.len() {
+                return false;
+            }
+            let xti = u16::from_le_bytes([tokens[offset], tokens[offset + 1]]) as usize;
+            if let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) {
+                if *supbook != 0 || *first_sheet >= 0xFFFE || *last_sheet >= 0xFFFE {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else if matches!(base, 0x3C | 0x3D) {
+            return true;
+        }
+
+        if offset + payload_len > tokens.len() {
+            return false;
+        }
+        offset += payload_len;
+    }
+    false
+}
+
+fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
+    match code {
+        0x00 => Some("Consolidate_Area"),
+        0x01 => Some("Auto_Open"),
+        0x02 => Some("Auto_Close"),
+        0x03 => Some("Extract"),
+        0x04 => Some("Database"),
+        0x05 => Some("Criteria"),
+        0x06 => Some("Print_Area"),
+        0x07 => Some("Print_Titles"),
+        0x08 => Some("Recorder"),
+        0x09 => Some("Data_Form"),
+        0x0A => Some("Auto_Activate"),
+        0x0B => Some("Auto_Deactivate"),
+        0x0C => Some("Sheet_Title"),
+        0x0D => Some("_FilterDatabase"),
+        _ => None,
+    }
 }
 
 fn biff_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -194,6 +308,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut palette = biff_default_palette();
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
+    let mut defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)> = Vec::new();
+    let mut extern_sheets: Vec<(u16, u16, u16)> = Vec::new();
+    let mut has_external_supbooks = false;
 
     let mut pos = 0usize;
     let mut globals_eof = false;
@@ -242,6 +359,34 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 }
             }
             0x00E0 if payload.len() >= 20 => raw_xfs.push(payload[..20].to_vec()),
+            0x0017 if payload.len() >= 2 => {
+                let count = biff_u16(payload, 0)? as usize;
+                if payload.len() >= 2 + count * 6 {
+                    for index in 0..count {
+                        let offset = 2 + index * 6;
+                        let supbook = biff_u16(payload, offset)?;
+                        let first_sheet = biff_u16(payload, offset + 2)?;
+                        let last_sheet = biff_u16(payload, offset + 4)?;
+                        has_external_supbooks |= supbook != 0;
+                        extern_sheets.push((supbook, first_sheet, last_sheet));
+                    }
+                }
+            }
+            0x0018 if payload.len() >= 14 => {
+                let flags = biff_u16(payload, 0)?;
+                let local_sheet = biff_u16(payload, 8)?;
+                let builtin_name = if flags & 0x0020 != 0 && payload[3] == 1 && payload.len() >= 16 {
+                    biff_builtin_defined_name(payload[15]).map(|name| name.to_string())
+                } else {
+                    None
+                };
+                defined_name_scopes.push((
+                    (local_sheet > 0 && local_sheet < u16::MAX)
+                        .then_some(local_sheet.saturating_sub(1) as usize),
+                    flags & 0x0001 != 0,
+                    builtin_name,
+                ));
+            }
             0x0085 if payload.len() >= 8 => {
                 let sheet_offset = biff_u32(payload, 0)? as usize;
                 let sheet_type = payload[5];
@@ -326,11 +471,25 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     }
 
     let mut cells_by_sheet = HashMap::new();
+    let mut row_heights_by_sheet = HashMap::new();
+    let mut col_widths_by_sheet = HashMap::new();
+    let mut hidden_cols_by_sheet = HashMap::new();
+    let mut hidden_rows_by_sheet = HashMap::new();
+    let mut row_styles_by_sheet = HashMap::new();
+    let mut unresolvable_formula_cells_by_sheet = HashMap::new();
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
         }
         let mut cells = HashMap::new();
+        let mut row_heights = HashMap::new();
+        let mut col_widths = HashMap::new();
+        let mut hidden_cols = HashSet::new();
+        let mut hidden_rows = HashSet::new();
+        let mut row_styles = HashMap::new();
+        let mut unresolvable_formula_cells = HashSet::new();
+        let mut shared_formula_cells = Vec::new();
+        let mut unresolvable_shared_ranges = Vec::new();
         let mut sheet_pos = sheet_offset;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
@@ -340,7 +499,66 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             let payload = stream.get(payload_start..payload_end)?;
 
             match record_id {
-                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x007E | 0x00D6 | 0x00FD
+                0x0006 if payload.len() >= 22 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let col = biff_u16(payload, 2)? as usize;
+                    let xf = biff_u16(payload, 4)?;
+                    cells.insert((row, col), xf);
+                    let token_len = biff_u16(payload, 20)? as usize;
+                    if let Some(tokens) = payload.get(22..22 + token_len) {
+                        if tokens.first() == Some(&0x01) {
+                            shared_formula_cells.push((row, col));
+                        } else if biff_formula_has_unresolvable_xref(tokens, &extern_sheets) {
+                            unresolvable_formula_cells.insert((row, col));
+                        }
+                    }
+                }
+                0x04BC if payload.len() >= 10 => {
+                    let token_len = biff_u16(payload, 8)? as usize;
+                    if let Some(tokens) = payload.get(10..10 + token_len) {
+                        if biff_formula_has_unresolvable_xref(tokens, &extern_sheets) {
+                            let first_row = biff_u16(payload, 0)? as usize;
+                            let last_row = biff_u16(payload, 2)? as usize;
+                            let first_col = payload[4] as usize;
+                            let last_col = payload[5] as usize;
+                            unresolvable_shared_ranges.push((first_row, last_row, first_col, last_col));
+                        }
+                    }
+                }
+                0x0208 if payload.len() >= 16 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let first_col = biff_u16(payload, 2)? as usize;
+                    let last_col = biff_u16(payload, 4)? as usize;
+                    let height_twips = biff_u16(payload, 6)?;
+                    let flags = biff_u16(payload, 12)?;
+                    let row_xf = biff_u16(payload, 14)?;
+                    if first_col <= last_col && last_col <= 16_384 {
+                        row_styles.insert(row, (first_col, last_col, row_xf));
+                    }
+                    if height_twips > 0 {
+                        // BIFF 行高使用 twips（1/20 磅）；界面尺寸按像素保存。
+                        row_heights.insert(row, height_twips as f32 / 20.0 * (4.0 / 3.0));
+                    }
+                    if height_twips == 0 || flags & 0x0002 != 0 {
+                        hidden_rows.insert(row);
+                    }
+                }
+                0x007D if payload.len() >= 12 => {
+                    let first_col = biff_u16(payload, 0)? as usize;
+                    let last_col = biff_u16(payload, 2)? as usize;
+                    let width_256 = biff_u16(payload, 4)? as f32;
+                    let flags = biff_u16(payload, 8)?;
+                    let width_px = (width_256 / 256.0) * 7.6 + 10.0;
+                    if first_col <= last_col && last_col < 16_384 {
+                        for col in first_col..=last_col {
+                            col_widths.insert(col, width_px);
+                            if flags & 0x0001 != 0 {
+                                hidden_cols.insert(col);
+                            }
+                        }
+                    }
+                }
+                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x007E | 0x027E | 0x00D6 | 0x00FD
                     if payload.len() >= 6 =>
                 {
                     let row = biff_u16(payload, 0)? as usize;
@@ -379,13 +597,34 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             }
             sheet_pos = payload_end;
         }
-        cells_by_sheet.insert(sheet_name, cells);
+        for (row, col) in shared_formula_cells {
+            if unresolvable_shared_ranges.iter().any(|(first_row, last_row, first_col, last_col)| {
+                row >= *first_row && row <= *last_row && col >= *first_col && col <= *last_col
+            }) {
+                unresolvable_formula_cells.insert((row, col));
+            }
+        }
+        cells_by_sheet.insert(sheet_name.clone(), cells);
+        unresolvable_formula_cells_by_sheet.insert(sheet_name.clone(), unresolvable_formula_cells);
+        row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
+        col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
+        hidden_cols_by_sheet.insert(sheet_name.clone(), hidden_cols);
+        hidden_rows_by_sheet.insert(sheet_name.clone(), hidden_rows);
+        row_styles_by_sheet.insert(sheet_name, row_styles);
     }
 
     Some(BiffStyleData {
         styles,
         xf_to_style_idx,
         cells_by_sheet,
+        row_heights_by_sheet,
+        col_widths_by_sheet,
+        hidden_cols_by_sheet,
+        hidden_rows_by_sheet,
+        row_styles_by_sheet,
+        unresolvable_formula_cells_by_sheet,
+        has_external_supbooks,
+        defined_name_scopes,
     })
 }
 
@@ -410,13 +649,90 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     let Some(parsed) = load_ole2_biff_style_data(path) else {
         return false;
     };
+
+    // Calamine 已解析 NAME 记录的名称与公式；这里补回 BIFF 中的局部作用域和 hidden 标记。
+    if parsed.defined_name_scopes.len() == workbook.risk_info.defined_names.len() {
+        for (defined_name, (local_sheet_id, hidden, builtin_name)) in workbook
+            .risk_info
+            .defined_names
+            .iter_mut()
+            .zip(parsed.defined_name_scopes.iter())
+        {
+            if let Some(name) = builtin_name {
+                defined_name.name = name.clone();
+            }
+            let valid_scope = (*local_sheet_id).filter(|idx| *idx < workbook.sheets.len());
+            if local_sheet_id.is_some() && valid_scope.is_none() {
+                workbook.risk_info.metadata_scan_incomplete = true;
+            }
+            defined_name.local_sheet_id = valid_scope;
+            defined_name.hidden = *hidden;
+            if let Some(sheet_idx) = valid_scope {
+                if let Some(sheet) = workbook.sheets.get(sheet_idx) {
+                    let prefix = format!("{}!", sheet.name);
+                    if let Some(formula) = defined_name.formula.strip_prefix(&prefix) {
+                        defined_name.formula = formula.to_string();
+                    }
+                }
+            }
+        }
+        workbook.risk_info.notes.retain(|note| {
+            !note.contains("工作表级作用域将在 BIFF 元数据补齐后写回")
+        });
+        if !workbook.risk_info.defined_names.is_empty() {
+            workbook.risk_info.notes.push(format!(
+                "已从 BIFF NAME 记录恢复 {} 个命名定义的工作表作用域与 hidden 标记。",
+                workbook.risk_info.defined_names.len()
+            ));
+        }
+    } else if !workbook.risk_info.defined_names.is_empty() {
+        workbook.risk_info.metadata_scan_incomplete = true;
+        workbook.risk_info.notes.push(
+            "BIFF NAME 记录数量与公式解析器返回的命名定义数量不一致，已禁止将不完整名称元数据视为完整保留。".to_string(),
+        );
+    }
+
     let mut matched_sheet = false;
+    let mut unresolvable_formula_count = 0usize;
+    let mut row_style_cell_budget = 2_000_000usize;
+    let mut row_style_budget_exceeded = false;
     for sheet in &mut workbook.sheets {
+        if let Some(widths) = parsed.col_widths_by_sheet.get(&sheet.name) {
+            sheet.col_widths_hint = widths.clone();
+        }
+        if let Some(heights) = parsed.row_heights_by_sheet.get(&sheet.name) {
+            sheet.row_heights_hint = heights.clone();
+        }
+        if let Some(hidden_cols) = parsed.hidden_cols_by_sheet.get(&sheet.name) {
+            sheet.hidden_cols_hint = hidden_cols.clone();
+        }
+        if let Some(hidden_rows) = parsed.hidden_rows_by_sheet.get(&sheet.name) {
+            sheet.hidden_rows_hint = hidden_rows.clone();
+        }
         let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
             continue;
         };
         matched_sheet = true;
         sheet.styles = parsed.styles.clone();
+        if let Some(formula_cells) = parsed.unresolvable_formula_cells_by_sheet.get(&sheet.name) {
+            for &(row, col) in formula_cells {
+                if row >= 1_048_576 || col >= 16_384 {
+                    continue;
+                }
+                if sheet.rows.len() <= row {
+                    sheet.rows.resize_with(row + 1, Vec::new);
+                }
+                if sheet.rows[row].len() <= col {
+                    sheet.rows[row].resize_with(col + 1, CellValue::default);
+                }
+                sheet.formulas.insert((row, col), "=#REF!".to_string());
+                sheet.rows[row][col].text = "#REF!".to_string();
+                sheet.rows[row][col].kind = CellKind::Error;
+                sheet.rows[row][col].date_serial = None;
+                sheet.col_count = sheet.col_count.max(col + 1);
+                unresolvable_formula_count += 1;
+            }
+        }
         for (&(row, col), &xf_index) in cell_styles {
             let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
                 continue;
@@ -433,6 +749,57 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             sheet.rows[row][col].style_idx = style_idx;
             sheet.col_count = sheet.col_count.max(col + 1);
         }
+
+        // BIFF ROW 记录还携带整行默认 XF；只给没有显式单元格格式的格子应用，
+        // 这样行背景色/字体等默认格式不会覆盖单元格自己的格式。
+        if let Some(row_styles) = parsed.row_styles_by_sheet.get(&sheet.name) {
+            for (&row, &(first_col, last_col, xf_index)) in row_styles {
+                let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
+                    continue;
+                };
+                if row >= 1_048_576 || first_col >= 16_384 {
+                    continue;
+                }
+                let end_col = last_col.min(16_384);
+                if end_col <= first_col {
+                    continue;
+                }
+                let row_style_cells = end_col - first_col;
+                if row_style_cells > row_style_cell_budget {
+                    row_style_budget_exceeded = true;
+                    continue;
+                }
+                row_style_cell_budget -= row_style_cells;
+                if sheet.rows.len() <= row {
+                    sheet.rows.resize_with(row + 1, Vec::new);
+                }
+                if sheet.rows[row].len() < end_col {
+                    sheet.rows[row].resize_with(end_col, CellValue::default);
+                }
+                for col in first_col..end_col {
+                    if sheet.rows[row][col].style_idx == 0 {
+                        sheet.rows[row][col].style_idx = style_idx;
+                    }
+                }
+                sheet.col_count = sheet.col_count.max(end_col);
+            }
+        }
+    }
+    if parsed.has_external_supbooks {
+        workbook.risk_info.has_external_links = true;
+        workbook.risk_info.has_unsupported_parts = true;
+    }
+    if unresolvable_formula_count > 0 {
+        workbook.risk_info.has_unsupported_parts = true;
+        workbook.risk_info.notes.push(format!(
+            "有 {unresolvable_formula_count} 个 BIFF 公式引用了失效工作表或外部工作簿，已保留公式单元格并规范为 #REF!，避免 Excel 删除公式记录。"
+        ));
+    }
+    if row_style_budget_exceeded {
+        workbook.risk_info.metadata_scan_incomplete = true;
+        workbook.risk_info.notes.push(
+            "BIFF 行默认样式展开超过安全单元格预算，部分空白单元格行格式未展开。".to_string(),
+        );
     }
     matched_sheet
 }
@@ -602,6 +969,83 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
         .collect()
 }
 
+/// 清理 Calamine 对 BIFF 中失效外部引用的占位输出，确保写出的公式仍是合法 OOXML 公式。
+/// 例如 #REF!AW19 和 [PtgNameX] 都不是可安全写入的 Excel 公式文本。
+fn normalize_biff_formula(formula: &str) -> (String, bool) {
+    if formula.starts_with("=Unrecognised formula")
+        || formula.starts_with("Unrecognised formula")
+        || formula.starts_with("=Unsupported ptg:")
+        || formula.starts_with("Unsupported ptg:")
+    {
+        return ("=#REF!".to_string(), true);
+    }
+
+    fn consume_a1_ref(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut i = start;
+        if bytes.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        let col_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() && i - col_start < 3 {
+            i += 1;
+        }
+        if !(1..=3).contains(&(i - col_start)) {
+            return None;
+        }
+        if bytes.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        let row_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        (i > row_start).then_some(i)
+    }
+
+    let bytes = formula.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut unresolved = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            out.push(bytes[i]);
+            if in_string && bytes.get(i + 1) == Some(&b'"') {
+                out.push(b'"');
+                i += 2;
+                continue;
+            }
+            in_string = !in_string;
+            i += 1;
+            continue;
+        }
+        if !in_string && bytes[i..].starts_with(b"[PtgNameX]") {
+            out.extend_from_slice(b"#REF!");
+            i += b"[PtgNameX]".len();
+            unresolved = true;
+            continue;
+        }
+        if !in_string && bytes[i..].starts_with(b"#REF!") {
+            out.extend_from_slice(b"#REF!");
+            i += 5;
+            if let Some(mut end) = consume_a1_ref(bytes, i) {
+                // 无效的 3D 区域引用可能是 #REF!A1:B3，两个端点都必须移除。
+                if bytes.get(end) == Some(&b':') {
+                    if let Some(second_end) = consume_a1_ref(bytes, end + 1) {
+                        end = second_end;
+                    }
+                }
+                unresolved = true;
+                i = end;
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    (String::from_utf8(out).unwrap_or_else(|_| formula.to_string()), unresolved)
+}
+
 fn extract_from_reader<R, RS>(
     wb: &mut R,
     file_name: String,
@@ -620,7 +1064,28 @@ where
         .iter()
         .map(|meta| (meta.name.clone(), meta.visible))
         .collect();
-    let defined_names_count = wb.defined_names().len();
+    let mut unresolved_biff_formula_count = 0usize;
+    let defined_names: Vec<DefinedName> = wb
+        .defined_names()
+        .iter()
+        .map(|(name, formula)| {
+            let formula = if matches!(source_format, SourceFormat::EtOle2 | SourceFormat::Xls) {
+                let (normalized, unresolved) = normalize_biff_formula(formula);
+                if unresolved {
+                    unresolved_biff_formula_count += 1;
+                }
+                normalized
+            } else {
+                formula.clone()
+            };
+            DefinedName {
+                name: name.clone(),
+                formula,
+                ..DefinedName::default()
+            }
+        })
+        .collect();
+    let defined_names_count = defined_names.len();
     let mut sheets = Vec::with_capacity(sheet_names.len());
 
     for name in sheet_names {
@@ -656,9 +1121,21 @@ where
             for (r_idx, f_row) in f_range.rows().enumerate() {
                 for (c_idx, f_str) in f_row.iter().enumerate() {
                     if !f_str.is_empty() {
+                        let raw_formula = format!("={f_str}");
+                        let (formula, unresolved) = if matches!(
+                            source_format,
+                            SourceFormat::EtOle2 | SourceFormat::Xls
+                        ) {
+                            normalize_biff_formula(&raw_formula)
+                        } else {
+                            (raw_formula, false)
+                        };
+                        if unresolved {
+                            unresolved_biff_formula_count += 1;
+                        }
                         formulas.insert(
                             (start_r as usize + r_idx, start_c as usize + c_idx),
-                            format!("={f_str}"),
+                            formula,
                         );
                     }
                 }
@@ -698,6 +1175,7 @@ where
 
     let mut risk_info = WorkbookRiskInfo::default();
     risk_info.defined_names_count = defined_names_count;
+    risk_info.defined_names = defined_names;
     risk_info.hidden_sheets_count = sheets.iter().filter(|sheet| sheet.hidden).count();
     if sheets.iter().any(|sheet| {
         sheet_visibility.get(&sheet.name) == Some(&SheetVisible::VeryHidden)
@@ -707,9 +1185,16 @@ where
             "检测到 VeryHidden 工作表；当前界面仅能保留为普通隐藏状态，无法保证写回后仍为 VeryHidden。".to_string(),
         );
     }
-    if defined_names_count > 0 {
+    if defined_names_count > 0 && risk_info.defined_names.len() == defined_names_count {
         risk_info.notes.push(format!(
-            "检测到 {defined_names_count} 个命名区域；当前文件格式读取器尚未提取完整名称定义。"
+            "已读取 {defined_names_count} 个命名定义；工作表级作用域将在 BIFF 元数据补齐后写回。"
+        ));
+    }
+    if unresolved_biff_formula_count > 0 {
+        risk_info.has_external_links = true;
+        risk_info.has_unsupported_parts = true;
+        risk_info.notes.push(format!(
+            "有 {unresolved_biff_formula_count} 个公式包含无法解析的工作表引用或外部名称，已规范为 #REF! 错误值，避免生成 Excel 无法解析的公式记录。"
         ));
     }
 
@@ -2896,6 +3381,52 @@ mod tests {
     use super::*;
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn detects_biff_external_and_deleted_sheet_references() {
+        let extern_sheets = vec![(0, 0, 0), (12, 4, 4), (0, u16::MAX, u16::MAX)];
+        // PtgRef3d + ixti + row + column
+        assert!(biff_formula_has_unresolvable_xref(
+            &[0x5A, 1, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+        assert!(biff_formula_has_unresolvable_xref(
+            &[0x5A, 2, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+        assert!(!biff_formula_has_unresolvable_xref(
+            &[0x5A, 0, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+    }
+
+    #[test]
+    fn normalizes_unresolvable_biff_external_references() {
+        assert_eq!(
+            normalize_biff_formula("=#REF!AW19*0.45"),
+            ("=#REF!*0.45".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=#REF!A1:B3*2"),
+            ("=#REF!*2".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=A1+[PtgNameX]"),
+            ("=A1+#REF!".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=IF(A1=\"#REF!A1\",B1,C1)"),
+            ("=IF(A1=\"#REF!A1\",B1,C1)".to_string(), false)
+        );
+        assert_eq!(
+            normalize_biff_formula("=#REF!"),
+            ("=#REF!".to_string(), false)
+        );
+        assert_eq!(
+            normalize_biff_formula("Unsupported ptg: 1e"),
+            ("=#REF!".to_string(), true)
+        );
+    }
+
     fn temp_test_path(name: &str) -> PathBuf {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3579,6 +4110,27 @@ mod biff8_style_tests {
         xf[18..20].copy_from_slice(&5u16.to_le_bytes()); // yellow fill
         append_record(&mut stream, 0x00E0, &xf);
 
+        // EXTERNSHEET：第 2 项引用外部工作簿，即使 iTabFirst 与本工作表索引相同也不能误映射为本地表。
+        let mut extern_sheet = Vec::new();
+        extern_sheet.extend_from_slice(&2u16.to_le_bytes());
+        extern_sheet.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // local workbook / first sheet
+        extern_sheet.extend_from_slice(&1u16.to_le_bytes()); // external SUPBOOK
+        extern_sheet.extend_from_slice(&0u16.to_le_bytes());
+        extern_sheet.extend_from_slice(&0u16.to_le_bytes());
+        append_record(&mut stream, 0x0017, &extern_sheet);
+
+        // NAME：工作表级且隐藏的名称，localSheetId 在 BIFF 中从 1 开始。
+        let mut defined_name = vec![0; 19];
+        defined_name[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // hidden + built-in
+        defined_name[3] = 1; // one-character built-in name code
+        defined_name[4..6].copy_from_slice(&3u16.to_le_bytes()); // PtgInt formula length
+        defined_name[8..10].copy_from_slice(&1u16.to_le_bytes()); // local sheet 0
+        defined_name[14] = 0; // compressed string
+        defined_name[15] = 0x0D; // _FilterDatabase
+        defined_name[16] = 0x1E;
+        defined_name[17..19].copy_from_slice(&1u16.to_le_bytes());
+        append_record(&mut stream, 0x0018, &defined_name);
+
         let mut boundsheet = vec![0; 8];
         boundsheet[6] = 1; // one character
         boundsheet[7] = 1; // UTF-16LE
@@ -3591,6 +4143,29 @@ mod biff8_style_tests {
             .copy_from_slice(&sheet_offset.to_le_bytes());
 
         append_record(&mut stream, 0x0809, &[0; 16]);
+
+        let mut row_info = vec![0; 16];
+        row_info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        row_info[2..4].copy_from_slice(&0u16.to_le_bytes()); // first column
+        row_info[4..6].copy_from_slice(&4u16.to_le_bytes()); // last column, exclusive
+        row_info[6..8].copy_from_slice(&360u16.to_le_bytes()); // 18 pt
+        row_info[14..16].copy_from_slice(&0u16.to_le_bytes()); // default row XF
+        row_info[12..14].copy_from_slice(&0x0002u16.to_le_bytes()); // zero-height/hidden
+        append_record(&mut stream, 0x0208, &row_info);
+
+        let mut col_info = vec![0; 12];
+        col_info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        col_info[2..4].copy_from_slice(&3u16.to_le_bytes());
+        col_info[4..6].copy_from_slice(&2560u16.to_le_bytes()); // 10 characters
+        col_info[8..10].copy_from_slice(&1u16.to_le_bytes()); // hidden
+        append_record(&mut stream, 0x007D, &col_info);
+
+        let mut rk = vec![0; 10];
+        rk[0..2].copy_from_slice(&0u16.to_le_bytes());
+        rk[2..4].copy_from_slice(&2u16.to_le_bytes());
+        rk[4..6].copy_from_slice(&0u16.to_le_bytes());
+        append_record(&mut stream, 0x027E, &rk);
+
         let mut number = vec![0; 14];
         number[0..2].copy_from_slice(&0u16.to_le_bytes());
         number[2..4].copy_from_slice(&0u16.to_le_bytes());
@@ -3605,6 +4180,38 @@ mod biff8_style_tests {
         mulrk.extend_from_slice(&0u32.to_le_bytes());
         mulrk.extend_from_slice(&1u16.to_le_bytes());
         append_record(&mut stream, 0x00BD, &mulrk);
+
+        // 三个单元格共用一个相对引用公式，验证 BIFF PtgExp/SHRFMLA 展开。
+        for row in 0u16..3 {
+            let mut formula = vec![0; 22];
+            formula[0..2].copy_from_slice(&row.to_le_bytes());
+            formula[2..4].copy_from_slice(&1u16.to_le_bytes());
+            formula[20..22].copy_from_slice(&5u16.to_le_bytes());
+            formula.push(0x01); // PtgExp
+            formula.extend_from_slice(&0u16.to_le_bytes()); // shared formula anchor row
+            formula.extend_from_slice(&1u16.to_le_bytes()); // shared formula anchor column
+            append_record(&mut stream, 0x0006, &formula);
+        }
+        let mut shared_formula = Vec::new();
+        shared_formula.extend_from_slice(&0u16.to_le_bytes()); // first row
+        shared_formula.extend_from_slice(&2u16.to_le_bytes()); // last row
+        shared_formula.push(1); // first column
+        shared_formula.push(1); // last column
+        shared_formula.extend_from_slice(&[0, 0]); // reserved / cUse
+        shared_formula.extend_from_slice(&11u16.to_le_bytes()); // formula token bytes
+        shared_formula.extend_from_slice(&[
+            0x4C, 0, 0, 0xFF, 0xC0, // PtgRefN: previous column, same row
+            0x4C, 0, 0, 0x00, 0xC0, // PtgRefN: same column and row
+            0x05, // multiply
+        ]);
+        append_record(&mut stream, 0x04BC, &shared_formula);
+
+        let mut external_formula = vec![0; 22];
+        external_formula[0..2].copy_from_slice(&3u16.to_le_bytes());
+        external_formula[2..4].copy_from_slice(&1u16.to_le_bytes());
+        external_formula[20..22].copy_from_slice(&7u16.to_le_bytes());
+        external_formula.extend_from_slice(&[0x5A, 1, 0, 0, 0, 0, 0]); // external PtgRef3d
+        append_record(&mut stream, 0x0006, &external_formula);
         append_record(&mut stream, 0x000A, &[]);
         stream
     }
@@ -3615,6 +4222,15 @@ mod biff8_style_tests {
         let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 1)), Some(&0));
+        assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 2)), Some(&0));
+        assert_eq!(parsed.row_heights_by_sheet["S"].get(&2), Some(&24.0));
+        assert_eq!(parsed.col_widths_by_sheet["S"].get(&2), Some(&86.0));
+        assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
+        assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
+        assert_eq!(
+            parsed.defined_name_scopes,
+            vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
+        );
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
         let style = &parsed.styles[style_idx];
@@ -3645,6 +4261,25 @@ mod biff8_style_tests {
         assert!(parse_biff8_style_data(&encrypted).is_none());
     }
     #[test]
+    fn expands_biff_shared_formulas_with_relative_references() {
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_shared_formula_{}.et",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut compound = cfb::create(&path).unwrap();
+            let mut stream = compound.create_stream("/Workbook").unwrap();
+            stream.write_all(&synthetic_biff8_stream()).unwrap();
+        }
+        let loaded = load_spreadsheet(&path).unwrap();
+        assert_eq!(loaded.sheets[0].formulas.get(&(0, 1)).map(String::as_str), Some("=A1*B1"));
+        assert_eq!(loaded.sheets[0].formulas.get(&(1, 1)).map(String::as_str), Some("=A2*B2"));
+        assert_eq!(loaded.sheets[0].formulas.get(&(2, 1)).map(String::as_str), Some("=A3*B3"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn reads_workbook_stream_from_ole2_compound_file() {
         let path = std::env::temp_dir().join(format!(
             "wps_sheet_viewer_biff_style_{}.et",
@@ -3660,6 +4295,41 @@ mod biff8_style_tests {
         let parsed = load_ole2_biff_style_data(&path).expect("BIFF style stream");
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
         assert!(parsed.styles.len() > 1);
+
+        let mut workbook = WorkbookData {
+            file_name: "synthetic.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo {
+                defined_names_count: 1,
+                defined_names: vec![DefinedName {
+                    name: "LocalName".to_string(),
+                    formula: "S!$A$1".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            sheets: vec![SheetData {
+                name: "S".to_string(),
+                rows: vec![vec![CellValue::default()]],
+                col_count: 4,
+                ..Default::default()
+            }],
+        };
+        assert!(apply_ole2_biff_styles(&path, &mut workbook));
+        assert_eq!(workbook.risk_info.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(workbook.risk_info.defined_names[0].local_sheet_id, Some(0));
+        assert!(workbook.risk_info.defined_names[0].hidden);
+        assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
+        assert_eq!(workbook.sheets[0].row_heights_hint.get(&2), Some(&24.0));
+        assert_eq!(workbook.sheets[0].col_widths_hint.get(&2), Some(&86.0));
+        assert!(workbook.sheets[0].hidden_rows_hint.contains(&2));
+        assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
+        assert_eq!(workbook.sheets[0].rows[2][0].style_idx, 1);
+        assert_eq!(workbook.sheets[0].rows[2][3].style_idx, 1);
+        assert_eq!(workbook.sheets[0].formulas.get(&(3, 1)).map(String::as_str), Some("=#REF!"));
+        assert_eq!(workbook.sheets[0].rows[3][1].text, "#REF!");
+        assert!(workbook.risk_info.has_external_links);
+
         let _ = std::fs::remove_file(&path);
     }
 
