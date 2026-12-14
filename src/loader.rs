@@ -3,7 +3,7 @@ use crate::model::{
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
-use calamine::{open_workbook, Data, Dimensions, Ods, Reader, Xls, Xlsb, Xlsx};
+use calamine::{open_workbook, Data, Dimensions, Ods, Reader, SheetVisible, Xls, Xlsb, Xlsx};
 use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 use quick_xml::events::Event;
 use quick_xml::Reader as XmlReader;
@@ -206,6 +206,12 @@ where
     R::Error: std::fmt::Display,
 {
     let sheet_names = wb.sheet_names().to_vec();
+    let sheet_visibility: HashMap<String, SheetVisible> = wb
+        .sheets_metadata()
+        .iter()
+        .map(|meta| (meta.name.clone(), meta.visible))
+        .collect();
+    let defined_names_count = wb.defined_names().len();
     let mut sheets = Vec::with_capacity(sheet_names.len());
 
     for name in sheet_names {
@@ -255,9 +261,13 @@ where
             col_count = col_count.max(m.c1 + 1);
         }
 
+        let visibility = sheet_visibility
+            .get(&name)
+            .copied()
+            .unwrap_or(SheetVisible::Visible);
         let mut sheet = SheetData {
             name,
-            hidden: false,
+            hidden: matches!(visibility, SheetVisible::Hidden | SheetVisible::VeryHidden),
             rows,
             formulas,
             merges,
@@ -271,10 +281,27 @@ where
         sheets.push(sheet);
     }
 
+    let mut risk_info = WorkbookRiskInfo::default();
+    risk_info.defined_names_count = defined_names_count;
+    risk_info.hidden_sheets_count = sheets.iter().filter(|sheet| sheet.hidden).count();
+    if sheets.iter().any(|sheet| {
+        sheet_visibility.get(&sheet.name) == Some(&SheetVisible::VeryHidden)
+    }) {
+        risk_info.has_unsupported_parts = true;
+        risk_info.notes.push(
+            "检测到 VeryHidden 工作表；当前界面仅能保留为普通隐藏状态，无法保证写回后仍为 VeryHidden。".to_string(),
+        );
+    }
+    if defined_names_count > 0 {
+        risk_info.notes.push(format!(
+            "检测到 {defined_names_count} 个命名区域；当前工作簿模型尚未保存名称定义，另存为 XLSX 会丢失这些定义。"
+        ));
+    }
+
     Ok(WorkbookData {
         file_name,
         source_format,
-        risk_info: WorkbookRiskInfo::default(),
+        risk_info,
         sheets,
     })
 }
@@ -456,8 +483,9 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
             }
             let date1904 = wb.has_1904_epoch();
             let mut workbook = extract_from_reader(&mut wb, file_name, fmt, date1904, &merges_map)?;
+            workbook.risk_info.has_unsupported_parts = true;
             workbook.risk_info.notes.push(
-                "旧版 OLE2 (.xls/.et) 仅提取数据、公式与合并单元格；如需保存请另存为 .xlsx"
+                "OLE2/BIFF 文件已读取数据、公式、合并单元格及工作表可见性；Calamine 不提供 XLS/ET 单元格样式读取接口，另存为 XLSX 将无法保留原字体、填充、边框和数字格式。"
                     .to_string(),
             );
             Ok(workbook)
@@ -1595,7 +1623,9 @@ fn sanitize_unique_sheet_name(raw: &str, idx: usize, used: &mut HashSet<String>)
         .chars()
         .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
         .collect();
-    let trimmed = cleaned.trim().trim_matches('\'');
+    // Excel 允许工作表名包含首尾空格；trim() 会破坏 ET 中被公式引用的尾随空格名称。
+    // 仅移除 Excel 明确禁止的首尾单引号，不改写合法空格。
+    let trimmed = cleaned.trim_matches('\'');
     let base: String = if trimmed.is_empty() {
         format!("Sheet{}", idx + 1)
     } else {
@@ -2095,6 +2125,14 @@ pub fn save_delimited_csv_safe(sheet: &SheetData, path: &Path) -> Result<(), Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sheet_name_sanitizer_preserves_leading_and_trailing_spaces() {
+        let mut used = HashSet::new();
+        let name = sanitize_unique_sheet_name("工作表名称 ", 0, &mut used);
+        assert_eq!(name, "工作表名称 ");
+    }
+
+
     use super::*;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
