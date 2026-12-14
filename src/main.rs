@@ -1766,3 +1766,57 @@ impl eframe::App for ViewerApp {
         }
     }
 }
+
+
+#[cfg(test)]
+mod selection_format_tests {
+    use super::*;
+    use crate::model::{CellStyle, WorkbookRiskInfo};
+
+    #[test]
+    fn applying_colors_formats_every_selected_cell_and_undo_restores_styles() {
+        let mut sheet = SheetData::default();
+        sheet.name = "格式测试".to_string();
+        sheet.col_count = 3;
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("A1".into()), CellValue::default(), CellValue::default()],
+            vec![CellValue::default(), CellValue::default(), CellValue::default()],
+        ];
+        sheet.styles = vec![CellStyle::default()];
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "format-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 1));
+
+        app.apply_selection_colors(Some([10, 20, 30]), Some([240, 230, 220]));
+
+        let wb = app.workbook.as_ref().unwrap();
+        let sheet = &wb.sheets[0];
+        for r in 0..=1 {
+            for c in 0..=1 {
+                let style = sheet.style_of(sheet.rows[r][c].style_idx);
+                assert_eq!(style.font_color, Some([10, 20, 30]));
+                assert_eq!(style.bg_color, Some([240, 230, 220]));
+            }
+        }
+        assert_eq!(sheet.rows[0][2].style_idx, 0);
+        assert_eq!(sheet.rows[1][2].style_idx, 0);
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for row in &sheet.rows {
+            for cell in row {
+                assert_eq!(cell.style_idx, 0);
+            }
+        }
+        assert_eq!(sheet.styles.len(), 1);
+    }
+}
