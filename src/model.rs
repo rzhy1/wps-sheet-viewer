@@ -1111,3 +1111,61 @@ mod row_sort_formula_tests {
         assert!(!sheet.reorder_rows(&[0, 0]));
     }
 }
+
+
+#[cfg(test)]
+mod row_insert_and_risk_regression_tests {
+    use super::{CellValue, DefinedName, SheetData, SourceFormat, WorkbookRiskInfo};
+
+    #[test]
+    fn inserting_after_visible_blank_rows_appends_safely() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("first".to_string())],
+            vec![CellValue::infer_from_text("second".to_string())],
+        ];
+        sheet.insert_row_at(10_000);
+        assert_eq!(sheet.rows.len(), 3);
+        assert!(sheet.rows[2].is_empty());
+    }
+
+    #[test]
+    fn fully_loaded_public_defined_names_do_not_trigger_loss_warning() {
+        let risk = WorkbookRiskInfo {
+            defined_names_count: 2,
+            defined_names: vec![
+                DefinedName {
+                    name: "Print_Area".to_string(),
+                    formula: "Sheet1!$A$1:$D$20".to_string(),
+                    local_sheet_id: Some(0),
+                    hidden: false,
+                },
+                DefinedName {
+                    name: "Rate".to_string(),
+                    formula: "0.05".to_string(),
+                    local_sheet_id: None,
+                    hidden: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(risk.loss_warnings(SourceFormat::Xlsx).is_empty());
+        assert!(!risk.requires_safe_save_as(SourceFormat::Xlsx));
+    }
+
+    #[test]
+    fn incomplete_defined_names_still_require_safe_save() {
+        let risk = WorkbookRiskInfo {
+            defined_names_count: 2,
+            defined_names: vec![DefinedName {
+                name: "Rate".to_string(),
+                formula: "0.05".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            }],
+            ..Default::default()
+        };
+        assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
+        assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|warning| warning.contains("仅成功读取 1 个")));
+    }
+}
