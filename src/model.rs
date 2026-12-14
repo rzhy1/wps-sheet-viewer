@@ -250,12 +250,22 @@ pub struct MergeRange {
 }
 
 #[derive(Clone)]
+/// XLSX 自动筛选范围（含表头行，坐标为从 0 开始）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoFilterRange {
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+}
+
 pub struct SheetData {
     pub name: String,
     pub hidden: bool,
     pub rows: Vec<Vec<CellValue>>,
     pub formulas: HashMap<(usize, usize), String>,
     pub merges: Vec<MergeRange>,
+    pub auto_filter_range: Option<AutoFilterRange>,
     pub merge_map: HashMap<(usize, usize), usize>,
     pub styles: Vec<CellStyle>,
     pub col_widths_hint: HashMap<usize, f32>,
@@ -277,6 +287,7 @@ impl Default for SheetData {
             rows: Vec::new(),
             formulas: HashMap::new(),
             merges: Vec::new(),
+            auto_filter_range: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
