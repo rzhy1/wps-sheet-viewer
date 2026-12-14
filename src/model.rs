@@ -118,11 +118,15 @@ impl WorkbookRiskInfo {
         if self.has_external_links {
             list.push("检测到外部工作簿链接，当前保存不会保留外部链接元数据。".to_string());
         }
-        if self.defined_names_count > 0 {
+        if self.defined_names_count > self.defined_names.len() {
             list.push(format!(
-                "检测到 {} 个命名区域 (definedNames)，当前保存不会写回名称管理器定义。",
-                self.defined_names_count
+                "检测到 {} 个命名定义，但仅成功读取 {} 个；未读取的名称无法保证写回。",
+                self.defined_names_count,
+                self.defined_names.len()
             ));
+        }
+        if self.defined_names.iter().any(|name| name.hidden) {
+            list.push("部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string());
         }
         if self.metadata_scan_incomplete {
             list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
@@ -145,7 +149,8 @@ impl WorkbookRiskInfo {
             || self.has_external_links
             || self.metadata_scan_incomplete
             || self.has_unsupported_parts
-            || self.defined_names_count > 0
+            || self.defined_names_count > self.defined_names.len()
+            || self.defined_names.iter().any(|name| name.hidden)
     }
 }
 
@@ -345,9 +350,10 @@ impl SheetData {
     }
 
     pub fn insert_row_at(&mut self, at: usize) {
-        if at <= self.rows.len() {
-            self.rows.insert(at, Vec::new());
-        }
+        // 行标题允许点击当前已用区域之外的空白行；模型层统一将其安全折算为末尾插入。
+        // 公式与合并区域必须使用实际插入位置，不能再用越界的原始 at。
+        let at = at.min(self.rows.len());
+        self.rows.insert(at, Vec::new());
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
             let nr = if r >= at { r + 1 } else { r };
