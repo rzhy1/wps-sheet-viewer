@@ -80,6 +80,8 @@ pub struct ViewerApp {
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_focus: Option<(usize, usize)>,
     pub dragging_selection: bool,
+    /// 行标题拖动选择独立于单元格拖动，避免拖入网格后被单元格命中逻辑覆盖。
+    pub dragging_row_selection: bool,
     pub name_box_text: String,
     pub formula_bar_text: String,
 
@@ -145,6 +147,7 @@ impl ViewerApp {
             sel_anchor: None,
             sel_focus: None,
             dragging_selection: false,
+            dragging_row_selection: false,
             name_box_text: "A1".to_string(),
             formula_bar_text: String::new(),
             show_find_bar: false,
@@ -483,6 +486,12 @@ impl ViewerApp {
         }
         let wb = self.workbook.as_ref()?;
         let sheet = wb.sheets.get(self.active_sheet)?;
+        let selected_rows = r1.saturating_sub(r0).saturating_add(1);
+        let selected_cols = c1.saturating_sub(c0).saturating_add(1);
+        // 全选或超大矩形选区不做逐格统计，避免稀疏大表因扫描大量空行而卡死。
+        if selected_rows.saturating_mul(selected_cols) > 150_000 {
+            return None;
+        }
         let r_end = r1.min(sheet.rows.len().saturating_sub(1));
 
         let mut count = 0usize;
@@ -990,19 +999,32 @@ impl ViewerApp {
 
     pub fn insert_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
+        let Some(insert_at) = self
+            .workbook
+            .as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| at.min(sheet.rows.len()))
+        else {
+            return;
+        };
+        if self.workbook.as_ref().and_then(|wb| wb.sheets.get(sheet_idx))
+            .is_some_and(|sheet| sheet.rows.len() >= 1_048_576)
+        {
+            self.status_toast = Some("工作表已达到 Excel 最大行数，无法继续插入".to_string());
+            return;
+        }
         let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
             return;
         };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_row_at(at);
+                sheet.insert_row_at(insert_at);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at <= layout.row_heights.len() {
-                layout.row_heights.insert(at, DEFAULT_ROW_HEIGHT);
-            }
+            let layout_at = insert_at.min(layout.row_heights.len());
+            layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1010,7 +1032,7 @@ impl ViewerApp {
         self.is_dirty = true;
         self.last_find_signature.clear();
         self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", at + 1));
+        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", insert_at + 1));
     }
 
     pub fn delete_row(&mut self, at: usize) {
@@ -1724,10 +1746,7 @@ impl eframe::App for ViewerApp {
                     let warnings = wb.risk_info.loss_warnings(wb.source_format);
                     if !warnings.is_empty() || !wb.risk_info.notes.is_empty() {
                         let summary = if !warnings.is_empty() {
-                            format!(
-                                "兼容性提示：检测到 {} 项暂不支持无损写回的元素（如宏/图表/批注/条件格式等），保存时将自动引导安全另存为。",
-                                warnings.len()
-                            )
+                            format!("兼容性提示：{}", warnings.join("；"))
                         } else {
                             wb.risk_info.notes.join(" | ")
                         };
@@ -1787,6 +1806,7 @@ impl eframe::App for ViewerApp {
                                 &mut self.sel_anchor,
                                 &mut self.sel_focus,
                                 &mut self.dragging_selection,
+                                &mut self.dragging_row_selection,
                                 &mut self.pending_scroll_to,
                                 &mut self.resizing_col,
                                 &mut self.resizing_row,
@@ -1962,4 +1982,70 @@ mod selection_format_tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod row_insert_app_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn inserting_from_blank_row_header_clamps_to_used_row_end() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("one".to_string())],
+            vec![CellValue::infer_from_text("two".to_string())],
+        ];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "insert-row-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.insert_row(500);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 3);
+        assert!(sheet.rows[2].is_empty());
+        assert_eq!(
+            app.status_toast.as_deref(),
+            Some("已在第 3 行上方插入空白行")
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod large_selection_stats_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn large_sparse_full_sheet_selection_skips_expensive_stats_scan() {
+        let mut sheet = SheetData::default();
+        // 选区本身模拟整个工作表；数据只需保留一行即可验证统计保护先于逐行扫描执行。
+        sheet.rows = vec![Vec::new()];
+        sheet.col_count = 16_384;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "large-selection.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((150_000, 16_383));
+
+        assert!(app.compute_selection_stats().is_none());
+    }
 }

@@ -118,17 +118,32 @@ impl WorkbookRiskInfo {
         if self.has_external_links {
             list.push("检测到外部工作簿链接，当前保存不会保留外部链接元数据。".to_string());
         }
-        if self.defined_names_count > 0 {
+        if self.defined_names_count > self.defined_names.len() {
             list.push(format!(
-                "检测到 {} 个命名区域 (definedNames)，当前保存不会写回名称管理器定义。",
-                self.defined_names_count
+                "检测到 {} 个命名定义，但仅成功读取 {} 个；未读取的名称无法保证写回。",
+                self.defined_names_count,
+                self.defined_names.len()
             ));
+        }
+        if self.defined_names.iter().any(|name| name.hidden) {
+            list.push("部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string());
         }
         if self.metadata_scan_incomplete {
             list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
         }
         if self.has_unsupported_parts {
-            list.push("检测到当前程序无法完整保留的 OOXML 扩展部件或工作表功能（例如超链接、表格、隐藏行列、VeryHidden 状态、页面设置等）；请另存为 .xlsx，原文件不会被覆盖。".to_string());
+            let warning = match source_format {
+                SourceFormat::EtOle2 => {
+                    "检测到 ET/BIFF 专有内容无法由当前解析器完整建模；导出为 .xlsx 时，这些专有对象或记录可能无法保留。"
+                }
+                SourceFormat::EtOoxml => {
+                    "检测到 ET OOXML 扩展部件或未支持的工作表功能；导出为 .xlsx 时，这些内容可能无法保留。"
+                }
+                _ => {
+                    "检测到当前程序无法完整保留的 OOXML 扩展部件或工作表功能（例如超链接、表格、VeryHidden 状态、页面设置等）；请另存为 .xlsx，原文件不会被覆盖。"
+                }
+            };
+            list.push(warning.to_string());
         }
         list
     }
@@ -145,7 +160,8 @@ impl WorkbookRiskInfo {
             || self.has_external_links
             || self.metadata_scan_incomplete
             || self.has_unsupported_parts
-            || self.defined_names_count > 0
+            || self.defined_names_count > self.defined_names.len()
+            || self.defined_names.iter().any(|name| name.hidden)
     }
 }
 
@@ -345,9 +361,10 @@ impl SheetData {
     }
 
     pub fn insert_row_at(&mut self, at: usize) {
-        if at <= self.rows.len() {
-            self.rows.insert(at, Vec::new());
-        }
+        // 行标题允许点击当前已用区域之外的空白行；模型层统一将其安全折算为末尾插入。
+        // 公式与合并区域必须使用实际插入位置，不能再用越界的原始 at。
+        let at = at.min(self.rows.len());
+        self.rows.insert(at, Vec::new());
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
             let nr = if r >= at { r + 1 } else { r };
@@ -1103,5 +1120,80 @@ mod row_sort_formula_tests {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![], vec![]];
         assert!(!sheet.reorder_rows(&[0, 0]));
+    }
+}
+
+
+#[cfg(test)]
+mod row_insert_and_risk_regression_tests {
+    use super::{CellValue, DefinedName, SheetData, SourceFormat, WorkbookRiskInfo};
+
+    #[test]
+    fn inserting_after_visible_blank_rows_appends_safely() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("first".to_string())],
+            vec![CellValue::infer_from_text("second".to_string())],
+        ];
+        sheet.insert_row_at(10_000);
+        assert_eq!(sheet.rows.len(), 3);
+        assert!(sheet.rows[2].is_empty());
+    }
+
+    #[test]
+    fn fully_loaded_public_defined_names_do_not_trigger_loss_warning() {
+        let risk = WorkbookRiskInfo {
+            defined_names_count: 2,
+            defined_names: vec![
+                DefinedName {
+                    name: "Print_Area".to_string(),
+                    formula: "Sheet1!$A$1:$D$20".to_string(),
+                    local_sheet_id: Some(0),
+                    hidden: false,
+                },
+                DefinedName {
+                    name: "Rate".to_string(),
+                    formula: "0.05".to_string(),
+                    local_sheet_id: None,
+                    hidden: false,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(risk.loss_warnings(SourceFormat::Xlsx).is_empty());
+        assert!(!risk.requires_safe_save_as(SourceFormat::Xlsx));
+    }
+
+    #[test]
+    fn incomplete_defined_names_still_require_safe_save() {
+        let risk = WorkbookRiskInfo {
+            defined_names_count: 2,
+            defined_names: vec![DefinedName {
+                name: "Rate".to_string(),
+                formula: "0.05".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            }],
+            ..Default::default()
+        };
+        assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
+        assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|warning| warning.contains("仅成功读取 1 个")));
+    }
+}
+
+
+#[cfg(test)]
+mod format_specific_risk_warning_tests {
+    use super::{SourceFormat, WorkbookRiskInfo};
+
+    #[test]
+    fn et_ole2_risk_warning_does_not_mislabel_biff_content_as_ooxml() {
+        let risk = WorkbookRiskInfo {
+            has_unsupported_parts: true,
+            ..Default::default()
+        };
+        let warnings = risk.loss_warnings(SourceFormat::EtOle2);
+        assert!(warnings.iter().any(|warning| warning.contains("ET/BIFF")));
+        assert!(!warnings.iter().any(|warning| warning.contains("OOXML 扩展部件")));
     }
 }
