@@ -281,11 +281,23 @@ enum RefParse {
     MissingSheet { consumed: usize },
 }
 
+type CellKey = (usize, usize, usize);
+
+/// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
+#[derive(Default)]
+pub struct FormulaDependencyGraph {
+    dependents: HashMap<CellKey, HashSet<CellKey>>,
+    cache: HashMap<CellKey, Result<FVal, ()>>,
+    valid: bool,
+}
+
 struct Evaluator<'a> {
     workbook: &'a WorkbookData,
     current_sheet_idx: usize,
-    cache: &'a mut HashMap<(usize, usize, usize), Result<FVal, ()>>,
-    visiting: &'a mut HashSet<(usize, usize, usize)>,
+    current_formula: Option<CellKey>,
+    cache: &'a mut HashMap<CellKey, Result<FVal, ()>>,
+    dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
+    visiting: &'a mut HashSet<CellKey>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -314,6 +326,11 @@ impl<'a> Evaluator<'a> {
 
     fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, ()> {
         let key = (sheet_idx, r, c);
+        if let Some(parent) = self.current_formula {
+            if parent != key {
+                self.dependents.entry(key).or_default().insert(parent);
+            }
+        }
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
@@ -325,9 +342,12 @@ impl<'a> Evaluator<'a> {
                 return Ok(FVal::Err("#CYCLE!"));
             }
             let previous_sheet = self.current_sheet_idx;
+            let previous_formula = self.current_formula;
             self.current_sheet_idx = sheet_idx;
+            self.current_formula = Some(key);
             let res = self.eval_formula_str(&formula);
             self.current_sheet_idx = previous_sheet;
+            self.current_formula = previous_formula;
             self.visiting.remove(&key);
             match res {
                 EvalOutcome::Value(v) => {
@@ -869,29 +889,13 @@ fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
     FVal::Bool(res)
 }
 
-/// 在整个工作簿范围内重新计算公式，跨表引用与循环检测均以工作表索引区分。
-pub fn recalculate_workbook(workbook: &mut WorkbookData) {
-    let coords: Vec<(usize, usize, usize)> = workbook.sheets.iter().enumerate()
-        .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
-            .map(move |&(r, c)| (sheet_idx, r, c)))
-        .collect();
-    if coords.is_empty() { return; }
-
-    let mut cache = HashMap::new();
-    let mut visiting = HashSet::new();
-    {
-        let mut eval = Evaluator {
-            workbook,
-            current_sheet_idx: 0,
-            cache: &mut cache,
-            visiting: &mut visiting,
-        };
-        for &(sheet_idx, r, c) in &coords {
-            let _ = eval.eval_cell(sheet_idx, r, c);
-        }
-    }
-
-    for (sheet_idx, r, c) in coords {
+/// 将计算缓存中的结果写回工作簿单元格。
+fn apply_formula_results(
+    workbook: &mut WorkbookData,
+    coords: &[CellKey],
+    cache: &HashMap<CellKey, Result<FVal, ()>>,
+) {
+    for &(sheet_idx, r, c) in coords {
         if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
             let Some(sheet) = workbook.sheets.get_mut(sheet_idx) else { continue; };
             if sheet.rows.len() <= r { sheet.rows.resize_with(r + 1, Vec::new); }
@@ -908,6 +912,103 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
             sheet.col_count = sheet.col_count.max(c + 1);
         }
     }
+}
+
+/// 完整重建依赖图并重新计算整个工作簿。
+pub fn recalculate_workbook_with_graph(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+) {
+    let coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
+        .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
+            .map(move |&(r, c)| (sheet_idx, r, c)))
+        .collect();
+
+    graph.cache.clear();
+    graph.dependents.clear();
+    if coords.is_empty() {
+        graph.valid = true;
+        return;
+    }
+
+    let mut visiting = HashSet::new();
+    {
+        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let mut eval = Evaluator {
+            workbook,
+            current_sheet_idx: 0,
+            current_formula: None,
+            cache,
+            dependents,
+            visiting: &mut visiting,
+        };
+        for &(sheet_idx, r, c) in &coords {
+            let _ = eval.eval_cell(sheet_idx, r, c);
+        }
+    }
+    graph.valid = true;
+    apply_formula_results(workbook, &coords, &graph.cache);
+}
+
+/// 仅重算发生变化的输入单元格所影响的公式及其下游依赖。
+/// 公式内容或表格结构发生变化时，调用方必须改用完整重算以重建依赖图。
+pub fn recalculate_workbook_incremental(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+    changed_sheet: usize,
+    changed_row: usize,
+    changed_col: usize,
+) {
+    if !graph.valid {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
+
+    let mut affected = HashSet::new();
+    let mut pending = vec![(changed_sheet, changed_row, changed_col)];
+    while let Some(key) = pending.pop() {
+        if let Some(dependents) = graph.dependents.get(&key) {
+            for &dependent in dependents {
+                if workbook.sheets.get(dependent.0)
+                    .is_some_and(|sheet| sheet.formulas.contains_key(&(dependent.1, dependent.2)))
+                    && affected.insert(dependent)
+                {
+                    pending.push(dependent);
+                }
+            }
+        }
+    }
+
+    if affected.is_empty() {
+        return;
+    }
+    let mut coords: Vec<CellKey> = affected.into_iter().collect();
+    coords.sort_unstable();
+    for key in &coords {
+        graph.cache.remove(key);
+    }
+
+    let mut visiting = HashSet::new();
+    {
+        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let mut eval = Evaluator {
+            workbook,
+            current_sheet_idx: 0,
+            current_formula: None,
+            cache,
+            dependents,
+            visiting: &mut visiting,
+        };
+        for &(sheet_idx, r, c) in &coords {
+            let _ = eval.eval_cell(sheet_idx, r, c);
+        }
+    }
+    apply_formula_results(workbook, &coords, &graph.cache);
+}
+
+/// 兼容旧调用方：不保留缓存的完整重算入口。
+pub fn recalculate_workbook(workbook: &mut WorkbookData) {
+    recalculate_workbook_with_graph(workbook, &mut FormulaDependencyGraph::default());
 }
 
 /// 单工作表兼容入口，供不持有 WorkbookData 的独立调用方使用。
@@ -939,6 +1040,31 @@ mod ref_error_tests {
     fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
         set_value(sheet, row, col, formula);
         sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn incremental_recalculation_updates_only_dependent_formula_chain() {
+        use super::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
+
+        let mut workbook = WorkbookData::default();
+        let sheet = add_sheet(&mut workbook, "Sheet1");
+        set_value(&mut workbook.sheets[sheet], 0, 0, "1");
+        set_formula(&mut workbook.sheets[sheet], 0, 1, "=A1+1");
+        set_formula(&mut workbook.sheets[sheet], 0, 2, "=B1+1");
+        set_formula(&mut workbook.sheets[sheet], 0, 3, "=10+1");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[sheet].rows[0][1].text, "2");
+        assert_eq!(workbook.sheets[sheet].rows[0][2].text, "3");
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "11");
+
+        set_value(&mut workbook.sheets[sheet], 0, 0, "5");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 0, 0);
+
+        assert_eq!(workbook.sheets[sheet].rows[0][1].text, "6");
+        assert_eq!(workbook.sheets[sheet].rows[0][2].text, "7");
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "11");
     }
 
     #[test]
