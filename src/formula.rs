@@ -289,6 +289,7 @@ pub struct FormulaDependencyGraph {
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     cache: HashMap<CellKey, Result<FVal, ()>>,
     valid: bool,
+    last_recalculated_count: usize,
 }
 
 struct Evaluator<'a> {
@@ -926,6 +927,7 @@ pub fn recalculate_workbook_with_graph(
 
     graph.cache.clear();
     graph.dependents.clear();
+    graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
         return;
@@ -980,10 +982,12 @@ pub fn recalculate_workbook_incremental(
     }
 
     if affected.is_empty() {
+        graph.last_recalculated_count = 0;
         return;
     }
     let mut coords: Vec<CellKey> = affected.into_iter().collect();
     coords.sort_unstable();
+    graph.last_recalculated_count = coords.len();
     for key in &coords {
         graph.cache.remove(key);
     }
@@ -1065,6 +1069,7 @@ mod ref_error_tests {
         assert_eq!(workbook.sheets[sheet].rows[0][1].text, "6");
         assert_eq!(workbook.sheets[sheet].rows[0][2].text, "7");
         assert_eq!(workbook.sheets[sheet].rows[0][3].text, "11");
+        assert_eq!(graph.last_recalculated_count, 2, "only B1 and C1 should be recalculated");
     }
 
     #[test]
@@ -1093,6 +1098,7 @@ mod ref_error_tests {
         recalculate_workbook_incremental(&mut workbook, &mut graph, data, 1, 1);
 
         assert_eq!(workbook.sheets[summary].rows[0][0].text, "15");
+        assert_eq!(graph.last_recalculated_count, 1, "only the dependent summary formula should be recalculated");
     }
 
     #[test]
