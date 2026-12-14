@@ -2406,6 +2406,8 @@ mod tests {
             hidden_cols_hint: HashSet::new(),
             col_count: 2,
         };
+        sheet1.hidden_rows_hint.insert(1);
+        sheet1.hidden_cols_hint.insert(1);
         sheet1.rebuild_merge_map();
 
         let sheet2 = SheetData {
@@ -2437,6 +2439,9 @@ mod tests {
         assert!(!reloaded.sheets[0].hidden);
         assert!(reloaded.sheets[1].hidden);
         assert_eq!(reloaded.risk_info.hidden_sheets_count, 1);
+        // 隐藏行列必须在 XLSX 导入、导出往返后仍然保留。
+        assert!(reloaded.sheets[0].hidden_rows_hint.contains(&1));
+        assert!(reloaded.sheets[0].hidden_cols_hint.contains(&1));
 
         // 验证合并单元格与公式及缓存保留
         assert_eq!(reloaded.sheets[0].merges.len(), 1);
