@@ -52,6 +52,8 @@ struct BiffStyleData {
     unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
     has_external_supbooks: bool,
     defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
+    freeze_panes_by_sheet: HashMap<String, (usize, usize)>,
+    auto_filter_ranges_by_sheet: HashMap<String, AutoFilterRange>,
 }
 
 fn biff_formula_has_unresolvable_xref(
@@ -138,6 +140,39 @@ fn biff_formula_has_unresolvable_xref(
         offset += payload_len;
     }
     false
+}
+
+fn biff_builtin_filter_range(
+    tokens: &[u8],
+    extern_sheets: &[(u16, u16, u16)],
+    sheet_offsets: &[(String, usize)],
+) -> Option<(String, AutoFilterRange)> {
+    if tokens.len() != 11 {
+        return None;
+    }
+    let token = tokens[0];
+    let base = if (0x40..=0x9F).contains(&token) {
+        (token & 0x1F) | 0x20
+    } else {
+        token
+    };
+    if base != 0x3B {
+        return None;
+    }
+    let xti = biff_u16(tokens, 1)? as usize;
+    let (supbook, first_sheet, last_sheet) = extern_sheets.get(xti)?;
+    if *supbook != 0 || first_sheet != last_sheet {
+        return None;
+    }
+    let sheet_name = sheet_offsets.get(*first_sheet as usize)?.0.clone();
+    let r0 = biff_u16(tokens, 3)? as usize;
+    let r1 = biff_u16(tokens, 5)? as usize;
+    let c0 = (biff_u16(tokens, 7)? & 0x3FFF) as usize;
+    let c1 = (biff_u16(tokens, 9)? & 0x3FFF) as usize;
+    if r0 > r1 || c0 > c1 || r1 >= 1_048_576 || c1 >= 16_384 {
+        return None;
+    }
+    Some((sheet_name, AutoFilterRange { r0, c0, r1, c1 }))
 }
 
 fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
@@ -309,6 +344,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
     let mut defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)> = Vec::new();
+    let mut raw_filter_name_formulas: Vec<Vec<u8>> = Vec::new();
     let mut extern_sheets: Vec<(u16, u16, u16)> = Vec::new();
     let mut has_external_supbooks = false;
 
@@ -380,6 +416,12 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 } else {
                     None
                 };
+                if builtin_name.as_deref() == Some("_FilterDatabase") {
+                    let formula_len = biff_u16(payload, 4)? as usize;
+                    if let Some(tokens) = payload.get(16..16usize.checked_add(formula_len)?) {
+                        raw_filter_name_formulas.push(tokens.to_vec());
+                    }
+                }
                 defined_name_scopes.push((
                     (local_sheet > 0 && local_sheet < u16::MAX)
                         .then_some(local_sheet.saturating_sub(1) as usize),
@@ -477,6 +519,13 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut hidden_rows_by_sheet = HashMap::new();
     let mut row_styles_by_sheet = HashMap::new();
     let mut unresolvable_formula_cells_by_sheet = HashMap::new();
+    let mut freeze_panes_by_sheet = HashMap::new();
+    let mut auto_filter_ranges_by_sheet = HashMap::new();
+    for tokens in &raw_filter_name_formulas {
+        if let Some((sheet_name, range)) = biff_builtin_filter_range(tokens, &extern_sheets, &sheet_offsets) {
+            auto_filter_ranges_by_sheet.insert(sheet_name, range);
+        }
+    }
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
@@ -488,6 +537,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut hidden_rows = HashSet::new();
         let mut row_styles = HashMap::new();
         let mut unresolvable_formula_cells = HashSet::new();
+        let mut freeze_panes = None;
         let mut shared_formula_cells = Vec::new();
         let mut unresolvable_shared_ranges = Vec::new();
         let mut sheet_pos = sheet_offset;
@@ -523,6 +573,14 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                             let last_col = payload[5] as usize;
                             unresolvable_shared_ranges.push((first_row, last_row, first_col, last_col));
                         }
+                    }
+                }
+                0x0041 if payload.len() >= 10 => {
+                    let x_split = biff_u16(payload, 0)? as usize;
+                    let y_split = biff_u16(payload, 2)? as usize;
+                    let pane_state = payload[9];
+                    if pane_state <= 1 && (x_split > 0 || y_split > 0) {
+                        freeze_panes = Some((y_split, x_split));
                     }
                 }
                 0x0208 if payload.len() >= 16 => {
@@ -604,6 +662,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 unresolvable_formula_cells.insert((row, col));
             }
         }
+        if let Some((freeze_rows, freeze_cols)) = freeze_panes {
+            freeze_panes_by_sheet.insert(sheet_name.clone(), (freeze_rows, freeze_cols));
+        }
         cells_by_sheet.insert(sheet_name.clone(), cells);
         unresolvable_formula_cells_by_sheet.insert(sheet_name.clone(), unresolvable_formula_cells);
         row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
@@ -625,6 +686,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         unresolvable_formula_cells_by_sheet,
         has_external_supbooks,
         defined_name_scopes,
+        freeze_panes_by_sheet,
+        auto_filter_ranges_by_sheet,
     })
 }
 
@@ -708,6 +771,13 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         }
         if let Some(hidden_rows) = parsed.hidden_rows_by_sheet.get(&sheet.name) {
             sheet.hidden_rows_hint = hidden_rows.clone();
+        }
+        if let Some((freeze_rows, freeze_cols)) = parsed.freeze_panes_by_sheet.get(&sheet.name) {
+            sheet.freeze_rows_hint = *freeze_rows;
+            sheet.freeze_cols_hint = *freeze_cols;
+        }
+        if let Some(filter_range) = parsed.auto_filter_ranges_by_sheet.get(&sheet.name) {
+            sheet.auto_filter_range = Some(*filter_range);
         }
         let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
             continue;
