@@ -397,6 +397,9 @@ fn parse_biff_supbook(payload: &[u8], supbook_index: u16) -> Option<ExternalWork
         target: Some(target),
         sheet_names,
         defined_names: Vec::new(),
+        ooxml_part_path: None,
+        ooxml_xml: None,
+        ooxml_rels_xml: None,
     })
 }
 
@@ -1748,6 +1751,21 @@ fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String>
     }
     String::from_utf8(buf).ok()
 }
+
+fn read_zip_bytes(archive: &mut ZipArchive<File>, path: &str) -> Option<Vec<u8>> {
+    let normalized = path.trim_start_matches('/');
+    let entry = archive.by_name(normalized).ok()?;
+    if entry.size() > MAX_XML_BYTES {
+        return None;
+    }
+    let mut limited = entry.take(MAX_XML_BYTES + 1);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_XML_BYTES {
+        return None;
+    }
+    Some(buf)
+}
  
 fn parse_external_workbook_link(
     archive: &mut ZipArchive<File>,
@@ -1861,7 +1879,15 @@ fn parse_external_workbook_link(
             _ => {}
         }
     }
-    Some(ExternalWorkbookLink { supbook_index: None, target, sheet_names, defined_names })
+    Some(ExternalWorkbookLink {
+        supbook_index: None,
+        target,
+        sheet_names,
+        defined_names,
+        ooxml_part_path: None,
+        ooxml_xml: None,
+        ooxml_rels_xml: None,
+    })
 }
 
 
@@ -3117,7 +3143,28 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         .collect();
     for part in external_link_parts {
         match parse_external_workbook_link(&mut archive, &part) {
-            Some(link) => workbook.risk_info.external_workbook_links.push(link),
+            Some(mut link) => {
+                let (directory, file_name) = match part.rsplit_once('/') {
+                    Some(value) => value,
+                    None => {
+                        workbook.risk_info.metadata_scan_incomplete = true;
+                        continue;
+                    }
+                };
+                let rels_path = format!("{directory}/_rels/{file_name}.rels");
+                match (read_zip_bytes(&mut archive, &part), read_zip_bytes(&mut archive, &rels_path)) {
+                    (Some(xml), Some(rels_xml)) => {
+                        link.ooxml_part_path = Some(part.clone());
+                        link.ooxml_xml = Some(xml);
+                        link.ooxml_rels_xml = Some(rels_xml);
+                        workbook.risk_info.external_workbook_links.push(link);
+                    }
+                    _ => {
+                        workbook.risk_info.metadata_scan_incomplete = true;
+                        workbook.risk_info.notes.push(format!("无法读取外部工作簿链接原始部件: {part}"));
+                    }
+                }
+            }
             None => {
                 workbook.risk_info.metadata_scan_incomplete = true;
                 workbook.risk_info.notes.push(format!("无法完整解析外部工作簿链接元数据: {part}"));
@@ -3697,6 +3744,139 @@ fn verify_saved_xlsx(
     Ok(())
 }
 
+/// 将原始 OOXML 外部工作簿链接部件及关系恢复到新生成的 XLSX。
+/// 该操作只复制经过加载阶段验证的 externalLink XML 和其关系文件，
+/// 并在新工作簿中重建 externalReferences、workbook relationship 与 Content Type 声明。
+fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) -> Result<(), String> {
+    let links: Vec<_> = links.iter().filter(|link| link.ooxml_part_path.is_some()).collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let mut entries: Vec<(String, bool, Vec<u8>)> = Vec::with_capacity(archive.len() + links.len() * 2);
+    let mut existing_names = HashSet::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        existing_names.insert(name.clone());
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+        entries.push((name, is_dir, data));
+    }
+
+    let mut workbook_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "xl/workbook.xml")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 xl/workbook.xml".to_string())?
+    ).map_err(|e| format!("工作簿 XML 编码错误: {e}"))?;
+    let mut workbook_rels_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "xl/_rels/workbook.xml.rels")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 xl/_rels/workbook.xml.rels".to_string())?
+    ).map_err(|e| format!("工作簿关系 XML 编码错误: {e}"))?;
+    let mut content_types_xml = String::from_utf8(
+        entries.iter().find(|(name, _, _)| name == "[Content_Types].xml")
+            .map(|(_, _, data)| data.clone()).ok_or_else(|| "导出 XLSX 缺少 [Content_Types].xml".to_string())?
+    ).map_err(|e| format!("内容类型 XML 编码错误: {e}"))?;
+
+    let mut reference_nodes = String::new();
+    let mut relationship_nodes = String::new();
+    let mut content_type_nodes = String::new();
+    let mut restored_parts = Vec::new();
+
+    for (index, link) in links.iter().enumerate() {
+        let part = link.ooxml_part_path.as_deref().ok_or_else(|| "外部链接缺少原始部件路径".to_string())?;
+        let file_name = part.strip_prefix("xl/externalLinks/")
+            .filter(|name| !name.contains('/'))
+            .ok_or_else(|| format!("外部链接部件路径不安全: {part}"))?;
+        let numeric_suffix = file_name.strip_prefix("externalLink")
+            .and_then(|name| name.strip_suffix(".xml"))
+            .filter(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()));
+        if numeric_suffix.is_none() {
+            return Err(format!("外部链接部件路径不安全: {part}"));
+        }
+        let xml = link.ooxml_xml.as_ref().ok_or_else(|| format!("外部链接原始 XML 缺失: {part}"))?;
+        let rels = link.ooxml_rels_xml.as_ref().ok_or_else(|| format!("外部链接关系 XML 缺失: {part}"))?;
+        let (directory, file_name) = part.rsplit_once('/').ok_or_else(|| format!("外部链接部件路径无效: {part}"))?;
+        let rels_path = format!("{directory}/_rels/{file_name}.rels");
+        if !existing_names.insert(part.to_string()) || !existing_names.insert(rels_path.clone()) {
+            return Err(format!("导出 XLSX 存在重复外部链接部件，拒绝覆盖: {part}"));
+        }
+        let xml_text = std::str::from_utf8(xml).map_err(|e| format!("外部链接 XML 编码错误: {e}"))?;
+        let rels_text = std::str::from_utf8(rels).map_err(|e| format!("外部链接关系 XML 编码错误: {e}"))?;
+        if !is_well_formed_xml(xml_text) || !is_well_formed_xml(rels_text) {
+            return Err(format!("外部链接原始 XML 不合法: {part}"));
+        }
+
+        let mut relationship_id = format!("rIdWpsExternal{}", index + 1);
+        while workbook_rels_xml.contains(&format!("Id=\"{relationship_id}\"")) {
+            relationship_id.push('X');
+        }
+        let target = part.strip_prefix("xl/").ok_or_else(|| format!("外部链接目标路径无效: {part}"))?;
+        reference_nodes.push_str(&format!("<externalReference r:id=\"{relationship_id}\"/>"));
+        relationship_nodes.push_str(&format!(
+            "<Relationship Id=\"{relationship_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink\" Target=\"{target}\"/>"
+        ));
+        content_type_nodes.push_str(&format!(
+            "<Override PartName=\"/{part}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml\"/>"
+        ));
+        restored_parts.push((part.to_string(), xml.clone()));
+        restored_parts.push((rels_path, rels.clone()));
+    }
+
+    if !workbook_xml.contains("xmlns:r=") {
+        let root_start = workbook_xml.find("<workbook").ok_or_else(|| "工作簿 XML 根元素无效".to_string())?;
+        let root_end = workbook_xml[root_start..].find('>').map(|offset| root_start + offset)
+            .ok_or_else(|| "工作簿 XML 根元素无效".to_string())?;
+        workbook_xml.insert_str(root_end, " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"");
+    }
+    if let Some(start) = workbook_xml.find("<externalReferences") {
+        let close = workbook_xml[start..].find("</externalReferences>")
+            .map(|offset| start + offset)
+            .ok_or_else(|| "工作簿 externalReferences 缺少结束标签".to_string())?;
+        workbook_xml.insert_str(close, &reference_nodes);
+    } else {
+        let references = format!("<externalReferences>{reference_nodes}</externalReferences>");
+        let workbook_insert = ["<definedNames", "<calcPr", "<extLst", "</workbook>"]
+            .iter().find_map(|needle| workbook_xml.find(needle))
+            .ok_or_else(|| "无法定位工作簿 XML externalReferences 插入位置".to_string())?;
+        workbook_xml.insert_str(workbook_insert, &references);
+    }
+
+    let rels_insert = workbook_rels_xml.find("</Relationships>").ok_or_else(|| "工作簿关系 XML 缺少结束标签".to_string())?;
+    workbook_rels_xml.insert_str(rels_insert, &relationship_nodes);
+    let types_insert = content_types_xml.find("</Types>").ok_or_else(|| "内容类型 XML 缺少结束标签".to_string())?;
+    content_types_xml.insert_str(types_insert, &content_type_nodes);
+
+    let rewrite_path = path.with_extension("external-links.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target_file = File::create(&rewrite_path).map_err(|e| format!("创建外部链接恢复文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target_file);
+    for (name, is_dir, original_data) in entries {
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
+            continue;
+        }
+        writer.start_file(name.as_str(), SimpleFileOptions::default()).map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
+        let replacement = match name.as_str() {
+            "xl/workbook.xml" => workbook_xml.as_bytes(),
+            "xl/_rels/workbook.xml.rels" => workbook_rels_xml.as_bytes(),
+            "[Content_Types].xml" => content_types_xml.as_bytes(),
+            _ => original_data.as_slice(),
+        };
+        writer.write_all(replacement).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+    }
+    for (name, bytes) in restored_parts {
+        writer.start_file(name, SimpleFileOptions::default()).map_err(|e| format!("添加外部链接部件失败: {e}"))?;
+        writer.write_all(&bytes).map_err(|e| format!("写入外部链接部件失败: {e}"))?;
+    }
+    writer.finish().map_err(|e| format!("完成外部链接 ZIP 恢复失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 安全原子保存 .xlsx：
 /// 1. 写入同目录临时文件；2. 重读临时文件校验完整性；3. 必要时备份原文件 .bak；4. 原子重命名替换。
 pub fn save_workbook_xlsx_safe(
@@ -4021,6 +4201,7 @@ pub fn save_workbook_xlsx_safe(
     // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
+    restore_external_workbook_links(&tmp_path, &wb.risk_info.external_workbook_links)?;
     verify_xlsx_package_integrity(&tmp_path)?;
     verify_saved_xlsx(&tmp_path, wb, &written_names)?;
 
@@ -4882,6 +5063,61 @@ mod tests {
     }
 
     #[test]
+    fn external_workbook_link_raw_parts_survive_safe_xlsx_export() {
+        let path = temp_test_path("external_link_raw_roundtrip.xlsx");
+        let mut generated = Workbook::new();
+        generated.add_worksheet().write_string(0, 0, "value").unwrap();
+        generated.save(&path).unwrap();
+
+        let raw_xml = br#"<?xml version="1.0"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalBook r:id="rId1"><sheetNames><sheetName val="Summary"/></sheetNames><definedNames><definedName name="TaxRate">Summary!$B$2</definedName></definedNames></externalBook></externalLink>"#.to_vec();
+        let raw_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:/Data/Source.xlsx" TargetMode="External"/></Relationships>"#.to_vec();
+        let link = ExternalWorkbookLink {
+            supbook_index: None,
+            target: Some("file:///C:/Data/Source.xlsx".to_string()),
+            sheet_names: vec!["Summary".to_string()],
+            defined_names: vec![crate::model::ExternalWorkbookDefinedName {
+                name: "TaxRate".to_string(),
+                formula: "Summary!$B$2".to_string(),
+            }],
+            ooxml_part_path: Some("xl/externalLinks/externalLink1.xml".to_string()),
+            ooxml_xml: Some(raw_xml.clone()),
+            ooxml_rels_xml: Some(raw_rels.clone()),
+        };
+
+        restore_external_workbook_links(&path, &[link]).unwrap();
+        verify_xlsx_package_integrity(&path).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut exported_xml = Vec::new();
+        archive.by_name("xl/externalLinks/externalLink1.xml").unwrap().read_to_end(&mut exported_xml).unwrap();
+        assert_eq!(exported_xml, raw_xml);
+        let mut exported_rels = Vec::new();
+        archive.by_name("xl/externalLinks/_rels/externalLink1.xml.rels").unwrap().read_to_end(&mut exported_rels).unwrap();
+        assert_eq!(exported_rels, raw_rels);
+
+        let mut workbook_xml = String::new();
+        archive.by_name("xl/workbook.xml").unwrap().read_to_string(&mut workbook_xml).unwrap();
+        assert!(workbook_xml.contains("<externalReferences><externalReference r:id=\"rIdWpsExternal1\"/></externalReferences>"));
+        let mut workbook_rels = String::new();
+        archive.by_name("xl/_rels/workbook.xml.rels").unwrap().read_to_string(&mut workbook_rels).unwrap();
+        assert!(workbook_rels.contains("relationships/externalLink"));
+        assert!(workbook_rels.contains("Target=\"externalLinks/externalLink1.xml\""));
+        let mut content_types = String::new();
+        archive.by_name("[Content_Types].xml").unwrap().read_to_string(&mut content_types).unwrap();
+        assert!(content_types.contains("/xl/externalLinks/externalLink1.xml"));
+        drop(archive);
+
+        let reopened = load_spreadsheet(&path).unwrap();
+        assert!(reopened.risk_info.external_workbook_links.iter().any(|item| {
+            item.target.as_deref() == Some("file:///C:/Data/Source.xlsx")
+                && item.sheet_names == vec!["Summary".to_string()]
+                && item.ooxml_xml.as_deref() == Some(raw_xml.as_slice())
+        }));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn external_workbook_link_without_relationship_is_rejected() {
         let path = temp_test_path("external_link_missing_relationship.xlsx");
         let file = File::create(&path).unwrap();
@@ -5155,6 +5391,9 @@ mod biff8_style_tests {
                 target: Some("Book.xlsx".to_string()),
                 sheet_names: vec!["Sheet1".to_string()],
                 defined_names: Vec::new(),
+                ooxml_part_path: None,
+                ooxml_xml: None,
+                ooxml_rels_xml: None,
             }),
         ];
         assert_eq!(
