@@ -2151,6 +2151,25 @@ pub fn save_workbook_xlsx_safe(
                     }
                 }
             }
+
+            // merge_range() 会将合并区域格式统一为锚点格式；恢复区域内每个单元格
+            // 原有的格式，尤其是分别存放在四周边缘单元格上的边框。
+            for r in m.r0..=m.r1 {
+                for c in m.c0..=m.c1 {
+                    let style_idx = sheet
+                        .rows
+                        .get(r)
+                        .and_then(|row| row.get(c))
+                        .map(|cell| cell.style_idx)
+                        .unwrap_or(0);
+                    let cell_fmt = compiled_formats
+                        .get(style_idx as usize)
+                        .or_else(|| compiled_formats.first())
+                        .unwrap_or(&fallback_format);
+                    ws.set_cell_format(r as u32, c as u16, cell_fmt)
+                        .map_err(|e| format!("恢复合并区域单元格样式失败: {e}"))?;
+                }
+            }
         }
     }
 
@@ -2298,6 +2317,116 @@ mod tests {
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn test_merged_cell_perimeter_styles_survive_xlsx_roundtrip() {
+        let path = temp_test_path("merged_perimeter_styles.xlsx");
+        let styles = vec![
+            CellStyle::default(),
+            CellStyle {
+                bold: true,
+                bg_color: Some([255, 242, 204]),
+                border_top: BorderEdge {
+                    style: BorderStyle::Thin,
+                    color: Some([220, 0, 0]),
+                },
+                border_left: BorderEdge {
+                    style: BorderStyle::Medium,
+                    color: Some([0, 80, 220]),
+                },
+                ..Default::default()
+            },
+            CellStyle {
+                border_top: BorderEdge {
+                    style: BorderStyle::Double,
+                    color: Some([0, 150, 0]),
+                },
+                ..Default::default()
+            },
+            CellStyle {
+                border_bottom: BorderEdge {
+                    style: BorderStyle::Dashed,
+                    color: Some([160, 0, 160]),
+                },
+                ..Default::default()
+            },
+            CellStyle {
+                border_bottom: BorderEdge {
+                    style: BorderStyle::Thick,
+                    color: Some([30, 30, 30]),
+                },
+                border_right: BorderEdge {
+                    style: BorderStyle::Dotted,
+                    color: Some([90, 90, 90]),
+                },
+                ..Default::default()
+            },
+        ];
+        let mut sheet = SheetData {
+            name: "合并边框".to_string(),
+            rows: vec![
+                vec![
+                    CellValue {
+                        text: "合并标题".to_string(),
+                        kind: CellKind::Text,
+                        style_idx: 1,
+                        date_serial: None,
+                    },
+                    CellValue {
+                        style_idx: 2,
+                        ..Default::default()
+                    },
+                ],
+                vec![
+                    CellValue {
+                        style_idx: 3,
+                        ..Default::default()
+                    },
+                    CellValue {
+                        style_idx: 4,
+                        ..Default::default()
+                    },
+                ],
+            ],
+            merges: vec![MergeRange {
+                r0: 0,
+                c0: 0,
+                r1: 1,
+                c1: 1,
+            }],
+            styles,
+            col_count: 2,
+            ..Default::default()
+        };
+        sheet.rebuild_merge_map();
+        let workbook = WorkbookData {
+            file_name: "merged_perimeter_styles.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = vec![SheetLayoutState::from_sheet(&workbook.sheets[0])];
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let loaded = load_spreadsheet(&path).unwrap();
+        let sheet = &loaded.sheets[0];
+
+        let top_left = sheet.style_of(sheet.rows[0][0].style_idx);
+        assert!(top_left.bold);
+        assert_eq!(top_left.bg_color, Some([255, 242, 204]));
+        assert_eq!(top_left.border_top.style, BorderStyle::Thin);
+        assert_eq!(top_left.border_left.style, BorderStyle::Medium);
+
+        let top_right = sheet.style_of(sheet.rows[0][1].style_idx);
+        assert_eq!(top_right.border_top.style, BorderStyle::Double);
+        let bottom_left = sheet.style_of(sheet.rows[1][0].style_idx);
+        assert_eq!(bottom_left.border_bottom.style, BorderStyle::Dashed);
+        let bottom_right = sheet.style_of(sheet.rows[1][1].style_idx);
+        assert_eq!(bottom_right.border_bottom.style, BorderStyle::Thick);
+        assert_eq!(bottom_right.border_right.style, BorderStyle::Dotted);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
