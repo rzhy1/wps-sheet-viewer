@@ -73,7 +73,7 @@ fn biff_formula_has_unresolvable_xref(
             token
         };
 
-        let mut payload_len = match base {
+        let payload_len = match base {
             0x01 => 4, // PtgExp
             0x03..=0x16 => 0,
             0x17 => {
