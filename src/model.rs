@@ -260,6 +260,8 @@ pub struct SheetData {
     pub styles: Vec<CellStyle>,
     pub col_widths_hint: HashMap<usize, f32>,
     pub row_heights_hint: HashMap<usize, f32>,
+    pub hidden_rows_hint: HashSet<usize>,
+    pub hidden_cols_hint: HashSet<usize>,
     pub col_count: usize,
 }
 
@@ -275,6 +277,8 @@ impl Default for SheetData {
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
             row_heights_hint: HashMap::new(),
+            hidden_rows_hint: HashSet::new(),
+            hidden_cols_hint: HashSet::new(),
             col_count: 0,
         }
     }
@@ -895,7 +899,7 @@ impl SheetLayoutState {
         Self {
             col_widths,
             row_heights,
-            hidden_cols: HashSet::new(),
+            hidden_cols: sheet.hidden_cols_hint.clone(),
             freeze_rows: 0,
             freeze_cols: 0,
             col_formats: HashMap::new(),
