@@ -146,7 +146,18 @@ impl WorkbookRiskInfo {
             list.push("检测到数据验证（下拉框/有效性规则），当前保存会丢失验证规则。".to_string());
         }
         if self.has_external_links {
-            list.push("检测到外部工作簿链接，当前保存不会保留外部链接元数据。".to_string());
+            let raw_ooxml_links_preservable = !self.external_workbook_links.is_empty()
+                && self.external_workbook_links.iter().all(|link| {
+                    link.supbook_index.is_none()
+                        && link.ooxml_part_path.is_some()
+                        && link.ooxml_xml.is_some()
+                        && link.ooxml_rels_xml.is_some()
+                });
+            if raw_ooxml_links_preservable {
+                list.push("检测到外部工作簿链接；原始链接部件及关系会随另存保留，但外部公式引用和缓存值仍需在 WPS/Excel 中验证。".to_string());
+            } else {
+                list.push("检测到外部工作簿链接，当前保存无法保证保留全部外部链接元数据。".to_string());
+            }
         }
         if self.defined_names_count > self.defined_names.len() {
             list.push(format!(
@@ -1193,6 +1204,26 @@ mod row_insert_and_risk_regression_tests {
         };
         assert!(risk.loss_warnings(SourceFormat::Xlsx).is_empty());
         assert!(!risk.requires_safe_save_as(SourceFormat::Xlsx));
+    }
+
+    #[test]
+    fn raw_ooxml_external_link_metadata_has_accurate_loss_warning() {
+        let risk = WorkbookRiskInfo {
+            has_external_links: true,
+            external_workbook_links: vec![super::ExternalWorkbookLink {
+                supbook_index: None,
+                target: Some("file:///C:/Data/Source.xlsx".to_string()),
+                sheet_names: vec!["Sheet1".to_string()],
+                defined_names: Vec::new(),
+                ooxml_part_path: Some("xl/externalLinks/externalLink1.xml".to_string()),
+                ooxml_xml: Some(b"<externalLink/>".to_vec()),
+                ooxml_rels_xml: Some(b"<Relationships/>".to_vec()),
+            }],
+            ..Default::default()
+        };
+        let warnings = risk.loss_warnings(SourceFormat::Xlsx);
+        assert!(warnings.iter().any(|warning| warning.contains("原始链接部件及关系会随另存保留")));
+        assert!(!warnings.iter().any(|warning| warning.contains("不会保留外部链接元数据")));
     }
 
     #[test]
