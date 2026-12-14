@@ -665,17 +665,18 @@ impl ViewerApp {
                 });
             });
 
-        let sheet_tabs: Vec<(String, bool)> = match &self.workbook {
-            Some(wb) => wb
-                .sheets
-                .iter()
-                .map(|s| (s.name.clone(), s.hidden))
-                .collect(),
+        let (visible_tabs, hidden_tabs): (Vec<(usize, String)>, Vec<(usize, String)>) = match &self.workbook {
+            Some(wb) => (
+                wb.sheets.iter().enumerate().filter(|(_, s)| !s.hidden).map(|(i, s)| (i, s.name.clone())).collect(),
+                wb.sheets.iter().enumerate().filter(|(_, s)| s.hidden).map(|(i, s)| (i, s.name.clone())).collect(),
+            ),
             None => return,
         };
 
         let mut switch_to: Option<usize> = None;
+        let mut rename_request: Option<(usize, String)> = None;
         let current_active = self.active_sheet;
+        let visible_count = visible_tabs.len();
 
         egui::Panel::bottom("wps_sheet_tabs")
             .frame(
@@ -690,52 +691,65 @@ impl ViewerApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for (idx, (name, hidden)) in sheet_tabs.iter().enumerate() {
-                                let label = if *hidden {
-                                    format!("{name} (隐藏)")
-                                } else {
-                                    name.clone()
-                                };
-                                let active = idx == current_active;
-                                let bg = if active {
-                                    egui::Color32::WHITE
-                                } else {
-                                    egui::Color32::from_rgb(230, 234, 240)
-                                };
+                            for (idx, name) in &visible_tabs {
+                                let active = *idx == current_active;
+                                let bg = if active { egui::Color32::WHITE } else { egui::Color32::from_rgb(230, 234, 240) };
                                 let text_color = if active { WPS_GREEN_DARK } else { WPS_TEXT };
-
                                 let resp = ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new(&label)
-                                            .color(text_color)
-                                            .strong()
-                                            .size(12.0),
-                                    )
-                                    .fill(bg)
-                                    .corner_radius(egui::CornerRadius::ZERO)
-                                    .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE))
-                                    .min_size(egui::vec2(64.0, 26.0)),
+                                    egui::Button::new(egui::RichText::new(name).color(text_color).strong().size(12.0))
+                                        .fill(bg)
+                                        .corner_radius(egui::CornerRadius::ZERO)
+                                        .stroke(egui::Stroke::new(1.0, WPS_GRID_LINE))
+                                        .min_size(egui::vec2(64.0, 26.0)),
                                 );
-
                                 if active {
                                     let r = resp.rect;
                                     ui.painter().line_segment(
-                                        [
-                                            egui::pos2(r.left() + 1.0, r.bottom() - 1.5),
-                                            egui::pos2(r.right() - 1.0, r.bottom() - 1.5),
-                                        ],
+                                        [egui::pos2(r.left() + 1.0, r.bottom() - 1.5), egui::pos2(r.right() - 1.0, r.bottom() - 1.5)],
                                         egui::Stroke::new(2.5, WPS_GREEN),
                                     );
                                 }
-
-                                if resp.clicked() && !active {
-                                    switch_to = Some(idx);
-                                }
+                                if resp.clicked() && !active { switch_to = Some(*idx); }
+                                resp.context_menu(|ui| {
+                                    if ui.button("重命名工作表...").clicked() {
+                                        rename_request = Some((*idx, name.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.add_enabled(visible_count > 1, egui::Button::new("隐藏工作表")).clicked() {
+                                        if let Err(err) = self.hide_sheet(*idx) { self.status_toast = Some(err); }
+                                        ui.close();
+                                    }
+                                    if !hidden_tabs.is_empty() {
+                                        ui.separator();
+                                        ui.menu_button("取消隐藏工作表", |ui| {
+                                            for (hidden_idx, hidden_name) in &hidden_tabs {
+                                                if ui.button(hidden_name).clicked() {
+                                                    if let Err(err) = self.unhide_sheet(*hidden_idx) { self.status_toast = Some(err); }
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            if !hidden_tabs.is_empty() {
+                                ui.menu_button("显示隐藏工作表", |ui| {
+                                    for (hidden_idx, hidden_name) in &hidden_tabs {
+                                        if ui.button(hidden_name).clicked() {
+                                            if let Err(err) = self.unhide_sheet(*hidden_idx) { self.status_toast = Some(err); }
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             }
                         });
                     });
             });
 
+        if let Some((idx, name)) = rename_request {
+            self.rename_sheet_idx = Some(idx);
+            self.rename_sheet_text = name;
+        }
         if let Some(idx) = switch_to {
             self.commit_edit_cell(false);
             self.active_sheet = idx;
@@ -744,6 +758,37 @@ impl ViewerApp {
             self.select_single_cell(Some((0, 0)), true);
             self.resizing_col = None;
             self.resizing_row = None;
+        }
+
+        self.draw_sheet_rename_modal(ui.ctx());
+    }
+
+    fn draw_sheet_rename_modal(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.rename_sheet_idx else { return; };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("重命名工作表")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .show(ctx, |ui| {
+                ui.label("请输入新的工作表名称（最多 31 个字符）：");
+                let response = ui.add(egui::TextEdit::singleline(&mut self.rename_sheet_text).desired_width(f32::INFINITY));
+                response.request_focus();
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { confirm = true; }
+                ui.horizontal(|ui| {
+                    if ui.button("确定").clicked() { confirm = true; }
+                    if ui.button("取消").clicked() { cancel = true; }
+                });
+            });
+        if confirm {
+            if let Err(err) = self.rename_sheet(idx, &self.rename_sheet_text.clone()) {
+                self.status_toast = Some(err);
+            }
+        } else if cancel || !open {
+            self.rename_sheet_idx = None;
         }
     }
 
