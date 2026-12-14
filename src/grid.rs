@@ -599,6 +599,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
+        dragging_col_selection,
         resizing_col,
         ctx_col,
     ) {
@@ -689,6 +690,7 @@ fn draw_col_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    dragging_col_selection: &mut bool,
     resizing_col: &mut Option<(usize, f32, f32)>,
     ctx_col: &mut Option<usize>,
 ) -> Option<GridCommand> {
