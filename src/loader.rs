@@ -252,7 +252,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
                 defined_name_scopes.push((
-                    (local_sheet > 0).then_some(local_sheet.saturating_sub(1) as usize),
+                    (local_sheet > 0 && local_sheet < u16::MAX)
+                        .then_some(local_sheet.saturating_sub(1) as usize),
                     flags & 0x0001 != 0,
                 ));
             }
@@ -370,7 +371,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         // BIFF 行高使用 twips（1/20 磅）；界面尺寸按像素保存。
                         row_heights.insert(row, height_twips as f32 / 20.0 * (4.0 / 3.0));
                     }
-                    if height_twips == 0 || flags & 0x0020 != 0 {
+                    if height_twips == 0 || flags & 0x0002 != 0 {
                         hidden_rows.insert(row);
                     }
                 }
@@ -3807,7 +3808,7 @@ mod biff8_style_tests {
         let mut row_info = vec![0; 16];
         row_info[0..2].copy_from_slice(&2u16.to_le_bytes());
         row_info[6..8].copy_from_slice(&360u16.to_le_bytes()); // 18 pt
-        row_info[12..14].copy_from_slice(&0x0020u16.to_le_bytes()); // hidden
+        row_info[12..14].copy_from_slice(&0x0002u16.to_le_bytes()); // zero-height/hidden
         append_record(&mut stream, 0x0208, &row_info);
 
         let mut col_info = vec![0; 12];
