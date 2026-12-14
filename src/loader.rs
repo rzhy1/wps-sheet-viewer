@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 use zip::ZipArchive;
 
 /// 单条 XML 文本读取上限（64 MiB），防止恶意 ZIP 炸弹导致 OOM
@@ -2016,7 +2019,13 @@ pub fn save_workbook_xlsx_safe(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(".wps_tmp_{}_{}.xlsx", std::process::id(), ts));
+    let sequence = TEMP_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".wps_tmp_{}_{}_{}.xlsx",
+        std::process::id(),
+        ts,
+        sequence
+    ));
     let guard = TempFileGuard(tmp_path.clone());
 
     let mut out_wb = Workbook::new();
@@ -2378,12 +2387,21 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
+    static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fn temp_test_path(name: &str) -> PathBuf {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("wps_test_{}_{}_{}", std::process::id(), ts, name))
+        let sequence = TEST_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "wps_test_{}_{}_{}_{}",
+            std::process::id(),
+            ts,
+            sequence,
+            name
+        ))
     }
 
     #[test]
