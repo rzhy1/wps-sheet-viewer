@@ -220,7 +220,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut palette = biff_default_palette();
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
-    let mut defined_name_scopes: Vec<(Option<usize>, bool)> = Vec::new();
+    let mut defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)> = Vec::new();
 
     let mut pos = 0usize;
     let mut globals_eof = false;
@@ -4020,7 +4020,7 @@ mod biff8_style_tests {
         assert_eq!(parsed.col_widths_by_sheet["S"].get(&2), Some(&86.0));
         assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
         assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
-        assert_eq!(parsed.defined_name_scopes, vec![(Some(0), true)]);
+        assert_eq!(parsed.defined_name_scopes, vec![(Some(0), true, None)]);
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
         let style = &parsed.styles[style_idx];
