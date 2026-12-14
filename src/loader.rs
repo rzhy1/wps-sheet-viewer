@@ -3223,3 +3223,102 @@ mod tests {
         let _ = std::fs::remove_file(&bak_path);
     }
 }
+
+
+#[cfg(test)]
+mod biff8_style_tests {
+    use super::*;
+
+    fn append_record(stream: &mut Vec<u8>, record_id: u16, payload: &[u8]) -> usize {
+        let start = stream.len();
+        stream.extend_from_slice(&record_id.to_le_bytes());
+        stream.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        stream.extend_from_slice(payload);
+        start
+    }
+
+    fn synthetic_biff8_stream() -> Vec<u8> {
+        let mut stream = Vec::new();
+        append_record(&mut stream, 0x0809, &[0; 16]);
+
+        let mut font = vec![0; 16];
+        font[0..2].copy_from_slice(&220u16.to_le_bytes());
+        font[2..4].copy_from_slice(&2u16.to_le_bytes()); // italic
+        font[4..6].copy_from_slice(&3u16.to_le_bytes()); // red font
+        font[6..8].copy_from_slice(&700u16.to_le_bytes()); // bold
+        font[14] = 0; // empty font name
+        font[15] = 1; // compressed Unicode string
+        append_record(&mut stream, 0x0031, &font);
+
+        let mut xf = vec![0; 20];
+        xf[0..2].copy_from_slice(&0u16.to_le_bytes()); // font index
+        xf[2..4].copy_from_slice(&14u16.to_le_bytes()); // date format
+        xf[6] = 0x1A; // centered, wrapped, vertically centered
+        let border1 = 1u32 | (1 << 8) | (1 << 12) | (3 << 16);
+        xf[10..14].copy_from_slice(&border1.to_le_bytes());
+        let border2 = 3u32 | (3 << 7) | (1 << 26); // top/bottom red, solid fill
+        xf[14..18].copy_from_slice(&border2.to_le_bytes());
+        xf[18..20].copy_from_slice(&6u16.to_le_bytes()); // yellow fill
+        append_record(&mut stream, 0x00E0, &xf);
+
+        let mut boundsheet = vec![0; 8];
+        boundsheet[6] = 1; // one character
+        boundsheet[7] = 1; // UTF-16LE
+        boundsheet.extend_from_slice(&(b'S' as u16).to_le_bytes());
+        let boundsheet_start = append_record(&mut stream, 0x0085, &boundsheet);
+        append_record(&mut stream, 0x000A, &[]);
+
+        let sheet_offset = stream.len() as u32;
+        stream[boundsheet_start + 4..boundsheet_start + 8]
+            .copy_from_slice(&sheet_offset.to_le_bytes());
+
+        append_record(&mut stream, 0x0809, &[0; 16]);
+        let mut number = vec![0; 14];
+        number[0..2].copy_from_slice(&0u16.to_le_bytes());
+        number[2..4].copy_from_slice(&0u16.to_le_bytes());
+        number[4..6].copy_from_slice(&0u16.to_le_bytes());
+        append_record(&mut stream, 0x0203, &number);
+
+        // MULRK: row 0, first column 1, one (XF, RK) pair, last column 1.
+        let mut mulrk = Vec::new();
+        mulrk.extend_from_slice(&0u16.to_le_bytes());
+        mulrk.extend_from_slice(&1u16.to_le_bytes());
+        mulrk.extend_from_slice(&0u16.to_le_bytes());
+        mulrk.extend_from_slice(&0u32.to_le_bytes());
+        mulrk.extend_from_slice(&1u16.to_le_bytes());
+        append_record(&mut stream, 0x00BD, &mulrk);
+        append_record(&mut stream, 0x000A, &[]);
+        stream
+    }
+
+    #[test]
+    fn parses_biff8_font_fill_border_alignment_and_cell_xfs() {
+        let stream = synthetic_biff8_stream();
+        let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+        assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
+        assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 1)), Some(&0));
+
+        let style_idx = parsed.xf_to_style_idx[0] as usize;
+        let style = &parsed.styles[style_idx];
+        assert!(style.bold);
+        assert!(style.italic);
+        assert_eq!(style.font_size, Some(11.0));
+        assert_eq!(style.font_color, Some([255, 0, 0]));
+        assert_eq!(style.bg_color, Some([255, 255, 0]));
+        assert_eq!(style.h_align, HAlign::Center);
+        assert_eq!(style.v_align, VAlign::Center);
+        assert!(style.wrap_text);
+        assert_eq!(style.num_fmt.as_deref(), Some("m/d/yy"));
+        assert_eq!(style.border_left.style, BorderStyle::Thin);
+        assert_eq!(style.border_top.style, BorderStyle::Thin);
+        assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn rejects_truncated_or_encrypted_biff_streams_without_panicking() {
+        assert!(parse_biff8_style_data(&[0x09, 0x08, 0xFF]).is_none());
+        let mut encrypted = Vec::new();
+        append_record(&mut encrypted, 0x002F, &[0; 4]);
+        assert!(parse_biff8_style_data(&encrypted).is_none());
+    }
+}
