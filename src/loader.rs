@@ -3869,6 +3869,31 @@ mod biff8_style_tests {
         mulrk.extend_from_slice(&0u32.to_le_bytes());
         mulrk.extend_from_slice(&1u16.to_le_bytes());
         append_record(&mut stream, 0x00BD, &mulrk);
+
+        // 三个单元格共用一个相对引用公式，验证 BIFF PtgExp/SHRFMLA 展开。
+        for row in 0u16..3 {
+            let mut formula = vec![0; 22];
+            formula[0..2].copy_from_slice(&row.to_le_bytes());
+            formula[2..4].copy_from_slice(&1u16.to_le_bytes());
+            formula[20..22].copy_from_slice(&5u16.to_le_bytes());
+            formula.push(0x01); // PtgExp
+            formula.extend_from_slice(&0u16.to_le_bytes()); // shared formula anchor row
+            formula.extend_from_slice(&1u16.to_le_bytes()); // shared formula anchor column
+            append_record(&mut stream, 0x0006, &formula);
+        }
+        let mut shared_formula = Vec::new();
+        shared_formula.extend_from_slice(&0u16.to_le_bytes()); // first row
+        shared_formula.extend_from_slice(&2u16.to_le_bytes()); // last row
+        shared_formula.push(1); // first column
+        shared_formula.push(1); // last column
+        shared_formula.extend_from_slice(&[0, 0]); // reserved / cUse
+        shared_formula.extend_from_slice(&11u16.to_le_bytes()); // formula token bytes
+        shared_formula.extend_from_slice(&[
+            0x4C, 0, 0, 0xFF, 0xC0, // PtgRefN: previous column, same row
+            0x4C, 0, 0, 0x00, 0xC0, // PtgRefN: same column and row
+            0x05, // multiply
+        ]);
+        append_record(&mut stream, 0x04BC, &shared_formula);
         append_record(&mut stream, 0x000A, &[]);
         stream
     }
@@ -3914,6 +3939,25 @@ mod biff8_style_tests {
         append_record(&mut encrypted, 0x002F, &[0; 4]);
         assert!(parse_biff8_style_data(&encrypted).is_none());
     }
+    #[test]
+    fn expands_biff_shared_formulas_with_relative_references() {
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_shared_formula_{}.et",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut compound = cfb::create(&path).unwrap();
+            let mut stream = compound.create_stream("/Workbook").unwrap();
+            stream.write_all(&synthetic_biff8_stream()).unwrap();
+        }
+        let loaded = load_spreadsheet(&path).unwrap();
+        assert_eq!(loaded.sheets[0].formulas.get(&(0, 1)).map(String::as_str), Some("=A1*B1"));
+        assert_eq!(loaded.sheets[0].formulas.get(&(1, 1)).map(String::as_str), Some("=A2*B2"));
+        assert_eq!(loaded.sheets[0].formulas.get(&(2, 1)).map(String::as_str), Some("=A3*B3"));
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn reads_workbook_stream_from_ole2_compound_file() {
         let path = std::env::temp_dir().join(format!(
