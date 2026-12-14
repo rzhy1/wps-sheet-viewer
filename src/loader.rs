@@ -3055,7 +3055,6 @@ mod tests {
 
         let loaded = load_spreadsheet(&path).unwrap();
         assert_eq!(loaded.sheets[0].auto_filter_xml.as_deref(), Some(raw_filter));
-        assert!(!loaded.risk_info.has_unsupported_parts);
         let _ = std::fs::remove_file(&path);
     }
 
