@@ -385,6 +385,64 @@ impl SheetData {
         self.rebuild_merge_map();
     }
 
+    /// Reorders complete worksheet rows and keeps formula positions and relative references aligned.
+    /// Returns false for invalid permutations or multi-row merged cells crossing the sorted region.
+    pub fn reorder_rows(&mut self, order: &[usize]) -> bool {
+        if order.len() != self.rows.len() {
+            return false;
+        }
+        let mut seen = vec![false; order.len()];
+        for &old_row in order {
+            if old_row >= order.len() || seen[old_row] {
+                return false;
+            }
+            seen[old_row] = true;
+        }
+        let mut row_map = vec![0usize; order.len()];
+        for (new_row, &old_row) in order.iter().enumerate() {
+            row_map[old_row] = new_row;
+        }
+        if self.merges.iter().any(|m| {
+            m.r0 != m.r1
+                && (m.r0..=m.r1).any(|r| row_map.get(r).is_some_and(|&nr| nr != r))
+        }) {
+            return false;
+        }
+
+        let old_rows = std::mem::take(&mut self.rows);
+        self.rows = order.iter().map(|&old_row| old_rows[old_row].clone()).collect();
+
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((old_row, col), formula) in old_formulas {
+            if let Some(&new_row) = row_map.get(old_row) {
+                let delta = new_row as isize - old_row as isize;
+                self.formulas.insert(
+                    (new_row, col),
+                    translate_formula_for_row_move(&formula, delta),
+                );
+            }
+        }
+
+        for merge in &mut self.merges {
+            if merge.r0 == merge.r1 {
+                if let Some(&new_row) = row_map.get(merge.r0) {
+                    merge.r0 = new_row;
+                    merge.r1 = new_row;
+                }
+            }
+        }
+        let old_heights = std::mem::take(&mut self.row_heights_hint);
+        for (old_row, height) in old_heights {
+            if let Some(&new_row) = row_map.get(old_row) {
+                self.row_heights_hint.insert(new_row, height);
+            } else {
+                self.row_heights_hint.insert(old_row, height);
+            }
+        }
+        self.rebuild_merge_map();
+        true
+    }
+
     pub fn delete_col_at(&mut self, at: usize) {
         for row in &mut self.rows {
             if at < row.len() {
@@ -415,6 +473,1456 @@ impl SheetData {
         });
         self.rebuild_merge_map();
     }
+}
+
+/// Adjusts relative row references when a formula cell moves with a sorted row.
+fn translate_formula_for_row_move(formula: &str, delta: isize) -> String {
+    if delta == 0 { return formula.to_string(); }
+    let bytes = formula.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let prev_is_ident = i > 0
+            && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (bytes[i] == b'    formula: &str,
+    row_shift: Option<(usize, isize)>,
+    col_shift: Option<(usize, isize)>,
+) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 4);
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        let prev_is_ident =
+            i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let col_dollar = bytes.get(j) == Some(&b'$');
+            if col_dollar {
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_end = j;
+            let row_dollar = bytes.get(j) == Some(&b'$');
+            if row_dollar {
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let row_end = j;
+
+            let next_is_fn_or_ident = j < bytes.len()
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
+
+            if !next_is_fn_or_ident
+                && col_end > col_start
+                && col_end - col_start <= 3
+                && row_end > row_start
+            {
+                let col_str = &formula[col_start..col_end].to_ascii_uppercase();
+                if let Ok(row_1based) = formula[row_start..row_end].parse::<usize>() {
+                    let mut col_idx = 0usize;
+                    let mut valid = true;
+                    for b in col_str.bytes() {
+                        if let Some(next) = col_idx
+                            .checked_mul(26)
+                            .and_then(|v| v.checked_add((b - b'A') as usize + 1))
+                        {
+                            col_idx = next;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && row_1based > 0 && col_idx > 0 {
+                        let mut r0 = row_1based - 1;
+                        let mut c0 = col_idx - 1;
+                        let prev_non_space = formula[..start]
+                            .bytes()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let next_non_space = formula[j..]
+                            .bytes()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let is_range_end = prev_non_space == Some(b':');
+                        let is_range_start = next_non_space == Some(b':');
+                        let mut deleted_reference = false;
+
+                        if let Some((at, delta)) = row_shift {
+                            if delta > 0 && r0 >= at {
+                                r0 += delta as usize;
+                            } else if delta < 0 {
+                                if r0 > at {
+                                    r0 = r0.saturating_sub((-delta) as usize);
+                                } else if r0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        r0 = r0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((at, delta)) = col_shift {
+                            if delta > 0 && c0 >= at {
+                                c0 += delta as usize;
+                            } else if delta < 0 {
+                                if c0 > at {
+                                    c0 = c0.saturating_sub((-delta) as usize);
+                                } else if c0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        c0 = c0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if deleted_reference {
+                            out.push_str("#REF!");
+                            i = row_end;
+                            continue;
+                        }
+                        if col_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&col_to_excel_name(c0));
+                        if row_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&(r0 + 1).to_string());
+                        i = row_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&formula[start..start + 1]);
+            i = start + 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+pub struct WorkbookData {
+    pub file_name: String,
+    pub source_format: SourceFormat,
+    pub risk_info: WorkbookRiskInfo,
+    pub sheets: Vec<SheetData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumFormatMode {
+    #[default]
+    Auto,
+    Thousands,
+    TwoDecimals,
+    Percent,
+}
+
+impl NumFormatMode {
+    pub fn format_cell(self, cell: &CellValue) -> String {
+        if cell.kind != CellKind::Number || self == NumFormatMode::Auto {
+            return cell.text.clone();
+        }
+        let Ok(v) = cell.text.parse::<f64>() else {
+            return cell.text.clone();
+        };
+        match self {
+            NumFormatMode::Auto => cell.text.clone(),
+            NumFormatMode::Thousands => {
+                let rounded = format!("{v:.4}");
+                let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+                format_with_commas(trimmed)
+            }
+            NumFormatMode::TwoDecimals => format_with_commas(&format!("{v:.2}")),
+            NumFormatMode::Percent => format!("{:.2}%", v * 100.0),
+        }
+    }
+}
+
+/// 综合列级临时格式与原表自带的 numFmt，格式化展示数字（百分比/货币/千分位等）
+pub fn format_cell_display(
+    cell: &CellValue,
+    style: &CellStyle,
+    col_override: NumFormatMode,
+) -> String {
+    if col_override != NumFormatMode::Auto {
+        return col_override.format_cell(cell);
+    }
+    if cell.kind != CellKind::Number {
+        return cell.text.clone();
+    }
+    let Some(raw_fmt) = &style.num_fmt else {
+        return cell.text.clone();
+    };
+    let Ok(v) = cell.text.parse::<f64>() else {
+        return cell.text.clone();
+    };
+
+    // 取正数分支格式串（分号分隔正/负/零/文本）
+    let pos_fmt = raw_fmt.split(';').next().unwrap_or(raw_fmt);
+    let cleaned = strip_bracket_tokens(pos_fmt);
+
+    if cleaned.contains('%') {
+        let dec = count_decimal_places(&cleaned);
+        return format!("{:.*}%", dec, v * 100.0);
+    }
+
+    let currency_prefix = if cleaned.contains('¥') || cleaned.contains('￥') {
+        "¥"
+    } else if cleaned.contains('$') {
+        "$"
+    } else if cleaned.contains('€') {
+        "€"
+    } else if cleaned.contains('£') {
+        "£"
+    } else {
+        ""
+    };
+
+    let has_comma = cleaned.contains(',');
+    let dec = count_decimal_places(&cleaned);
+
+    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") {
+        let num_s = format!("{:.*}", dec, v.abs());
+        let formatted = if has_comma {
+            format_with_commas(&num_s)
+        } else {
+            num_s
+        };
+        return if v < 0.0 {
+            format!("-{currency_prefix}{formatted}")
+        } else {
+            format!("{currency_prefix}{formatted}")
+        };
+    }
+
+    cell.text.clone()
+}
+
+fn strip_bracket_tokens(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut in_bracket = false;
+    let mut in_quote = false;
+    for ch in fmt.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            out.push(ch);
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_bracket {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_decimal_places(fmt: &str) -> usize {
+    let Some((_, after_dot)) = fmt.split_once('.') else {
+        return 0;
+    };
+    after_dot
+        .chars()
+        .take_while(|c| *c == '0' || *c == '#')
+        .count()
+        .min(6)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    File,
+    Home,
+    View,
+    Data,
+}
+
+#[derive(Clone)]
+pub struct SheetLayoutState {
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub hidden_cols: HashSet<usize>,
+    pub freeze_rows: usize,
+    pub freeze_cols: usize,
+    pub col_formats: HashMap<usize, NumFormatMode>,
+    pub col_filters: HashMap<usize, HashSet<String>>,
+    pub filter_keep_header: bool,
+    pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+    pub original_formulas_backup: Option<HashMap<(usize, usize), String>>,
+    pub original_row_heights_backup: Option<Vec<f32>>,
+}
+
+impl SheetLayoutState {
+    pub fn from_sheet(sheet: &SheetData) -> Self {
+        let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
+        let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
+        let col_widths = (0..cols)
+            .map(|c| {
+                if let Some(&hint) = sheet.col_widths_hint.get(&c) {
+                    hint.clamp(16.0, 480.0)
+                } else {
+                    estimate_col_width(sheet, c)
+                }
+            })
+            .collect();
+        let row_heights = (0..rows)
+            .map(|r| {
+                sheet
+                    .row_heights_hint
+                    .get(&r)
+                    .copied()
+                    .unwrap_or(DEFAULT_ROW_HEIGHT)
+                    .clamp(14.0, 300.0)
+            })
+            .collect();
+
+        Self {
+            col_widths,
+            row_heights,
+            hidden_cols: HashSet::new(),
+            freeze_rows: 0,
+            freeze_cols: 0,
+            col_formats: HashMap::new(),
+            col_filters: HashMap::new(),
+            filter_keep_header: true,
+            original_rows_backup: None,
+            original_formulas_backup: None,
+            original_row_heights_backup: None,
+        }
+    }
+}
+
+pub fn estimate_col_width(sheet: &SheetData, col: usize) -> f32 {
+    let mut max_units: f32 = 0.0;
+    for (r_idx, row) in sheet.rows.iter().take(250).enumerate() {
+        if let Some(&m_idx) = sheet.merge_map.get(&(r_idx, col)) {
+            if let Some(m) = sheet.merges.get(m_idx) {
+                if m.c1 > m.c0 {
+                    continue;
+                }
+            }
+        }
+        if let Some(cell) = row.get(col) {
+            let units: f32 = cell
+                .text
+                .chars()
+                .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+                .sum();
+            max_units = max_units.max(units);
+        }
+    }
+    if max_units <= 0.0 {
+        DEFAULT_COL_WIDTH
+    } else {
+        (max_units + 18.0).clamp(64.0, 240.0)
+    }
+}
+
+pub struct FilterModalState {
+    pub col: usize,
+    pub search: String,
+    pub all_values: Vec<String>,
+    pub checked: HashSet<String>,
+    pub keep_header: bool,
+}
+
+pub struct SelectionStats {
+    pub count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone)]
+pub struct SheetSnapshot {
+    pub sheet_idx: usize,
+    pub rows: Vec<Vec<CellValue>>,
+    pub formulas: HashMap<(usize, usize), String>,
+    pub merges: Vec<MergeRange>,
+    pub col_count: usize,
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub focus: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub enum UndoAction {
+    CellEdit {
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        old_cell: CellValue,
+        old_formula: Option<String>,
+        new_cell: CellValue,
+        new_formula: Option<String>,
+    },
+    SheetState {
+        before: SheetSnapshot,
+        after: SheetSnapshot,
+    },
+}
+
+
+#[cfg(test)]
+mod formula_reference_edit_tests {
+    use super::shift_formula_refs;
+
+    #[test]
+    fn deleting_referenced_row_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=A3+1", Some((2, -1)), None),
+            "=#REF!+1"
+        );
+    }
+
+    #[test]
+    fn deleting_range_end_shrinks_range() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A1:A3)", Some((2, -1)), None),
+            "=SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn deleting_range_start_keeps_next_row_at_range_start() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A3:A5)", Some((2, -1)), None),
+            "=SUM(A3:A4)"
+        );
+    }
+
+    #[test]
+    fn deleting_referenced_column_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=B1+2", None, Some((1, -1))),
+            "=#REF!+2"
+        );
+    }
+
+    #[test]
+    fn references_inside_string_literals_are_not_changed() {
+        assert_eq!(
+            shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
+            "=\"A3\"&#REF!"
+        );
+    }
+}
+ || (bytes[i] as char).is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            if bytes.get(j) == Some(&b'    formula: &str,
+    row_shift: Option<(usize, isize)>,
+    col_shift: Option<(usize, isize)>,
+) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 4);
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        let prev_is_ident =
+            i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let col_dollar = bytes.get(j) == Some(&b'$');
+            if col_dollar {
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_end = j;
+            let row_dollar = bytes.get(j) == Some(&b'$');
+            if row_dollar {
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let row_end = j;
+
+            let next_is_fn_or_ident = j < bytes.len()
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
+
+            if !next_is_fn_or_ident
+                && col_end > col_start
+                && col_end - col_start <= 3
+                && row_end > row_start
+            {
+                let col_str = &formula[col_start..col_end].to_ascii_uppercase();
+                if let Ok(row_1based) = formula[row_start..row_end].parse::<usize>() {
+                    let mut col_idx = 0usize;
+                    let mut valid = true;
+                    for b in col_str.bytes() {
+                        if let Some(next) = col_idx
+                            .checked_mul(26)
+                            .and_then(|v| v.checked_add((b - b'A') as usize + 1))
+                        {
+                            col_idx = next;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && row_1based > 0 && col_idx > 0 {
+                        let mut r0 = row_1based - 1;
+                        let mut c0 = col_idx - 1;
+                        let prev_non_space = formula[..start]
+                            .bytes()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let next_non_space = formula[j..]
+                            .bytes()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let is_range_end = prev_non_space == Some(b':');
+                        let is_range_start = next_non_space == Some(b':');
+                        let mut deleted_reference = false;
+
+                        if let Some((at, delta)) = row_shift {
+                            if delta > 0 && r0 >= at {
+                                r0 += delta as usize;
+                            } else if delta < 0 {
+                                if r0 > at {
+                                    r0 = r0.saturating_sub((-delta) as usize);
+                                } else if r0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        r0 = r0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((at, delta)) = col_shift {
+                            if delta > 0 && c0 >= at {
+                                c0 += delta as usize;
+                            } else if delta < 0 {
+                                if c0 > at {
+                                    c0 = c0.saturating_sub((-delta) as usize);
+                                } else if c0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        c0 = c0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if deleted_reference {
+                            out.push_str("#REF!");
+                            i = row_end;
+                            continue;
+                        }
+                        if col_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&col_to_excel_name(c0));
+                        if row_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&(r0 + 1).to_string());
+                        i = row_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&formula[start..start + 1]);
+            i = start + 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+pub struct WorkbookData {
+    pub file_name: String,
+    pub source_format: SourceFormat,
+    pub risk_info: WorkbookRiskInfo,
+    pub sheets: Vec<SheetData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumFormatMode {
+    #[default]
+    Auto,
+    Thousands,
+    TwoDecimals,
+    Percent,
+}
+
+impl NumFormatMode {
+    pub fn format_cell(self, cell: &CellValue) -> String {
+        if cell.kind != CellKind::Number || self == NumFormatMode::Auto {
+            return cell.text.clone();
+        }
+        let Ok(v) = cell.text.parse::<f64>() else {
+            return cell.text.clone();
+        };
+        match self {
+            NumFormatMode::Auto => cell.text.clone(),
+            NumFormatMode::Thousands => {
+                let rounded = format!("{v:.4}");
+                let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+                format_with_commas(trimmed)
+            }
+            NumFormatMode::TwoDecimals => format_with_commas(&format!("{v:.2}")),
+            NumFormatMode::Percent => format!("{:.2}%", v * 100.0),
+        }
+    }
+}
+
+/// 综合列级临时格式与原表自带的 numFmt，格式化展示数字（百分比/货币/千分位等）
+pub fn format_cell_display(
+    cell: &CellValue,
+    style: &CellStyle,
+    col_override: NumFormatMode,
+) -> String {
+    if col_override != NumFormatMode::Auto {
+        return col_override.format_cell(cell);
+    }
+    if cell.kind != CellKind::Number {
+        return cell.text.clone();
+    }
+    let Some(raw_fmt) = &style.num_fmt else {
+        return cell.text.clone();
+    };
+    let Ok(v) = cell.text.parse::<f64>() else {
+        return cell.text.clone();
+    };
+
+    // 取正数分支格式串（分号分隔正/负/零/文本）
+    let pos_fmt = raw_fmt.split(';').next().unwrap_or(raw_fmt);
+    let cleaned = strip_bracket_tokens(pos_fmt);
+
+    if cleaned.contains('%') {
+        let dec = count_decimal_places(&cleaned);
+        return format!("{:.*}%", dec, v * 100.0);
+    }
+
+    let currency_prefix = if cleaned.contains('¥') || cleaned.contains('￥') {
+        "¥"
+    } else if cleaned.contains('$') {
+        "$"
+    } else if cleaned.contains('€') {
+        "€"
+    } else if cleaned.contains('£') {
+        "£"
+    } else {
+        ""
+    };
+
+    let has_comma = cleaned.contains(',');
+    let dec = count_decimal_places(&cleaned);
+
+    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") {
+        let num_s = format!("{:.*}", dec, v.abs());
+        let formatted = if has_comma {
+            format_with_commas(&num_s)
+        } else {
+            num_s
+        };
+        return if v < 0.0 {
+            format!("-{currency_prefix}{formatted}")
+        } else {
+            format!("{currency_prefix}{formatted}")
+        };
+    }
+
+    cell.text.clone()
+}
+
+fn strip_bracket_tokens(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut in_bracket = false;
+    let mut in_quote = false;
+    for ch in fmt.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            out.push(ch);
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_bracket {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_decimal_places(fmt: &str) -> usize {
+    let Some((_, after_dot)) = fmt.split_once('.') else {
+        return 0;
+    };
+    after_dot
+        .chars()
+        .take_while(|c| *c == '0' || *c == '#')
+        .count()
+        .min(6)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    File,
+    Home,
+    View,
+    Data,
+}
+
+#[derive(Clone)]
+pub struct SheetLayoutState {
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub hidden_cols: HashSet<usize>,
+    pub freeze_rows: usize,
+    pub freeze_cols: usize,
+    pub col_formats: HashMap<usize, NumFormatMode>,
+    pub col_filters: HashMap<usize, HashSet<String>>,
+    pub filter_keep_header: bool,
+    pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+}
+
+impl SheetLayoutState {
+    pub fn from_sheet(sheet: &SheetData) -> Self {
+        let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
+        let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
+        let col_widths = (0..cols)
+            .map(|c| {
+                if let Some(&hint) = sheet.col_widths_hint.get(&c) {
+                    hint.clamp(16.0, 480.0)
+                } else {
+                    estimate_col_width(sheet, c)
+                }
+            })
+            .collect();
+        let row_heights = (0..rows)
+            .map(|r| {
+                sheet
+                    .row_heights_hint
+                    .get(&r)
+                    .copied()
+                    .unwrap_or(DEFAULT_ROW_HEIGHT)
+                    .clamp(14.0, 300.0)
+            })
+            .collect();
+
+        Self {
+            col_widths,
+            row_heights,
+            hidden_cols: HashSet::new(),
+            freeze_rows: 0,
+            freeze_cols: 0,
+            col_formats: HashMap::new(),
+            col_filters: HashMap::new(),
+            filter_keep_header: true,
+            original_rows_backup: None,
+        }
+    }
+}
+
+pub fn estimate_col_width(sheet: &SheetData, col: usize) -> f32 {
+    let mut max_units: f32 = 0.0;
+    for (r_idx, row) in sheet.rows.iter().take(250).enumerate() {
+        if let Some(&m_idx) = sheet.merge_map.get(&(r_idx, col)) {
+            if let Some(m) = sheet.merges.get(m_idx) {
+                if m.c1 > m.c0 {
+                    continue;
+                }
+            }
+        }
+        if let Some(cell) = row.get(col) {
+            let units: f32 = cell
+                .text
+                .chars()
+                .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+                .sum();
+            max_units = max_units.max(units);
+        }
+    }
+    if max_units <= 0.0 {
+        DEFAULT_COL_WIDTH
+    } else {
+        (max_units + 18.0).clamp(64.0, 240.0)
+    }
+}
+
+pub struct FilterModalState {
+    pub col: usize,
+    pub search: String,
+    pub all_values: Vec<String>,
+    pub checked: HashSet<String>,
+    pub keep_header: bool,
+}
+
+pub struct SelectionStats {
+    pub count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone)]
+pub struct SheetSnapshot {
+    pub sheet_idx: usize,
+    pub rows: Vec<Vec<CellValue>>,
+    pub formulas: HashMap<(usize, usize), String>,
+    pub merges: Vec<MergeRange>,
+    pub col_count: usize,
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub focus: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub enum UndoAction {
+    CellEdit {
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        old_cell: CellValue,
+        old_formula: Option<String>,
+        new_cell: CellValue,
+        new_formula: Option<String>,
+    },
+    SheetState {
+        before: SheetSnapshot,
+        after: SheetSnapshot,
+    },
+}
+
+
+#[cfg(test)]
+mod formula_reference_edit_tests {
+    use super::shift_formula_refs;
+
+    #[test]
+    fn deleting_referenced_row_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=A3+1", Some((2, -1)), None),
+            "=#REF!+1"
+        );
+    }
+
+    #[test]
+    fn deleting_range_end_shrinks_range() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A1:A3)", Some((2, -1)), None),
+            "=SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn deleting_range_start_keeps_next_row_at_range_start() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A3:A5)", Some((2, -1)), None),
+            "=SUM(A3:A4)"
+        );
+    }
+
+    #[test]
+    fn deleting_referenced_column_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=B1+2", None, Some((1, -1))),
+            "=#REF!+2"
+        );
+    }
+
+    #[test]
+    fn references_inside_string_literals_are_not_changed() {
+        assert_eq!(
+            shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
+            "=\"A3\"&#REF!"
+        );
+    }
+}
+) { j += 1; }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() { j += 1; }
+            let col_end = j;
+            let row_is_absolute = bytes.get(j) == Some(&b'    formula: &str,
+    row_shift: Option<(usize, isize)>,
+    col_shift: Option<(usize, isize)>,
+) -> String {
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len() + 4);
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        let prev_is_ident =
+            i > 0 && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (ch == '$' || ch.is_ascii_alphabetic()) {
+            let start = i;
+            let mut j = i;
+            let col_dollar = bytes.get(j) == Some(&b'$');
+            if col_dollar {
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_end = j;
+            let row_dollar = bytes.get(j) == Some(&b'$');
+            if row_dollar {
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+            let row_end = j;
+
+            let next_is_fn_or_ident = j < bytes.len()
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
+
+            if !next_is_fn_or_ident
+                && col_end > col_start
+                && col_end - col_start <= 3
+                && row_end > row_start
+            {
+                let col_str = &formula[col_start..col_end].to_ascii_uppercase();
+                if let Ok(row_1based) = formula[row_start..row_end].parse::<usize>() {
+                    let mut col_idx = 0usize;
+                    let mut valid = true;
+                    for b in col_str.bytes() {
+                        if let Some(next) = col_idx
+                            .checked_mul(26)
+                            .and_then(|v| v.checked_add((b - b'A') as usize + 1))
+                        {
+                            col_idx = next;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if valid && row_1based > 0 && col_idx > 0 {
+                        let mut r0 = row_1based - 1;
+                        let mut c0 = col_idx - 1;
+                        let prev_non_space = formula[..start]
+                            .bytes()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let next_non_space = formula[j..]
+                            .bytes()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let is_range_end = prev_non_space == Some(b':');
+                        let is_range_start = next_non_space == Some(b':');
+                        let mut deleted_reference = false;
+
+                        if let Some((at, delta)) = row_shift {
+                            if delta > 0 && r0 >= at {
+                                r0 += delta as usize;
+                            } else if delta < 0 {
+                                if r0 > at {
+                                    r0 = r0.saturating_sub((-delta) as usize);
+                                } else if r0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        r0 = r0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((at, delta)) = col_shift {
+                            if delta > 0 && c0 >= at {
+                                c0 += delta as usize;
+                            } else if delta < 0 {
+                                if c0 > at {
+                                    c0 = c0.saturating_sub((-delta) as usize);
+                                } else if c0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        c0 = c0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
+                            }
+                        }
+                        if deleted_reference {
+                            out.push_str("#REF!");
+                            i = row_end;
+                            continue;
+                        }
+                        if col_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&col_to_excel_name(c0));
+                        if row_dollar {
+                            out.push('$');
+                        }
+                        out.push_str(&(r0 + 1).to_string());
+                        i = row_end;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&formula[start..start + 1]);
+            i = start + 1;
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Default)]
+pub struct WorkbookData {
+    pub file_name: String,
+    pub source_format: SourceFormat,
+    pub risk_info: WorkbookRiskInfo,
+    pub sheets: Vec<SheetData>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NumFormatMode {
+    #[default]
+    Auto,
+    Thousands,
+    TwoDecimals,
+    Percent,
+}
+
+impl NumFormatMode {
+    pub fn format_cell(self, cell: &CellValue) -> String {
+        if cell.kind != CellKind::Number || self == NumFormatMode::Auto {
+            return cell.text.clone();
+        }
+        let Ok(v) = cell.text.parse::<f64>() else {
+            return cell.text.clone();
+        };
+        match self {
+            NumFormatMode::Auto => cell.text.clone(),
+            NumFormatMode::Thousands => {
+                let rounded = format!("{v:.4}");
+                let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+                format_with_commas(trimmed)
+            }
+            NumFormatMode::TwoDecimals => format_with_commas(&format!("{v:.2}")),
+            NumFormatMode::Percent => format!("{:.2}%", v * 100.0),
+        }
+    }
+}
+
+/// 综合列级临时格式与原表自带的 numFmt，格式化展示数字（百分比/货币/千分位等）
+pub fn format_cell_display(
+    cell: &CellValue,
+    style: &CellStyle,
+    col_override: NumFormatMode,
+) -> String {
+    if col_override != NumFormatMode::Auto {
+        return col_override.format_cell(cell);
+    }
+    if cell.kind != CellKind::Number {
+        return cell.text.clone();
+    }
+    let Some(raw_fmt) = &style.num_fmt else {
+        return cell.text.clone();
+    };
+    let Ok(v) = cell.text.parse::<f64>() else {
+        return cell.text.clone();
+    };
+
+    // 取正数分支格式串（分号分隔正/负/零/文本）
+    let pos_fmt = raw_fmt.split(';').next().unwrap_or(raw_fmt);
+    let cleaned = strip_bracket_tokens(pos_fmt);
+
+    if cleaned.contains('%') {
+        let dec = count_decimal_places(&cleaned);
+        return format!("{:.*}%", dec, v * 100.0);
+    }
+
+    let currency_prefix = if cleaned.contains('¥') || cleaned.contains('￥') {
+        "¥"
+    } else if cleaned.contains('$') {
+        "$"
+    } else if cleaned.contains('€') {
+        "€"
+    } else if cleaned.contains('£') {
+        "£"
+    } else {
+        ""
+    };
+
+    let has_comma = cleaned.contains(',');
+    let dec = count_decimal_places(&cleaned);
+
+    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") {
+        let num_s = format!("{:.*}", dec, v.abs());
+        let formatted = if has_comma {
+            format_with_commas(&num_s)
+        } else {
+            num_s
+        };
+        return if v < 0.0 {
+            format!("-{currency_prefix}{formatted}")
+        } else {
+            format!("{currency_prefix}{formatted}")
+        };
+    }
+
+    cell.text.clone()
+}
+
+fn strip_bracket_tokens(fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len());
+    let mut in_bracket = false;
+    let mut in_quote = false;
+    for ch in fmt.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            out.push(ch);
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_bracket {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn count_decimal_places(fmt: &str) -> usize {
+    let Some((_, after_dot)) = fmt.split_once('.') else {
+        return 0;
+    };
+    after_dot
+        .chars()
+        .take_while(|c| *c == '0' || *c == '#')
+        .count()
+        .min(6)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RibbonTab {
+    File,
+    Home,
+    View,
+    Data,
+}
+
+#[derive(Clone)]
+pub struct SheetLayoutState {
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub hidden_cols: HashSet<usize>,
+    pub freeze_rows: usize,
+    pub freeze_cols: usize,
+    pub col_formats: HashMap<usize, NumFormatMode>,
+    pub col_filters: HashMap<usize, HashSet<String>>,
+    pub filter_keep_header: bool,
+    pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+}
+
+impl SheetLayoutState {
+    pub fn from_sheet(sheet: &SheetData) -> Self {
+        let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
+        let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
+        let col_widths = (0..cols)
+            .map(|c| {
+                if let Some(&hint) = sheet.col_widths_hint.get(&c) {
+                    hint.clamp(16.0, 480.0)
+                } else {
+                    estimate_col_width(sheet, c)
+                }
+            })
+            .collect();
+        let row_heights = (0..rows)
+            .map(|r| {
+                sheet
+                    .row_heights_hint
+                    .get(&r)
+                    .copied()
+                    .unwrap_or(DEFAULT_ROW_HEIGHT)
+                    .clamp(14.0, 300.0)
+            })
+            .collect();
+
+        Self {
+            col_widths,
+            row_heights,
+            hidden_cols: HashSet::new(),
+            freeze_rows: 0,
+            freeze_cols: 0,
+            col_formats: HashMap::new(),
+            col_filters: HashMap::new(),
+            filter_keep_header: true,
+            original_rows_backup: None,
+        }
+    }
+}
+
+pub fn estimate_col_width(sheet: &SheetData, col: usize) -> f32 {
+    let mut max_units: f32 = 0.0;
+    for (r_idx, row) in sheet.rows.iter().take(250).enumerate() {
+        if let Some(&m_idx) = sheet.merge_map.get(&(r_idx, col)) {
+            if let Some(m) = sheet.merges.get(m_idx) {
+                if m.c1 > m.c0 {
+                    continue;
+                }
+            }
+        }
+        if let Some(cell) = row.get(col) {
+            let units: f32 = cell
+                .text
+                .chars()
+                .map(|ch| if ch.is_ascii() { 7.5 } else { 13.5 })
+                .sum();
+            max_units = max_units.max(units);
+        }
+    }
+    if max_units <= 0.0 {
+        DEFAULT_COL_WIDTH
+    } else {
+        (max_units + 18.0).clamp(64.0, 240.0)
+    }
+}
+
+pub struct FilterModalState {
+    pub col: usize,
+    pub search: String,
+    pub all_values: Vec<String>,
+    pub checked: HashSet<String>,
+    pub keep_header: bool,
+}
+
+pub struct SelectionStats {
+    pub count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone)]
+pub struct SheetSnapshot {
+    pub sheet_idx: usize,
+    pub rows: Vec<Vec<CellValue>>,
+    pub formulas: HashMap<(usize, usize), String>,
+    pub merges: Vec<MergeRange>,
+    pub col_count: usize,
+    pub col_widths: Vec<f32>,
+    pub row_heights: Vec<f32>,
+    pub focus: Option<(usize, usize)>,
+}
+
+#[derive(Clone)]
+pub enum UndoAction {
+    CellEdit {
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        old_cell: CellValue,
+        old_formula: Option<String>,
+        new_cell: CellValue,
+        new_formula: Option<String>,
+    },
+    SheetState {
+        before: SheetSnapshot,
+        after: SheetSnapshot,
+    },
+}
+
+
+#[cfg(test)]
+mod formula_reference_edit_tests {
+    use super::shift_formula_refs;
+
+    #[test]
+    fn deleting_referenced_row_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=A3+1", Some((2, -1)), None),
+            "=#REF!+1"
+        );
+    }
+
+    #[test]
+    fn deleting_range_end_shrinks_range() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A1:A3)", Some((2, -1)), None),
+            "=SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn deleting_range_start_keeps_next_row_at_range_start() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A3:A5)", Some((2, -1)), None),
+            "=SUM(A3:A4)"
+        );
+    }
+
+    #[test]
+    fn deleting_referenced_column_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=B1+2", None, Some((1, -1))),
+            "=#REF!+2"
+        );
+    }
+
+    #[test]
+    fn references_inside_string_literals_are_not_changed() {
+        assert_eq!(
+            shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
+            "=\"A3\"&#REF!"
+        );
+    }
+}
+);
+            if row_is_absolute { j += 1; }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() { j += 1; }
+            let next_is_ident = j < bytes.len()
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
+            if col_end > col_start && col_end - col_start <= 3
+                && row_start < j && !next_is_ident && !row_is_absolute
+            {
+                if let Ok(row) = formula[row_start..j].parse::<usize>() {
+                    if row > 0 {
+                        if let Some(new_row) = (row as isize).checked_add(delta).filter(|v| *v > 0) {
+                            out.extend_from_slice(&bytes[start..row_start]);
+                            out.extend_from_slice(new_row.to_string().as_bytes());
+                        } else {
+                            out.extend_from_slice(&bytes[start..col_end]);
+                            out.extend_from_slice(b"#REF!");
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| formula.to_string())
 }
 
 fn shift_formula_refs(
@@ -878,5 +2386,50 @@ mod formula_reference_edit_tests {
             shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
             "=\"A3\"&#REF!"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod row_sort_formula_tests {
+    use super::{translate_formula_for_row_move, CellValue, SheetData};
+
+    #[test]
+    fn moved_formula_adjusts_relative_row_references() {
+        assert_eq!(translate_formula_for_row_move("=A2+$B3+C$4+$D$5", 2), "=A4+$B5+C$4+$D$5");
+    }
+
+    #[test]
+    fn moved_formula_preserves_string_literals_and_sheet_names() {
+        assert_eq!(
+            translate_formula_for_row_move("='销售 数据'!A2&\"A2\"+Sheet2!B3", -1),
+            "='销售 数据'!A1&\"A2\"+Sheet2!B2"
+        );
+    }
+
+    #[test]
+    fn moved_formula_does_not_allow_row_zero() {
+        assert_eq!(translate_formula_for_row_move("=A1+1", -1), "=A#REF!+1");
+    }
+
+    #[test]
+    fn reorder_rows_moves_formula_positions_and_rebases_formula() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("a".into())],
+            vec![CellValue::infer_from_text("b".into())],
+            vec![CellValue::infer_from_text("c".into())],
+        ];
+        sheet.formulas.insert((1, 1), "=A2*2".into());
+        assert!(sheet.reorder_rows(&[0, 2, 1]));
+        assert_eq!(sheet.rows[1][0].text, "c");
+        assert_eq!(sheet.formulas.get(&(2, 1)).map(String::as_str), Some("=A3*2"));
+    }
+
+    #[test]
+    fn reorder_rows_rejects_invalid_permutation() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![], vec![]];
+        assert!(!sheet.reorder_rows(&[0, 0]));
     }
 }

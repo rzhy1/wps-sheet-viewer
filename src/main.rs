@@ -902,51 +902,46 @@ impl ViewerApp {
 
     pub fn sort_by_column(&mut self, col: usize, ascending: bool) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
-        };
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         let Some(wb) = &mut self.workbook else { return };
-        let Some(sheet) = wb.sheets.get_mut(sheet_idx) else {
-            return;
-        };
-        let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) else {
-            return;
-        };
-        if sheet.rows.is_empty() {
-            return;
-        }
+        let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return };
+        let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) else { return };
+        if sheet.rows.is_empty() { return; }
 
         if layout.original_rows_backup.is_none() {
             layout.original_rows_backup = Some(sheet.rows.clone());
+            layout.original_formulas_backup = Some(sheet.formulas.clone());
+            layout.original_row_heights_backup = Some(layout.row_heights.clone());
         }
-
-        let start = if self.sort_has_header && sheet.rows.len() > 1 {
-            1
-        } else {
-            0
-        };
-
-        sheet.rows[start..].sort_by(|a, b| {
-            let ca = a.get(col).map(|x| x.text.trim()).unwrap_or("");
-            let cb = b.get(col).map(|x| x.text.trim()).unwrap_or("");
-
+        let start = if self.sort_has_header && sheet.rows.len() > 1 { 1 } else { 0 };
+        let mut order: Vec<usize> = (0..sheet.rows.len()).collect();
+        order[start..].sort_by(|&ia, &ib| {
+            let ca = sheet.rows[ia].get(col).map(|x| x.text.trim()).unwrap_or("");
+            let cb = sheet.rows[ib].get(col).map(|x| x.text.trim()).unwrap_or("");
             match (ca.is_empty(), cb.is_empty()) {
                 (true, true) => return std::cmp::Ordering::Equal,
                 (true, false) => return std::cmp::Ordering::Greater,
                 (false, true) => return std::cmp::Ordering::Less,
                 _ => {}
             }
-
             let ord = match (ca.parse::<f64>(), cb.parse::<f64>()) {
                 (Ok(na), Ok(nb)) => na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal),
                 _ => ca.to_lowercase().cmp(&cb.to_lowercase()),
             };
-            if ascending {
-                ord
-            } else {
-                ord.reverse()
-            }
+            if ascending { ord } else { ord.reverse() }
         });
+
+        if !sheet.reorder_rows(&order) {
+            self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
+            return;
+        }
+        recalculate_sheet(sheet);
+        let old_heights = layout.row_heights.clone();
+        let mut reordered_heights: Vec<f32> = order.iter()
+            .map(|&old_row| old_heights.get(old_row).copied().unwrap_or(DEFAULT_ROW_HEIGHT))
+            .collect();
+        reordered_heights.extend(old_heights.into_iter().skip(order.len()));
+        layout.row_heights = reordered_heights;
 
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -954,7 +949,7 @@ impl ViewerApp {
         self.last_find_signature.clear();
         self.is_dirty = true;
         self.status_toast = Some(format!(
-            "已按 {} 列{}排序",
+            "已按 {} 列{}排序（公式位置已同步）",
             col_to_excel_name(col),
             if ascending { "升序" } else { "降序" }
         ));
@@ -962,23 +957,25 @@ impl ViewerApp {
 
     pub fn restore_original_order(&mut self) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
-        };
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         let Some(wb) = &mut self.workbook else { return };
-        let Some(sheet) = wb.sheets.get_mut(sheet_idx) else {
-            return;
-        };
-        let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) else {
-            return;
-        };
+        let Some(sheet) = wb.sheets.get_mut(sheet_idx) else { return };
+        let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) else { return };
         if let Some(backup) = layout.original_rows_backup.take() {
             sheet.rows = backup;
+            if let Some(formulas) = layout.original_formulas_backup.take() {
+                sheet.formulas = formulas;
+            }
+            if let Some(heights) = layout.original_row_heights_backup.take() {
+                layout.row_heights = heights;
+            }
+            recalculate_sheet(sheet);
             if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
                 self.push_undo(UndoAction::SheetState { before, after });
             }
             self.last_find_signature.clear();
-            self.status_toast = Some("已恢复工作表原始行顺序".to_string());
+            self.is_dirty = true;
+            self.status_toast = Some("已恢复工作表原始行顺序及公式".to_string());
         }
     }
 
