@@ -1,6 +1,4 @@
 use crate::model::{CellKind, CellValue, WorkbookData};
-#[cfg(test)]
-use crate::model::SheetData;
 use crate::theme::parse_excel_coord;
 use std::collections::{HashMap, HashSet};
 
@@ -1021,16 +1019,6 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
     recalculate_workbook_with_graph(workbook, &mut FormulaDependencyGraph::default());
 }
 
-/// 单工作表兼容测试入口。
-#[cfg(test)]
-pub fn recalculate_sheet(sheet: &mut SheetData) {
-    let mut workbook = WorkbookData::default();
-    workbook.sheets.push(sheet.clone());
-    recalculate_workbook(&mut workbook);
-    if let Some(updated) = workbook.sheets.into_iter().next() {
-        *sheet = updated;
-    }
-}
 
 #[cfg(test)]
 mod ref_error_tests {
