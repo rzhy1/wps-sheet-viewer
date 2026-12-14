@@ -4097,7 +4097,28 @@ mod tests {
         assert!(styles[0].underline, "single underline must be retained");
         assert!(!styles[1].underline, "explicit underline=none must remain disabled");
         let format = build_xlsx_format(&styles[0]);
-        let _ = format;
+        let path = temp_test_path("font_underline_roundtrip.xlsx");
+        let mut workbook = Workbook::new();
+        workbook
+            .add_worksheet()
+            .write_string_with_format(0, 0, "underlined", &format)
+            .unwrap();
+        workbook.save(&path).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut exported_xml = String::new();
+        archive
+            .by_name("xl/styles.xml")
+            .unwrap()
+            .read_to_string(&mut exported_xml)
+            .unwrap();
+        let exported_styles = parse_styles_xml(&exported_xml, &[]);
+        assert!(
+            exported_styles.iter().any(|style| style.underline),
+            "XLSX writer must emit underline formatting"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
