@@ -966,6 +966,9 @@ pub fn recalculate_workbook_incremental(
         return;
     }
 
+    // 输入单元格本身也会被 Evaluator 缓存；先移除旧值，避免下游公式读到修改前的缓存。
+    graph.cache.remove(&(changed_sheet, changed_row, changed_col));
+
     let mut affected = HashSet::new();
     let mut pending = vec![(changed_sheet, changed_row, changed_col)];
     while let Some(key) = pending.pop() {
