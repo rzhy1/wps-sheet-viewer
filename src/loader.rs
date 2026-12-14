@@ -323,6 +323,35 @@ fn biff_builtin_filter_range(
 /// BIFF8 stores built-in names as compact numeric IDs. OOXML requires the
 /// reserved "_xlnm." prefix in workbook.xml; writing the BIFF display name
 /// verbatim creates invalid definedName entries that Excel repairs by deleting.
+#[cfg(test)]
+mod biff_builtin_defined_name_tests {
+    use super::biff_builtin_defined_name;
+
+    #[test]
+    fn every_biff8_builtin_name_uses_the_ooxml_reserved_prefix() {
+        let expected = [
+            "_xlnm.Consolidate_Area",
+            "_xlnm.Auto_Open",
+            "_xlnm.Auto_Close",
+            "_xlnm.Extract",
+            "_xlnm.Database",
+            "_xlnm.Criteria",
+            "_xlnm.Print_Area",
+            "_xlnm.Print_Titles",
+            "_xlnm.Recorder",
+            "_xlnm.Data_Form",
+            "_xlnm.Auto_Activate",
+            "_xlnm.Auto_Deactivate",
+            "_xlnm.Sheet_Title",
+            "_xlnm._FilterDatabase",
+        ];
+        for (code, name) in expected.iter().enumerate() {
+            assert_eq!(biff_builtin_defined_name(code as u8), Some(*name));
+        }
+        assert_eq!(biff_builtin_defined_name(0x0E), None);
+    }
+}
+
 fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
     match code {
         0x00 => Some("_xlnm.Consolidate_Area"),
@@ -3744,6 +3773,35 @@ fn verify_saved_xlsx(
             ));
         }
     }
+
+    // 不能只校验 ZIP/XML 语法：Excel 会在加载时修复或删除语义非法的
+    // definedNames。重新解析 workbook.xml，并逐项核对名称、公式、作用域和 hidden。
+    let file = File::open(tmp_path).map_err(|e| format!("保存校验失败：重新打开命名区域 XML 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("保存校验失败：读取命名区域 XML 容器失败: {e}"))?;
+    let actual_defined_names = parse_workbook_xml_meta(&mut archive).defined_names;
+    let expected_defined_names = &expected.risk_info.defined_names;
+    if actual_defined_names.len() != expected_defined_names.len() {
+        return Err(format!(
+            "保存校验失败：命名区域数量不一致（预期 {}，实际 {}）；已阻止输出可能被 Excel/WPS 修复删除名称的文件",
+            expected_defined_names.len(),
+            actual_defined_names.len()
+        ));
+    }
+    for expected_name in expected_defined_names {
+        let expected_formula = expected_name.formula.strip_prefix('=').unwrap_or(&expected_name.formula);
+        let found = actual_defined_names.iter().any(|actual| {
+            actual.name == expected_name.name
+                && actual.local_sheet_id == expected_name.local_sheet_id
+                && actual.hidden == expected_name.hidden
+                && actual.formula.strip_prefix('=').unwrap_or(&actual.formula) == expected_formula
+        });
+        if !found {
+            return Err(format!(
+                "保存校验失败：命名区域 [{}] 的公式、作用域或 hidden 属性发生变化；已阻止输出",
+                expected_name.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -5133,6 +5191,57 @@ mod tests {
         let mut archive = ZipArchive::new(file).unwrap();
         assert!(parse_external_workbook_link(&mut archive, "xl/externalLinks/externalLink1.xml").is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn safe_export_preserves_ooxml_builtin_defined_name_names_and_scope() {
+        let target = temp_test_path("builtin_defined_names_roundtrip.xlsx");
+        let workbook = WorkbookData {
+            file_name: "builtin.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo {
+                defined_names_count: 2,
+                defined_names: vec![
+                    DefinedName {
+                        name: "_xlnm.Print_Area".to_string(),
+                        formula: "'Data'!$A$1:$D$20".to_string(),
+                        local_sheet_id: Some(0),
+                        hidden: true,
+                    },
+                    DefinedName {
+                        name: "_xlnm._FilterDatabase".to_string(),
+                        formula: "'Data'!$A$1:$D$20".to_string(),
+                        local_sheet_id: Some(0),
+                        hidden: true,
+                    },
+                ],
+                ..Default::default()
+            },
+            sheets: vec![SheetData {
+                name: "Data".to_string(),
+                rows: vec![vec![CellValue::infer_from_text("value".to_string())]],
+                col_count: 1,
+                ..Default::default()
+            }],
+        };
+        let layouts = vec![SheetLayoutState::from_sheet(&workbook.sheets[0])];
+        save_workbook_xlsx_safe(&workbook, &layouts, &target, false).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let meta = parse_workbook_xml_meta(&mut archive);
+        assert_eq!(meta.defined_names.len(), 2);
+        for name in [
+            "_xlnm.Print_Area",
+            "_xlnm._FilterDatabase",
+        ] {
+            assert!(meta.defined_names.iter().any(|item| {
+                item.name == name
+                    && item.local_sheet_id == Some(0)
+                    && item.hidden
+                    && item.formula == "'Data'!$A$1:$D$20"
+            }), "missing or changed built-in name: {name}");
+        }
+        let _ = std::fs::remove_file(target);
     }
 
     #[test]
