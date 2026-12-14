@@ -66,9 +66,8 @@ fn decode_biff8_chars(data: &[u8], char_count: usize, flags: u8) -> Option<Strin
 }
 
 fn biff_default_palette() -> Vec<Option<[u8; 3]>> {
-    let mut palette = vec![None; 64];
-    let colors = [
-        [0, 0, 0],
+    // BIFF8 固定色索引 0..7，以及默认可变调色板 8..63。
+    let fixed = [
         [0, 0, 0],
         [255, 255, 255],
         [255, 0, 0],
@@ -77,23 +76,35 @@ fn biff_default_palette() -> Vec<Option<[u8; 3]>> {
         [255, 255, 0],
         [255, 0, 255],
         [0, 255, 255],
-        [128, 0, 0],
-        [0, 128, 0],
-        [0, 0, 128],
-        [128, 128, 0],
-        [128, 0, 128],
-        [0, 128, 128],
-        [192, 192, 192],
-        [128, 128, 128],
     ];
-    for (idx, color) in colors.into_iter().enumerate() {
+    let indexed = [
+        [0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0],
+        [0, 0, 255], [255, 255, 0], [255, 0, 255], [0, 255, 255],
+        [128, 0, 0], [0, 128, 0], [0, 0, 128], [128, 128, 0],
+        [128, 0, 128], [0, 128, 128], [192, 192, 192], [128, 128, 128],
+        [153, 153, 255], [153, 51, 102], [255, 255, 204], [204, 255, 255],
+        [102, 0, 102], [255, 128, 128], [0, 102, 204], [204, 204, 255],
+        [0, 0, 128], [255, 0, 255], [255, 255, 0], [0, 255, 255],
+        [128, 0, 128], [128, 0, 0], [0, 128, 128], [0, 0, 255],
+        [0, 204, 255], [204, 255, 255], [204, 255, 204], [255, 255, 153],
+        [153, 204, 255], [255, 153, 204], [204, 153, 255], [255, 204, 153],
+        [51, 102, 255], [51, 204, 204], [153, 204, 0], [255, 204, 0],
+        [255, 153, 0], [255, 102, 0], [102, 102, 153], [150, 150, 150],
+        [0, 51, 102], [51, 153, 102], [0, 51, 0], [51, 51, 0],
+        [153, 51, 0], [153, 51, 102], [51, 51, 153], [51, 51, 51],
+    ];
+    let mut palette = vec![None; 64];
+    for (idx, color) in fixed.into_iter().enumerate() {
         palette[idx] = Some(color);
+    }
+    for (idx, color) in indexed.into_iter().enumerate() {
+        palette[idx + 8] = Some(color);
     }
     palette
 }
 
 fn biff_palette_color(palette: &[Option<[u8; 3]>], index: u16) -> Option<[u8; 3]> {
-    if index == 0 || index == 0x7FFF {
+    if index == 0x7FFF {
         return None;
     }
     palette.get(index as usize).copied().flatten()
@@ -3247,7 +3258,7 @@ mod biff8_style_tests {
         let mut font = vec![0; 16];
         font[0..2].copy_from_slice(&220u16.to_le_bytes());
         font[2..4].copy_from_slice(&2u16.to_le_bytes()); // italic
-        font[4..6].copy_from_slice(&3u16.to_le_bytes()); // red font
+        font[4..6].copy_from_slice(&2u16.to_le_bytes()); // red font
         font[6..8].copy_from_slice(&700u16.to_le_bytes()); // bold
         font[14] = 0; // empty font name
         font[15] = 1; // compressed Unicode string
@@ -3261,7 +3272,7 @@ mod biff8_style_tests {
         xf[10..14].copy_from_slice(&border1.to_le_bytes());
         let border2 = 3u32 | (3 << 7) | (1 << 26); // top/bottom red, solid fill
         xf[14..18].copy_from_slice(&border2.to_le_bytes());
-        xf[18..20].copy_from_slice(&6u16.to_le_bytes()); // yellow fill
+        xf[18..20].copy_from_slice(&5u16.to_le_bytes()); // yellow fill
         append_record(&mut stream, 0x00E0, &xf);
 
         let mut boundsheet = vec![0; 8];
