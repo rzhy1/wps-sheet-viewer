@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, HAlign, MergeRange, SheetData,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 use zip::ZipArchive;
 
 /// 单条 XML 文本读取上限（64 MiB），防止恶意 ZIP 炸弹导致 OOM
@@ -703,7 +706,7 @@ where
     }
     if defined_names_count > 0 {
         risk_info.notes.push(format!(
-            "检测到 {defined_names_count} 个命名区域；当前工作簿模型尚未保存名称定义，另存为 XLSX 会丢失这些定义。"
+            "检测到 {defined_names_count} 个命名区域；当前文件格式读取器尚未提取完整名称定义。"
         ));
     }
 
@@ -1561,6 +1564,24 @@ struct WorkbookXmlMeta {
     hidden_sheets: HashSet<String>,
     very_hidden_sheets: HashSet<String>,
     defined_names_count: usize,
+    defined_names: Vec<DefinedName>,
+}
+
+fn parse_defined_name_attrs(e: &quick_xml::events::BytesStart<'_>) -> DefinedName {
+    let mut defined = DefinedName::default();
+    for attr in e.attributes().flatten() {
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map(|v| v.into_owned())
+            .unwrap_or_default();
+        match attr.key.as_ref() {
+            "name" => defined.name = value,
+            "localSheetId" => defined.local_sheet_id = value.parse().ok(),
+            "hidden" => defined.hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    defined
 }
 
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
@@ -1613,7 +1634,8 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
     let mut sheet_paths = HashMap::new();
     let mut hidden_sheets = HashSet::new();
     let mut very_hidden_sheets = HashSet::new();
-    let mut defined_names_count = 0usize;
+    let mut defined_names = Vec::new();
+    let mut current_defined_name: Option<DefinedName> = None;
     let mut in_defined_names = false;
 
     if let Some(wb_xml) = read_zip_string(archive, "xl/workbook.xml") {
@@ -1624,7 +1646,7 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                     if e.name().as_ref() == "definedNames" {
                         in_defined_names = true;
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
-                        defined_names_count += 1;
+                        current_defined_name = Some(parse_defined_name_attrs(&e));
                     } else if e.name().as_ref() == "sheet" {
                         collect_sheet_meta(
                             &e,
@@ -1645,11 +1667,35 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                             &mut very_hidden_sheets,
                         );
                     } else if e.name().as_ref() == "definedName" && in_defined_names {
-                        defined_names_count += 1;
+                        defined_names.push(parse_defined_name_attrs(&e));
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        current.formula.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        current.formula.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::GeneralRef(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        let reference = format!("&{};", e.as_ref());
+                        if let Ok(decoded) = quick_xml::escape::unescape(&reference) {
+                            current.formula.push_str(&decoded);
+                        } else {
+                            current.formula.push_str(&reference);
+                        }
                     }
                 }
                 Ok(Event::End(e)) => {
-                    if e.name().as_ref() == "definedNames" {
+                    if e.name().as_ref() == "definedName" {
+                        if let Some(current) = current_defined_name.take() {
+                            defined_names.push(current);
+                        }
+                    } else if e.name().as_ref() == "definedNames" {
                         in_defined_names = false;
                     }
                 }
@@ -1659,11 +1705,13 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
         }
     }
 
+    let defined_names_count = defined_names.len();
     WorkbookXmlMeta {
         sheet_paths,
         hidden_sheets,
         very_hidden_sheets,
         defined_names_count,
+        defined_names,
     }
 }
 
@@ -1818,7 +1866,21 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         workbook.risk_info.has_unsupported_parts = true;
     }
     workbook.risk_info.defined_names_count = meta.defined_names_count;
+    workbook.risk_info.defined_names = meta.defined_names.clone();
     workbook.risk_info.hidden_sheets_count = meta.hidden_sheets.len();
+    workbook.risk_info.notes.retain(|note| !note.contains("命名区域"));
+    if !meta.defined_names.is_empty() {
+        workbook.risk_info.notes.push(format!(
+            "已读取 {} 个工作簿级/工作表级命名区域定义；保存时将保留名称与引用公式。",
+            meta.defined_names.len()
+        ));
+        if meta.defined_names.iter().any(|name| name.hidden) {
+            workbook.risk_info.has_unsupported_parts = true;
+            workbook.risk_info.notes.push(
+                "部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string(),
+            );
+        }
+    }
 
     for (idx, sheet) in workbook.sheets.iter_mut().enumerate() {
         sheet.hidden = meta.hidden_sheets.contains(&sheet.name);
@@ -2369,7 +2431,13 @@ pub fn save_workbook_xlsx_safe(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(".wps_tmp_{}_{}.xlsx", std::process::id(), ts));
+    let sequence = TEMP_SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".wps_tmp_{}_{}_{}.xlsx",
+        std::process::id(),
+        ts,
+        sequence
+    ));
     let guard = TempFileGuard(tmp_path.clone());
 
     let mut out_wb = Workbook::new();
@@ -2634,6 +2702,35 @@ pub fn save_workbook_xlsx_safe(
         }
     }
 
+    // 命名区域必须在保存前写入；工作表级名称通过“工作表名!名称”指定作用域。
+    for defined_name in &wb.risk_info.defined_names {
+        if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
+            return Err(format!(
+                "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
+                defined_name.name
+            ));
+        }
+        let scoped_name = if let Some(sheet_idx) = defined_name.local_sheet_id {
+            let sheet_name = written_names.get(sheet_idx).ok_or_else(|| {
+                format!(
+                    "命名区域 [{}] 引用了不存在的工作表索引 {}",
+                    defined_name.name, sheet_idx
+                )
+            })?;
+            format!("'{}'!{}", sheet_name.replace('\'', "''"), defined_name.name)
+        } else {
+            defined_name.name.clone()
+        };
+        let formula = if defined_name.formula.trim_start().starts_with('=') {
+            defined_name.formula.clone()
+        } else {
+            format!("={}", defined_name.formula)
+        };
+        out_wb
+            .define_name(scoped_name, &formula)
+            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", defined_name.name))?;
+    }
+
     // 1. 写入临时文件
     out_wb
         .save(&tmp_path)
@@ -2702,12 +2799,21 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
+    static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     fn temp_test_path(name: &str) -> PathBuf {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("wps_test_{}_{}_{}", std::process::id(), ts, name))
+        let sequence = TEST_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "wps_test_{}_{}_{}_{}",
+            std::process::id(),
+            ts,
+            sequence,
+            name
+        ))
     }
 
     #[test]
@@ -3252,6 +3358,52 @@ mod tests {
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&bak_path);
     }
+    #[test]
+    fn defined_names_global_and_local_roundtrip() {
+        let source = temp_test_path("defined_names_source.xlsx");
+        let target = temp_test_path("defined_names_roundtrip.xlsx");
+        let mut source_wb = Workbook::new();
+        source_wb.add_worksheet().set_name("Data").unwrap();
+        source_wb.define_name("TaxRate", "=0.05").unwrap();
+        source_wb
+            .define_name("Data!Sales", "=Data!$A$1:$A$2")
+            .unwrap();
+        source_wb.define_name("Label", "=\"A&B\"").unwrap();
+        source_wb.save(&source).unwrap();
+
+        let loaded = load_spreadsheet(&source).unwrap();
+        assert_eq!(loaded.risk_info.defined_names_count, 3);
+        assert_eq!(loaded.risk_info.defined_names.len(), 3);
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
+        }));
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "Label" && name.formula == "\"A&B\""
+        }));
+
+        let layouts = vec![SheetLayoutState::from_sheet(&loaded.sheets[0])];
+        save_workbook_xlsx_safe(&loaded, &layouts, &target, false).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let meta = parse_workbook_xml_meta(&mut archive);
+        assert_eq!(meta.defined_names_count, 3);
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
+        }));
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "Label" && name.formula == "\"A&B\""
+        }));
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
+    }
+
 }
 
 

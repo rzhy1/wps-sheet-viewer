@@ -36,6 +36,16 @@ impl SourceFormat {
     }
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct DefinedName {
+    pub name: String,
+    /// OOXML definedName 元素的公式文本，不含前导等号。
+    pub formula: String,
+    /// None 表示工作簿级名称；Some(index) 表示工作表级名称。
+    pub local_sheet_id: Option<usize>,
+    pub hidden: bool,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct WorkbookRiskInfo {
     pub has_macros: bool,
@@ -51,6 +61,7 @@ pub struct WorkbookRiskInfo {
     /// 当前模型/写入器无法保留的 OOXML 扩展部件或工作表功能。
     pub has_unsupported_parts: bool,
     pub defined_names_count: usize,
+    pub defined_names: Vec<DefinedName>,
     pub hidden_sheets_count: usize,
     pub notes: Vec<String>,
 }
