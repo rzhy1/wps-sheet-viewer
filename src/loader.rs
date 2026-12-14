@@ -320,22 +320,25 @@ fn biff_builtin_filter_range(
     Some((sheet_name, AutoFilterRange { r0, c0, r1, c1 }))
 }
 
+/// BIFF8 stores built-in names as compact numeric IDs. OOXML requires the
+/// reserved "_xlnm." prefix in workbook.xml; writing the BIFF display name
+/// verbatim creates invalid definedName entries that Excel repairs by deleting.
 fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
     match code {
-        0x00 => Some("Consolidate_Area"),
-        0x01 => Some("Auto_Open"),
-        0x02 => Some("Auto_Close"),
-        0x03 => Some("Extract"),
-        0x04 => Some("Database"),
-        0x05 => Some("Criteria"),
-        0x06 => Some("Print_Area"),
-        0x07 => Some("Print_Titles"),
-        0x08 => Some("Recorder"),
-        0x09 => Some("Data_Form"),
-        0x0A => Some("Auto_Activate"),
-        0x0B => Some("Auto_Deactivate"),
-        0x0C => Some("Sheet_Title"),
-        0x0D => Some("_FilterDatabase"),
+        0x00 => Some("_xlnm.Consolidate_Area"),
+        0x01 => Some("_xlnm.Auto_Open"),
+        0x02 => Some("_xlnm.Auto_Close"),
+        0x03 => Some("_xlnm.Extract"),
+        0x04 => Some("_xlnm.Database"),
+        0x05 => Some("_xlnm.Criteria"),
+        0x06 => Some("_xlnm.Print_Area"),
+        0x07 => Some("_xlnm.Print_Titles"),
+        0x08 => Some("_xlnm.Recorder"),
+        0x09 => Some("_xlnm.Data_Form"),
+        0x0A => Some("_xlnm.Auto_Activate"),
+        0x0B => Some("_xlnm.Auto_Deactivate"),
+        0x0C => Some("_xlnm.Sheet_Title"),
+        0x0D => Some("_xlnm._FilterDatabase"),
         _ => None,
     }
 }
@@ -624,7 +627,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 };
                 let formula_start = 15usize.checked_add(name_byte_len)?;
                 if let Some(tokens) = payload.get(formula_start..formula_start.checked_add(formula_len)?) {
-                    if name.as_deref() == Some("_FilterDatabase") {
+                    if name.as_deref() == Some("_xlnm._FilterDatabase") {
                         raw_filter_name_formulas.push(tokens.to_vec());
                     }
                     raw_defined_names.push((name, local_sheet_id, hidden, tokens.to_vec()));
@@ -5353,11 +5356,11 @@ mod biff8_style_tests {
         );
         assert_eq!(
             parsed.defined_name_scopes,
-            vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
+            vec![(Some(0), true, Some("_xlnm._FilterDatabase".to_string()))]
         );
         assert_eq!(parsed.defined_name_record_count, 1);
         assert_eq!(parsed.defined_names.len(), 1);
-        assert_eq!(parsed.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(parsed.defined_names[0].name, "_xlnm._FilterDatabase");
         assert_eq!(parsed.defined_names[0].formula, "'S'!$A$3:$D$11");
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
@@ -5498,7 +5501,7 @@ mod biff8_style_tests {
             }],
         };
         assert!(apply_ole2_biff_styles(&path, &mut workbook));
-        assert_eq!(workbook.risk_info.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(workbook.risk_info.defined_names[0].name, "_xlnm._FilterDatabase");
         assert_eq!(workbook.risk_info.defined_names[0].local_sheet_id, Some(0));
         assert!(workbook.risk_info.defined_names[0].hidden);
         assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
@@ -5549,7 +5552,7 @@ mod biff8_style_tests {
         assert_eq!(workbook.risk_info.defined_names_count, 1);
         assert_eq!(workbook.risk_info.defined_names.len(), 1);
         let name = &workbook.risk_info.defined_names[0];
-        assert_eq!(name.name, "_FilterDatabase");
+        assert_eq!(name.name, "_xlnm._FilterDatabase");
         assert_eq!(name.formula, "'S'!$A$3:$D$11");
         assert_eq!(name.local_sheet_id, Some(0));
         assert!(name.hidden);
