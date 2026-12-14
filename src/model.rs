@@ -132,7 +132,18 @@ impl WorkbookRiskInfo {
             list.push("原工作簿元数据扫描不完整，无法确认是否存在未支持的宏、图表或扩展对象；已禁止直接覆盖原文件。".to_string());
         }
         if self.has_unsupported_parts {
-            list.push("检测到当前程序无法完整保留的 OOXML 扩展部件或工作表功能（例如超链接、表格、隐藏行列、VeryHidden 状态、页面设置等）；请另存为 .xlsx，原文件不会被覆盖。".to_string());
+            let warning = match source_format {
+                SourceFormat::EtOle2 => {
+                    "检测到 ET/BIFF 专有内容无法由当前解析器完整建模；导出为 .xlsx 时，这些专有对象或记录可能无法保留。"
+                }
+                SourceFormat::EtOoxml => {
+                    "检测到 ET OOXML 扩展部件或未支持的工作表功能；导出为 .xlsx 时，这些内容可能无法保留。"
+                }
+                _ => {
+                    "检测到当前程序无法完整保留的 OOXML 扩展部件或工作表功能（例如超链接、表格、VeryHidden 状态、页面设置等）；请另存为 .xlsx，原文件不会被覆盖。"
+                }
+            };
+            list.push(warning.to_string());
         }
         list
     }
@@ -1167,5 +1178,22 @@ mod row_insert_and_risk_regression_tests {
         };
         assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
         assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|warning| warning.contains("仅成功读取 1 个")));
+    }
+}
+
+
+#[cfg(test)]
+mod format_specific_risk_warning_tests {
+    use super::{SourceFormat, WorkbookRiskInfo};
+
+    #[test]
+    fn et_ole2_risk_warning_does_not_mislabel_biff_content_as_ooxml() {
+        let risk = WorkbookRiskInfo {
+            has_unsupported_parts: true,
+            ..Default::default()
+        };
+        let warnings = risk.loss_warnings(SourceFormat::EtOle2);
+        assert!(warnings.iter().any(|warning| warning.contains("ET/BIFF")));
+        assert!(!warnings.iter().any(|warning| warning.contains("OOXML 扩展部件")));
     }
 }
