@@ -619,6 +619,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
+        dragging_selection,
         resizing_row,
         ctx_row,
     ) {
@@ -937,6 +938,7 @@ fn draw_row_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    dragging_selection: &mut bool,
     resizing_row: &mut Option<(usize, f32, f32)>,
     ctx_row: &mut Option<usize>,
 ) -> Option<GridCommand> {
@@ -1100,19 +1102,49 @@ fn draw_row_headers(
         } else {
             *resizing_row = None;
         }
-    } else if hdr_resp.clicked_by(egui::PointerButton::Primary) {
-        if let Some(pos) = hdr_resp.interact_pointer_pos() {
-            if find_divider(pos.y).is_none() {
-                if let Some(vr) = hit_row_body(pos.y) {
-                    let real_r = if filtering {
-                        visible_rows.get(vr).copied().unwrap_or(vr)
-                    } else {
-                        vr
-                    };
-                    *sel_anchor = Some((real_r, 0));
-                    *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+    } else {
+        let started = hdr_resp.drag_started_by(egui::PointerButton::Primary)
+            || hdr_resp.clicked_by(egui::PointerButton::Primary);
+        if started {
+            if let Some(pos) = hdr_resp.interact_pointer_pos() {
+                if find_divider(pos.y).is_none() {
+                    if let Some(vr) = hit_row_body(pos.y) {
+                        let real_r = if filtering {
+                            visible_rows.get(vr).copied().unwrap_or(vr)
+                        } else {
+                            vr
+                        };
+                        if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                            *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                        } else {
+                            *sel_anchor = Some((real_r, 0));
+                            *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                        }
+                        *dragging_selection = hdr_resp.drag_started_by(egui::PointerButton::Primary);
+                    }
                 }
             }
+        }
+    }
+
+    if *dragging_selection {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                if row_header_rect.contains(pos) {
+                    if let Some(vr) = hit_row_body(pos.y) {
+                        let real_r = if filtering {
+                            visible_rows.get(vr).copied().unwrap_or(vr)
+                        } else {
+                            vr
+                        };
+                        let anchor_row = sel_anchor.map(|(r, _)| r).unwrap_or(real_r);
+                        *sel_anchor = Some((anchor_row, 0));
+                        *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                    }
+                }
+            }
+        } else {
+            *dragging_selection = false;
         }
     }
 
