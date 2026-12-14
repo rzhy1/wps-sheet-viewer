@@ -1678,9 +1678,9 @@ fn parse_external_workbook_link(
     let xml = read_zip_string(archive, part_path)?;
     let (directory, file_name) = part_path.rsplit_once('/')?;
     let rels_path = format!("{directory}/_rels/{file_name}.rels");
-    let rels_xml = read_zip_string(archive, &rels_path);
+    let rels_xml = read_zip_string(archive, &rels_path)?;
     let mut target = None;
-    if let Some(rels_xml) = rels_xml {
+    {
         let mut reader = XmlReader::from_str(&rels_xml);
         loop {
             match reader.read_event().ok()? {
@@ -1707,6 +1707,7 @@ fn parse_external_workbook_link(
             }
         }
     }
+    if target.is_none() { return None; }
 
     let mut sheet_names = Vec::new();
     let mut defined_names = Vec::new();
