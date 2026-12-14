@@ -862,6 +862,10 @@ pub struct SheetLayoutState {
     pub col_filters: HashMap<usize, HashSet<String>>,
     pub filter_keep_header: bool,
     pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+    pub original_formulas_backup: Option<HashMap<(usize, usize), String>>,
+    pub original_row_heights_backup: Option<Vec<f32>>,
+    pub original_row_heights_hint_backup: Option<HashMap<usize, f32>>,
+    pub original_merges_backup: Option<Vec<MergeRange>>,
 }
 
 impl SheetLayoutState {
@@ -898,6 +902,10 @@ impl SheetLayoutState {
             col_filters: HashMap::new(),
             filter_keep_header: true,
             original_rows_backup: None,
+            original_formulas_backup: None,
+            original_row_heights_backup: None,
+            original_row_heights_hint_backup: None,
+            original_merges_backup: None,
         }
     }
 }
