@@ -44,6 +44,10 @@ struct BiffStyleData {
     styles: Vec<CellStyle>,
     xf_to_style_idx: Vec<u32>,
     cells_by_sheet: HashMap<String, HashMap<(usize, usize), u16>>,
+    row_heights_by_sheet: HashMap<String, HashMap<usize, f32>>,
+    col_widths_by_sheet: HashMap<String, HashMap<usize, f32>>,
+    hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
+    defined_name_scopes: Vec<(Option<usize>, bool)>,
 }
 
 fn biff_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -194,6 +198,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut palette = biff_default_palette();
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
+    let mut defined_name_scopes: Vec<(Option<usize>, bool)> = Vec::new();
 
     let mut pos = 0usize;
     let mut globals_eof = false;
@@ -242,6 +247,14 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 }
             }
             0x00E0 if payload.len() >= 20 => raw_xfs.push(payload[..20].to_vec()),
+            0x0018 if payload.len() >= 14 => {
+                let flags = biff_u16(payload, 0)?;
+                let local_sheet = biff_u16(payload, 8)?;
+                defined_name_scopes.push((
+                    (local_sheet > 0).then_some(local_sheet.saturating_sub(1) as usize),
+                    flags & 0x0001 != 0,
+                ));
+            }
             0x0085 if payload.len() >= 8 => {
                 let sheet_offset = biff_u32(payload, 0)? as usize;
                 let sheet_type = payload[5];
@@ -326,11 +339,17 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     }
 
     let mut cells_by_sheet = HashMap::new();
+    let mut row_heights_by_sheet = HashMap::new();
+    let mut col_widths_by_sheet = HashMap::new();
+    let mut hidden_cols_by_sheet = HashMap::new();
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
         }
         let mut cells = HashMap::new();
+        let mut row_heights = HashMap::new();
+        let mut col_widths = HashMap::new();
+        let mut hidden_cols = HashSet::new();
         let mut sheet_pos = sheet_offset;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
@@ -340,7 +359,30 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             let payload = stream.get(payload_start..payload_end)?;
 
             match record_id {
-                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x007E | 0x00D6 | 0x00FD
+                0x0208 if payload.len() >= 16 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let height_twips = biff_u16(payload, 6)?;
+                    if height_twips > 0 {
+                        // BIFF 行高使用 twips（1/20 磅）；界面尺寸按像素保存。
+                        row_heights.insert(row, height_twips as f32 / 20.0 * (4.0 / 3.0));
+                    }
+                }
+                0x007D if payload.len() >= 12 => {
+                    let first_col = biff_u16(payload, 0)? as usize;
+                    let last_col = biff_u16(payload, 2)? as usize;
+                    let width_256 = biff_u16(payload, 4)? as f32;
+                    let flags = biff_u16(payload, 8)?;
+                    let width_px = (width_256 / 256.0) * 7.6 + 10.0;
+                    if first_col <= last_col && last_col < 16_384 {
+                        for col in first_col..=last_col {
+                            col_widths.insert(col, width_px);
+                            if flags & 0x0001 != 0 {
+                                hidden_cols.insert(col);
+                            }
+                        }
+                    }
+                }
+                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x007E | 0x027E | 0x00D6 | 0x00FD
                     if payload.len() >= 6 =>
                 {
                     let row = biff_u16(payload, 0)? as usize;
@@ -379,13 +421,20 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             }
             sheet_pos = payload_end;
         }
-        cells_by_sheet.insert(sheet_name, cells);
+        cells_by_sheet.insert(sheet_name.clone(), cells);
+        row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
+        col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
+        hidden_cols_by_sheet.insert(sheet_name, hidden_cols);
     }
 
     Some(BiffStyleData {
         styles,
         xf_to_style_idx,
         cells_by_sheet,
+        row_heights_by_sheet,
+        col_widths_by_sheet,
+        hidden_cols_by_sheet,
+        defined_name_scopes,
     })
 }
 
@@ -410,6 +459,30 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     let Some(parsed) = load_ole2_biff_style_data(path) else {
         return false;
     };
+
+    // Calamine 已解析 NAME 记录的名称与公式；这里补回 BIFF 中的局部作用域和 hidden 标记。
+    if parsed.defined_name_scopes.len() == workbook.risk_info.defined_names.len() {
+        for (defined_name, (local_sheet_id, hidden)) in workbook
+            .risk_info
+            .defined_names
+            .iter_mut()
+            .zip(parsed.defined_name_scopes.iter().copied())
+        {
+            defined_name.local_sheet_id = local_sheet_id;
+            defined_name.hidden = hidden;
+            if let Some(sheet_idx) = local_sheet_id {
+                if let Some(sheet) = workbook.sheets.get(sheet_idx) {
+                    let prefix = format!("{}!", sheet.name);
+                    if let Some(formula) = defined_name.formula.strip_prefix(&prefix) {
+                        defined_name.formula = formula.to_string();
+                    }
+                }
+            }
+        }
+    } else if !workbook.risk_info.defined_names.is_empty() {
+        workbook.risk_info.metadata_scan_incomplete = true;
+    }
+
     let mut matched_sheet = false;
     for sheet in &mut workbook.sheets {
         let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
@@ -417,6 +490,15 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         };
         matched_sheet = true;
         sheet.styles = parsed.styles.clone();
+        if let Some(widths) = parsed.col_widths_by_sheet.get(&sheet.name) {
+            sheet.col_widths_hint = widths.clone();
+        }
+        if let Some(heights) = parsed.row_heights_by_sheet.get(&sheet.name) {
+            sheet.row_heights_hint = heights.clone();
+        }
+        if let Some(hidden_cols) = parsed.hidden_cols_by_sheet.get(&sheet.name) {
+            sheet.hidden_cols_hint = hidden_cols.clone();
+        }
         for (&(row, col), &xf_index) in cell_styles {
             let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
                 continue;
