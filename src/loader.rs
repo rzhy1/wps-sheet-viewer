@@ -2480,6 +2480,8 @@ mod tests {
             row_heights_hint: HashMap::new(),
             hidden_rows_hint: HashSet::new(),
             hidden_cols_hint: HashSet::new(),
+            freeze_rows_hint: 0,
+            freeze_cols_hint: 0,
             col_count: 2,
         };
         sheet1.hidden_rows_hint.insert(1);
