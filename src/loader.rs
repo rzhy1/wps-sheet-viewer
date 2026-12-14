@@ -408,9 +408,17 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
                 continue;
             };
-            if let Some(cell) = sheet.rows.get_mut(row).and_then(|line| line.get_mut(col)) {
-                cell.style_idx = style_idx;
+            if row >= 1_048_576 || col >= 16_384 {
+                continue;
             }
+            if sheet.rows.len() <= row {
+                sheet.rows.resize_with(row + 1, Vec::new);
+            }
+            if sheet.rows[row].len() <= col {
+                sheet.rows[row].resize_with(col + 1, CellValue::default);
+            }
+            sheet.rows[row][col].style_idx = style_idx;
+            sheet.col_count = sheet.col_count.max(col + 1);
         }
     }
     matched_sheet
