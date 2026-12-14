@@ -271,7 +271,8 @@ impl ViewerApp {
                                 .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
                                 .unwrap_or(egui::Color32::BLACK);
                             ui.add_enabled_ui(has_wb, |ui| {
-                                ui.menu_button("A 字体颜色", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("A 字体颜色");
                                     if ui.color_edit_button_srgba(&mut font_color).changed() {
                                         picked_font_color = Some([font_color.r(), font_color.g(), font_color.b()]);
                                     }
@@ -283,7 +284,8 @@ impl ViewerApp {
                                 .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
                                 .unwrap_or(egui::Color32::from_rgb(255, 242, 204));
                             ui.add_enabled_ui(has_wb, |ui| {
-                                ui.menu_button("▰ 填充颜色", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("▰ 填充颜色");
                                     if ui.color_edit_button_srgba(&mut fill_color).changed() {
                                         picked_bg_color = Some([fill_color.r(), fill_color.g(), fill_color.b()]);
                                     }
