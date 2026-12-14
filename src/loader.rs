@@ -1,5 +1,5 @@
 use crate::model::{
-    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, HAlign, MergeRange, SheetData,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -1150,6 +1150,16 @@ struct WorkbookXmlMeta {
     defined_names_count: usize,
 }
 
+fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
+    let (start, end) = reference.split_once(':').unwrap_or((reference, reference));
+    let (r0, c0) = parse_excel_coord(start.trim())?;
+    let (r1, c1) = parse_excel_coord(end.trim())?;
+    if r0 > r1 || c0 > c1 || r1 >= 1_048_576 || c1 >= 16_384 {
+        return None;
+    }
+    Some(AutoFilterRange { r0, c0, r1, c1 })
+}
+
 fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
     let mut rels_map: HashMap<String, String> = HashMap::new();
     if let Some(rels_xml) = read_zip_string(archive, "xl/_rels/workbook.xml.rels") {
@@ -1451,9 +1461,32 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                             workbook.risk_info.has_unsupported_parts = true;
                         }
                     }
-                    "hyperlink" | "autoFilter" | "sheetProtection" | "tableParts"
-                    | "pageSetup" | "pageMargins" | "printOptions" | "headerFooter"
-                    | "drawing" | "legacyDrawing" | "oleObjects" | "controls" | "extLst" => {
+                    "autoFilter" => {
+                        let mut reference = None;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"ref" {
+                                if let Ok(value) = std::str::from_utf8(a.value.as_bytes()) {
+                                    reference = Some(value.to_string());
+                                }
+                            }
+                        }
+                        if let Some(reference) = reference {
+                            if let Some(range) = parse_auto_filter_range(&reference) {
+                                sheet.auto_filter_range = Some(range);
+                            } else {
+                                workbook.risk_info.metadata_scan_incomplete = true;
+                            }
+                        } else {
+                            workbook.risk_info.metadata_scan_incomplete = true;
+                        }
+                    }
+                    "filterColumn" | "sortState" => {
+                        // 当前保留筛选范围，但尚未保留具体筛选条件/排序状态。
+                        workbook.risk_info.has_unsupported_parts = true;
+                    }
+                    "hyperlink" | "sheetProtection" | "tableParts" | "pageSetup"
+                    | "pageMargins" | "printOptions" | "headerFooter" | "drawing"
+                    | "legacyDrawing" | "oleObjects" | "controls" | "extLst" => {
                         workbook.risk_info.has_unsupported_parts = true;
                     }
                     "dataValidations" | "dataValidation" => {
@@ -1956,6 +1989,21 @@ pub fn save_workbook_xlsx_safe(
             ws.set_hidden(true);
         }
 
+        if let Some(filter) = sheet.auto_filter_range {
+            if filter.r0 > filter.r1 || filter.c0 > filter.c1
+                || filter.r1 >= 1_048_576 || filter.c1 >= 16_384
+            {
+                return Err(format!("工作表 [{}] 自动筛选范围无效或超出 XLSX 上限", sheet.name));
+            }
+            ws.autofilter(
+                filter.r0 as u32,
+                filter.c0 as u16,
+                filter.r1 as u32,
+                filter.c1 as u16,
+            )
+            .map_err(|e| format!("设置工作表 [{}] 自动筛选范围失败: {e}", sheet.name))?;
+        }
+
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
@@ -2317,6 +2365,43 @@ mod tests {
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn test_auto_filter_range_parse_and_xlsx_roundtrip() {
+        assert_eq!(
+            parse_auto_filter_range("$B$3:$F$28"),
+            Some(AutoFilterRange { r0: 2, c0: 1, r1: 27, c1: 5 })
+        );
+        assert_eq!(parse_auto_filter_range("F28:B3"), None);
+        assert_eq!(parse_auto_filter_range("A0:B3"), None);
+
+        let path = temp_test_path("autofilter_roundtrip.xlsx");
+        let mut sheet = SheetData {
+            name: "筛选".to_string(),
+            rows: vec![vec![CellValue::infer_from_text("编号".to_string())]],
+            col_count: 5,
+            auto_filter_range: Some(AutoFilterRange {
+                r0: 0, c0: 0, r1: 20, c1: 4,
+            }),
+            ..Default::default()
+        };
+        sheet.rows[0][0].text = "编号".to_string();
+        let workbook = WorkbookData {
+            file_name: "autofilter_roundtrip.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = vec![SheetLayoutState::from_sheet(&workbook.sheets[0])];
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+
+        let loaded = load_spreadsheet(&path).unwrap();
+        assert_eq!(
+            loaded.sheets[0].auto_filter_range,
+            Some(AutoFilterRange { r0: 0, c0: 0, r1: 20, c1: 4 })
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
