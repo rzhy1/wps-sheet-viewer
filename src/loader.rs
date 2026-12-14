@@ -1668,6 +1668,121 @@ fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String>
     }
     String::from_utf8(buf).ok()
 }
+ 
+fn parse_external_workbook_link(
+    archive: &mut ZipArchive<File>,
+    part_path: &str,
+) -> Option<crate::model::ExternalWorkbookLink> {
+    use crate::model::{ExternalWorkbookDefinedName, ExternalWorkbookLink};
+
+    let xml = read_zip_string(archive, part_path)?;
+    let (directory, file_name) = part_path.rsplit_once('/')?;
+    let rels_path = format!("{directory}/_rels/{file_name}.rels");
+    let rels_xml = read_zip_string(archive, &rels_path);
+    let mut target = None;
+    if let Some(rels_xml) = rels_xml {
+        let mut reader = XmlReader::from_str(&rels_xml);
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "Relationship" => {
+                    let mut is_external_path = false;
+                    let mut candidate = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "Type" => {
+                                is_external_path = attr.normalized_value(XmlVersion::Implicit1_0)
+                                    .ok()?.ends_with("/externalLinkPath");
+                            }
+                            "Target" => {
+                                candidate = Some(attr.normalized_value(XmlVersion::Implicit1_0)
+                                    .ok()?.into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_external_path { target = candidate; }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+
+    let mut sheet_names = Vec::new();
+    let mut defined_names = Vec::new();
+    let mut in_defined_names = false;
+    let mut current_defined_name: Option<ExternalWorkbookDefinedName> = None;
+    let mut reader = XmlReader::from_str(&xml);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => match e.name().as_ref() {
+                "definedNames" => in_defined_names = true,
+                "definedName" if in_defined_names => {
+                    let mut name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            name = attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned();
+                        }
+                    }
+                    current_defined_name = Some(ExternalWorkbookDefinedName { name, formula: String::new() });
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.name().as_ref() {
+                "sheetName" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "val" {
+                            sheet_names.push(attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned());
+                        }
+                    }
+                }
+                "definedName" if in_defined_names => {
+                    let mut name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            name = attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned();
+                        }
+                    }
+                    defined_names.push(ExternalWorkbookDefinedName { name, formula: String::new() });
+                }
+                _ => {}
+            },
+            Event::Text(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    current.formula.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Event::CData(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    current.formula.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    let reference = format!("&{};", e.as_ref());
+                    if let Ok(decoded) = quick_xml::escape::unescape(&reference) {
+                        current.formula.push_str(&decoded);
+                    } else {
+                        current.formula.push_str(&reference);
+                    }
+                }
+            }
+            Event::End(e) => match e.name().as_ref() {
+                "definedName" => {
+                    if let Some(current) = current_defined_name.take() {
+                        defined_names.push(current);
+                    }
+                }
+                "definedNames" => in_defined_names = false,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Some(ExternalWorkbookLink { target, sheet_names, defined_names })
+}
+
 
 fn default_office_theme() -> Vec<[u8; 3]> {
     vec![
@@ -2502,6 +2617,106 @@ fn is_well_formed_xml(xml: &str) -> bool {
         }
     }
 }
+ 
+fn resolve_ooxml_relationship_target(rels_path: &str, target: &str) -> Option<String> {
+    let target = target.split(['?', '#']).next()?;
+    if target.is_empty() || target.starts_with("//") { return None; }
+    let base = if target.starts_with('/') {
+        String::new()
+    } else {
+        let rels_dir = rels_path.rsplit_once('/')?.0;
+        if let Some(prefix) = rels_dir.strip_suffix("/_rels") {
+            prefix.to_string()
+        } else if rels_dir == "_rels" {
+            String::new()
+        } else {
+            return None;
+        }
+    };
+    let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
+    for part in target.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop()?; }
+            value if value.contains(':') => return None,
+            value => parts.push(value),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn verify_xlsx_package_integrity(path: &Path) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| format!("打开 XLSX 包失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("XLSX ZIP 中央目录损坏: {e}"))?;
+    let mut names = HashSet::new();
+    let mut xml_parts: HashMap<String, String> = HashMap::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        if !names.insert(name.clone()) { return Err(format!("XLSX ZIP 存在重复条目: {name}")); }
+        let is_xml = name == "[Content_Types].xml" || name.ends_with(".xml") || name.ends_with(".rels");
+        if is_xml {
+            if entry.size() > MAX_XML_BYTES { return Err(format!("XLSX XML 部件超过安全读取上限: {name}")); }
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut bytes).map_err(|e| format!("XLSX ZIP CRC/数据校验失败 [{name}]: {e}"))?;
+            let xml = String::from_utf8(bytes).map_err(|e| format!("XLSX XML 不是有效 UTF-8 [{name}]: {e}"))?;
+            if !is_well_formed_xml(&xml) { return Err(format!("XLSX XML 语法错误: {name}")); }
+            xml_parts.insert(name, xml);
+        } else {
+            std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| format!("XLSX ZIP CRC/数据校验失败 [{name}]: {e}"))?;
+        }
+    }
+    let content_types = xml_parts.get("[Content_Types].xml").ok_or_else(|| "XLSX 包缺少 [Content_Types].xml".to_string())?;
+    let mut overrides = Vec::new();
+    let mut reader = XmlReader::from_str(content_types);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == "Override" => {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == "PartName" {
+                        let value = attr.normalized_value(XmlVersion::Implicit1_0).map_err(|e| format!("解析内容类型 PartName 失败: {e}"))?;
+                        overrides.push(value.into_owned());
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 [Content_Types].xml 失败: {e}")),
+            _ => {}
+        }
+    }
+    for part in overrides {
+        let part = part.trim_start_matches('/');
+        if !names.contains(part) { return Err(format!("内容类型声明指向不存在的部件: {part}")); }
+    }
+    for (rels_path, xml) in xml_parts.iter().filter(|(name, _)| name.ends_with(".rels")) {
+        let mut reader = XmlReader::from_str(xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == "Relationship" => {
+                    let mut target = None;
+                    let mut external = false;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "Target" => target = Some(attr.normalized_value(XmlVersion::Implicit1_0).map_err(|e| format!("解析关系 Target 失败 [{rels_path}]: {e}"))?.into_owned()),
+                            "TargetMode" => external = attr.normalized_value(XmlVersion::Implicit1_0).map(|v| v.eq_ignore_ascii_case("External")).unwrap_or(false),
+                            _ => {}
+                        }
+                    }
+                    if !external {
+                        let target = target.ok_or_else(|| format!("关系缺少 Target 属性: {rels_path}"))?;
+                        let resolved = resolve_ooxml_relationship_target(rels_path, &target).ok_or_else(|| format!("关系目标路径无效 [{rels_path}]: {target}"))?;
+                        if !names.contains(&resolved) { return Err(format!("关系目标部件不存在 [{rels_path}]: {resolved}")); }
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => return Err(format!("解析关系文件失败 [{rels_path}]: {e}")),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 
 /// 获取 XML 中指定元素的原始字节范围；支持嵌套子元素和自闭合元素。
 fn xml_element_range(xml: &str, target: &[u8]) -> Result<Option<(usize, usize)>, ()> {
@@ -2796,6 +3011,26 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             if name.starts_with("xl/") && !supported_core_part {
                 workbook.risk_info.has_unsupported_parts = true;
             }
+    }
+
+
+    let external_link_parts: Vec<String> = archive.file_names()
+        .filter_map(|name| name.ok().map(|value| value.to_string()))
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("xl/externallinks/externallink")
+                && lower.ends_with(".xml")
+                && !lower.ends_with(".rels")
+        })
+        .collect();
+    for part in external_link_parts {
+        match parse_external_workbook_link(&mut archive, &part) {
+            Some(link) => workbook.risk_info.external_workbook_links.push(link),
+            None => {
+                workbook.risk_info.metadata_scan_incomplete = true;
+                workbook.risk_info.notes.push(format!("无法完整解析外部工作簿链接元数据: {part}"));
+            }
+        }
     }
 
     let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
@@ -3691,6 +3926,7 @@ pub fn save_workbook_xlsx_safe(
     // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
+    verify_xlsx_package_integrity(&tmp_path)?;
     verify_saved_xlsx(&tmp_path, wb, &written_names)?;
 
     // 3. 若目标已存在且需要备份，先生成 .bak 备份
@@ -4432,6 +4668,54 @@ mod tests {
 
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&target);
+    }
+
+
+    #[test]
+    fn xlsx_package_integrity_checks_relationship_targets_and_xml() {
+        let valid = temp_test_path("package_integrity_valid.xlsx");
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet().write_string(0, 0, "valid").unwrap();
+        workbook.save(&valid).unwrap();
+        verify_xlsx_package_integrity(&valid).unwrap();
+
+        let invalid = temp_test_path("package_integrity_broken_relationship.xlsx");
+        let file = File::create(&invalid).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("[Content_Types].xml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/></Types>"#).unwrap();
+        zip.start_file("_rels/.rels", SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="urn:test" Target="missing.xml"/></Relationships>"#).unwrap();
+        zip.finish().unwrap();
+        let error = verify_xlsx_package_integrity(&invalid).unwrap_err();
+        assert!(error.contains("关系目标部件不存在"), "{error}");
+
+        let _ = std::fs::remove_file(valid);
+        let _ = std::fs::remove_file(invalid);
+    }
+
+
+    #[test]
+    fn external_workbook_link_metadata_reads_target_sheets_and_names() {
+        let path = temp_test_path("external_link_metadata.xlsx");
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("xl/externalLinks/externalLink1.xml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><externalLink><externalBook><sheetNames><sheetName val="Summary"/><sheetName val="Rates"/></sheetNames><definedNames><definedName name="TaxRate">Rates!$B$2</definedName></definedNames></externalBook></externalLink>"#).unwrap();
+        zip.start_file("xl/externalLinks/_rels/externalLink1.xml.rels", SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:/Data/Source.xlsx" TargetMode="External"/></Relationships>"#).unwrap();
+        zip.finish().unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let link = parse_external_workbook_link(&mut archive, "xl/externalLinks/externalLink1.xml").unwrap();
+        assert_eq!(link.target.as_deref(), Some("file:///C:/Data/Source.xlsx"));
+        assert_eq!(link.sheet_names, vec!["Summary", "Rates"]);
+        assert_eq!(link.defined_names.len(), 1);
+        assert_eq!(link.defined_names[0].name, "TaxRate");
+        assert_eq!(link.defined_names[0].formula, "Rates!$B$2");
+
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
