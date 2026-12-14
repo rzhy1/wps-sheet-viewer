@@ -1,4 +1,4 @@
-use crate::model::{CellKind, NumFormatMode, RibbonTab};
+use crate::model::{CellKind, HAlign, NumFormatMode, RibbonTab, VAlign};
 use crate::theme::{
     col_to_excel_name, format_with_commas, parse_excel_coord, WPS_GREEN, WPS_GREEN_DARK,
     WPS_GRID_LINE, WPS_TAB_BAR_BG, WPS_TEXT, WPS_TEXT_MUTED, WPS_TOP_BG,
@@ -123,8 +123,25 @@ impl ViewerApp {
                 .show(ui, |ui| {
                     let has_wb = self.workbook.is_some();
                     let active_col = self.focus_cell().map(|(_, c)| c).unwrap_or(0);
+                    let active_style = self.workbook.as_ref().and_then(|wb| {
+                        let (row, col) = self.focus_cell()?;
+                        let sheet = wb.sheets.get(self.active_sheet)?;
+                        let cell = sheet.rows.get(row)?.get(col)?;
+                        Some(sheet.style_of(cell.style_idx).clone())
+                    });
+                    let active_bold = active_style.as_ref().is_some_and(|style| style.bold);
+                    let active_italic = active_style.as_ref().is_some_and(|style| style.italic);
+                    let active_wrap = active_style.as_ref().is_some_and(|style| style.wrap_text);
+                    let active_h_align = active_style.as_ref().map(|style| style.h_align).unwrap_or_default();
+                    let active_v_align = active_style.as_ref().map(|style| style.v_align).unwrap_or_default();
                     let mut picked_font_color = None;
                     let mut picked_bg_color = None;
+                    let mut picked_bold = None;
+                    let mut picked_italic = None;
+                    let mut picked_wrap = None;
+                    let mut picked_h_align = None;
+                    let mut picked_v_align = None;
+                    let mut picked_border_mode = None;
 
                     ui.horizontal(|ui| match self.ribbon_tab {
                         RibbonTab::File => {
@@ -248,7 +265,11 @@ impl ViewerApp {
                             }
 
                             ui.separator();
-                            let mut font_color = egui::Color32::BLACK;
+                            let mut font_color = active_style
+                                .as_ref()
+                                .and_then(|style| style.font_color)
+                                .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                                .unwrap_or(egui::Color32::BLACK);
                             ui.add_enabled_ui(has_wb, |ui| {
                                 ui.menu_button("A 字体颜色", |ui| {
                                     if ui.color_edit_button_srgba(&mut font_color).changed() {
@@ -256,11 +277,69 @@ impl ViewerApp {
                                     }
                                 });
                             });
-                            let mut fill_color = egui::Color32::from_rgb(255, 242, 204);
+                            let mut fill_color = active_style
+                                .as_ref()
+                                .and_then(|style| style.bg_color)
+                                .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
+                                .unwrap_or(egui::Color32::from_rgb(255, 242, 204));
                             ui.add_enabled_ui(has_wb, |ui| {
                                 ui.menu_button("▰ 填充颜色", |ui| {
                                     if ui.color_edit_button_srgba(&mut fill_color).changed() {
                                         picked_bg_color = Some([fill_color.r(), fill_color.g(), fill_color.b()]);
+                                    }
+                                });
+                            });
+                            if ui.add_enabled(
+                                has_wb,
+                                egui::Button::new(egui::RichText::new("B").strong()).selected(active_bold),
+                            ).clicked() {
+                                picked_bold = Some(!active_bold);
+                            }
+                            if ui.add_enabled(
+                                has_wb,
+                                egui::Button::new(egui::RichText::new("I").italics()).selected(active_italic),
+                            ).clicked() {
+                                picked_italic = Some(!active_italic);
+                            }
+                            if ui.add_enabled(has_wb, egui::Button::new("自动换行").selected(active_wrap)).clicked() {
+                                picked_wrap = Some(!active_wrap);
+                            }
+                            ui.add_enabled_ui(has_wb, |ui| {
+                                ui.menu_button("对齐", |ui| {
+                                    for (label, align) in [
+                                        ("左对齐", HAlign::Left),
+                                        ("居中", HAlign::Center),
+                                        ("右对齐", HAlign::Right),
+                                        ("常规", HAlign::General),
+                                    ] {
+                                        if ui.selectable_label(active_h_align == align, label).clicked() {
+                                            picked_h_align = Some(align);
+                                            ui.close();
+                                        }
+                                    }
+                                    ui.separator();
+                                    for (label, align) in [
+                                        ("顶端对齐", VAlign::Top),
+                                        ("垂直居中", VAlign::Center),
+                                        ("底端对齐", VAlign::Bottom),
+                                    ] {
+                                        if ui.selectable_label(active_v_align == align, label).clicked() {
+                                            picked_v_align = Some(align);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.menu_button("边框", |ui| {
+                                    for (label, mode) in [
+                                        ("外边框", 0u8),
+                                        ("所有边框", 1u8),
+                                        ("底部边框", 2u8),
+                                        ("清除边框", 3u8),
+                                    ] {
+                                        if ui.button(label).clicked() {
+                                            picked_border_mode = Some(mode);
+                                            ui.close();
+                                        }
                                     }
                                 });
                             });
@@ -438,6 +517,23 @@ impl ViewerApp {
                     });
                     if picked_font_color.is_some() || picked_bg_color.is_some() {
                         self.apply_selection_colors(picked_font_color, picked_bg_color);
+                    }
+                    if picked_bold.is_some()
+                        || picked_italic.is_some()
+                        || picked_wrap.is_some()
+                        || picked_h_align.is_some()
+                        || picked_v_align.is_some()
+                    {
+                        self.apply_selection_format(
+                            picked_bold,
+                            picked_italic,
+                            picked_wrap,
+                            picked_h_align,
+                            picked_v_align,
+                        );
+                    }
+                    if let Some(mode) = picked_border_mode {
+                        self.apply_selection_border_mode(mode);
                     }
                 });
         }
