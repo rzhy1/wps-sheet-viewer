@@ -1750,12 +1750,12 @@ fn parse_external_workbook_link(
             },
             Event::Text(e) => {
                 if let Some(current) = current_defined_name.as_mut() {
-                    current.formula.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    current.formula.push_str(e.as_ref());
                 }
             }
             Event::CData(e) => {
                 if let Some(current) = current_defined_name.as_mut() {
-                    current.formula.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    current.formula.push_str(e.as_ref());
                 }
             }
             Event::GeneralRef(e) => {
