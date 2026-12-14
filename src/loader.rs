@@ -5048,6 +5048,61 @@ mod tests {
     }
 
     #[test]
+    fn external_workbook_link_raw_parts_survive_safe_xlsx_export() {
+        let path = temp_test_path("external_link_raw_roundtrip.xlsx");
+        let mut generated = Workbook::new();
+        generated.add_worksheet().write_string(0, 0, "value").unwrap();
+        generated.save(&path).unwrap();
+
+        let raw_xml = br#"<?xml version="1.0"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalBook r:id="rId1"><sheetNames><sheetName val="Summary"/></sheetNames><definedNames><definedName name="TaxRate">Summary!$B$2</definedName></definedNames></externalBook></externalLink>"#.to_vec();
+        let raw_rels = br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:/Data/Source.xlsx" TargetMode="External"/></Relationships>"#.to_vec();
+        let link = ExternalWorkbookLink {
+            supbook_index: None,
+            target: Some("file:///C:/Data/Source.xlsx".to_string()),
+            sheet_names: vec!["Summary".to_string()],
+            defined_names: vec![crate::model::ExternalWorkbookDefinedName {
+                name: "TaxRate".to_string(),
+                formula: "Summary!$B$2".to_string(),
+            }],
+            ooxml_part_path: Some("xl/externalLinks/externalLink1.xml".to_string()),
+            ooxml_xml: Some(raw_xml.clone()),
+            ooxml_rels_xml: Some(raw_rels.clone()),
+        };
+
+        restore_external_workbook_links(&path, &[link]).unwrap();
+        verify_xlsx_package_integrity(&path).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut exported_xml = Vec::new();
+        archive.by_name("xl/externalLinks/externalLink1.xml").unwrap().read_to_end(&mut exported_xml).unwrap();
+        assert_eq!(exported_xml, raw_xml);
+        let mut exported_rels = Vec::new();
+        archive.by_name("xl/externalLinks/_rels/externalLink1.xml.rels").unwrap().read_to_end(&mut exported_rels).unwrap();
+        assert_eq!(exported_rels, raw_rels);
+
+        let mut workbook_xml = String::new();
+        archive.by_name("xl/workbook.xml").unwrap().read_to_string(&mut workbook_xml).unwrap();
+        assert!(workbook_xml.contains("<externalReferences><externalReference r:id=\"rIdWpsExternal1\"/></externalReferences>"));
+        let mut workbook_rels = String::new();
+        archive.by_name("xl/_rels/workbook.xml.rels").unwrap().read_to_string(&mut workbook_rels).unwrap();
+        assert!(workbook_rels.contains("relationships/externalLink"));
+        assert!(workbook_rels.contains("Target=\"externalLinks/externalLink1.xml\""));
+        let mut content_types = String::new();
+        archive.by_name("[Content_Types].xml").unwrap().read_to_string(&mut content_types).unwrap();
+        assert!(content_types.contains("/xl/externalLinks/externalLink1.xml"));
+        drop(archive);
+
+        let reopened = load_spreadsheet(&path).unwrap();
+        assert!(reopened.risk_info.external_workbook_links.iter().any(|item| {
+            item.target.as_deref() == Some("file:///C:/Data/Source.xlsx")
+                && item.sheet_names == vec!["Summary".to_string()]
+                && item.ooxml_xml.as_deref() == Some(raw_xml.as_slice())
+        }));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn external_workbook_link_without_relationship_is_rejected() {
         let path = temp_test_path("external_link_missing_relationship.xlsx");
         let file = File::create(&path).unwrap();
