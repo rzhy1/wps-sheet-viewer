@@ -47,6 +47,7 @@ struct BiffStyleData {
     row_heights_by_sheet: HashMap<String, HashMap<usize, f32>>,
     col_widths_by_sheet: HashMap<String, HashMap<usize, f32>>,
     hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
+    hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
     defined_name_scopes: Vec<(Option<usize>, bool)>,
 }
 
@@ -342,6 +343,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut row_heights_by_sheet = HashMap::new();
     let mut col_widths_by_sheet = HashMap::new();
     let mut hidden_cols_by_sheet = HashMap::new();
+    let mut hidden_rows_by_sheet = HashMap::new();
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
@@ -350,6 +352,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut row_heights = HashMap::new();
         let mut col_widths = HashMap::new();
         let mut hidden_cols = HashSet::new();
+        let mut hidden_rows = HashSet::new();
         let mut sheet_pos = sheet_offset;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
@@ -362,9 +365,13 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 0x0208 if payload.len() >= 16 => {
                     let row = biff_u16(payload, 0)? as usize;
                     let height_twips = biff_u16(payload, 6)?;
+                    let flags = biff_u16(payload, 12)?;
                     if height_twips > 0 {
                         // BIFF 行高使用 twips（1/20 磅）；界面尺寸按像素保存。
                         row_heights.insert(row, height_twips as f32 / 20.0 * (4.0 / 3.0));
+                    }
+                    if height_twips == 0 || flags & 0x0020 != 0 {
+                        hidden_rows.insert(row);
                     }
                 }
                 0x007D if payload.len() >= 12 => {
@@ -424,7 +431,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         cells_by_sheet.insert(sheet_name.clone(), cells);
         row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
         col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
-        hidden_cols_by_sheet.insert(sheet_name, hidden_cols);
+        hidden_cols_by_sheet.insert(sheet_name.clone(), hidden_cols);
+        hidden_rows_by_sheet.insert(sheet_name, hidden_rows);
     }
 
     Some(BiffStyleData {
@@ -434,6 +442,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         row_heights_by_sheet,
         col_widths_by_sheet,
         hidden_cols_by_sheet,
+        hidden_rows_by_sheet,
         defined_name_scopes,
     })
 }
@@ -485,11 +494,6 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
 
     let mut matched_sheet = false;
     for sheet in &mut workbook.sheets {
-        let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
-            continue;
-        };
-        matched_sheet = true;
-        sheet.styles = parsed.styles.clone();
         if let Some(widths) = parsed.col_widths_by_sheet.get(&sheet.name) {
             sheet.col_widths_hint = widths.clone();
         }
@@ -499,6 +503,14 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         if let Some(hidden_cols) = parsed.hidden_cols_by_sheet.get(&sheet.name) {
             sheet.hidden_cols_hint = hidden_cols.clone();
         }
+        if let Some(hidden_rows) = parsed.hidden_rows_by_sheet.get(&sheet.name) {
+            sheet.hidden_rows_hint = hidden_rows.clone();
+        }
+        let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
+            continue;
+        };
+        matched_sheet = true;
+        sheet.styles = parsed.styles.clone();
         for (&(row, col), &xf_index) in cell_styles {
             let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
                 continue;
@@ -687,17 +699,34 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
 /// 清理 Calamine 对 BIFF 中失效外部引用的占位输出，确保写出的公式仍是合法 OOXML 公式。
 /// 例如 #REF!AW19 和 [PtgNameX] 都不是可安全写入的 Excel 公式文本。
 fn normalize_biff_formula(formula: &str) -> (String, bool) {
-    let mut normalized = formula.replace("[PtgNameX]", "#REF!");
-    let mut unresolved = normalized != formula;
-    if normalized.contains("Unrecognised formula") {
+    if formula.starts_with("=Unrecognised formula") || formula.starts_with("Unrecognised formula") {
         return ("=#REF!".to_string(), true);
     }
 
-    let bytes = normalized.as_bytes();
-    let mut out = Vec::with_capacity(normalized.len());
+    let bytes = formula.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
+    let mut in_string = false;
+    let mut unresolved = false;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"#REF!") {
+        if bytes[i] == b'"' {
+            out.push(bytes[i]);
+            if in_string && bytes.get(i + 1) == Some(&b'"') {
+                out.push(b'"');
+                i += 2;
+                continue;
+            }
+            in_string = !in_string;
+            i += 1;
+            continue;
+        }
+        if !in_string && bytes[i..].starts_with(b"[PtgNameX]") {
+            out.extend_from_slice(b"#REF!");
+            i += b"[PtgNameX]".len();
+            unresolved = true;
+            continue;
+        }
+        if !in_string && bytes[i..].starts_with(b"#REF!") {
             out.extend_from_slice(b"#REF!");
             i += 5;
             let mut j = i;
@@ -717,6 +746,7 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
                 j += 1;
             }
             if (1..=3).contains(&col_len) && j > row_start {
+                // XTI 指向不存在的工作表时，Calamine 会输出 #REF!A1；Excel 只接受 #REF!。
                 unresolved = true;
                 i = j;
             }
@@ -725,8 +755,7 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
         out.push(bytes[i]);
         i += 1;
     }
-    normalized = String::from_utf8(out).unwrap_or_else(|_| formula.to_string());
-    (normalized, unresolved)
+    (String::from_utf8(out).unwrap_or_else(|_| formula.to_string()), unresolved)
 }
 
 fn extract_from_reader<R, RS>(
@@ -3052,6 +3081,26 @@ mod tests {
 
     use super::*;
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn normalizes_unresolvable_biff_external_references() {
+        assert_eq!(
+            normalize_biff_formula("=#REF!AW19*0.45"),
+            ("=#REF!*0.45".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=A1+[PtgNameX]"),
+            ("=A1+#REF!".to_string(), true)
+        );
+        assert_eq!(
+            normalize_biff_formula("=IF(A1=\"#REF!A1\",B1,C1)"),
+            ("=IF(A1=\"#REF!A1\",B1,C1)".to_string(), false)
+        );
+        assert_eq!(
+            normalize_biff_formula("=#REF!"),
+            ("=#REF!".to_string(), false)
+        );
+    }
 
     fn temp_test_path(name: &str) -> PathBuf {
         let ts = std::time::SystemTime::now()
