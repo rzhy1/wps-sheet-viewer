@@ -577,6 +577,54 @@ impl ViewerApp {
         });
     }
 
+    /// 将字体色/填充色应用到当前矩形选区，并纳入撤销/重做。
+    pub fn apply_selection_colors(
+        &mut self,
+        font_color: Option<[u8; 3]>,
+        bg_color: Option<[u8; 3]>,
+    ) {
+        let Some(bounds) = self.selection_bounds() else { return };
+        let Some(before) = self.capture_sheet_snapshot(self.active_sheet) else { return };
+        let Some(wb) = self.workbook.as_mut() else { return };
+        let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
+        let (r0, c0, r1, c1) = bounds;
+        for r in r0..=r1.min(1_048_575) {
+            for c in c0..=c1.min(16_383) {
+                if sheet.rows.len() <= r {
+                    sheet.rows.resize_with(r + 1, Vec::new);
+                }
+                if sheet.rows[r].len() <= c {
+                    sheet.rows[r].resize_with(c + 1, CellValue::default);
+                }
+                let old_idx = sheet.rows[r][c].style_idx;
+                let mut style = sheet.style_of(old_idx).clone();
+                if let Some(color) = font_color {
+                    style.font_color = Some(color);
+                }
+                if let Some(color) = bg_color {
+                    style.bg_color = Some(color);
+                }
+                let style_idx = if let Some(idx) = sheet.styles.iter().position(|item| item == &style) {
+                    idx as u32
+                } else {
+                    sheet.styles.push(style);
+                    (sheet.styles.len() - 1) as u32
+                };
+                sheet.rows[r][c].style_idx = style_idx;
+            }
+        }
+        let after = self.capture_sheet_snapshot(self.active_sheet);
+        if let Some(after) = after {
+            self.push_undo(UndoAction::SheetState { before, after });
+            self.is_dirty = true;
+            self.status_toast = Some(format!(
+                "已将格式应用到 {} 行 × {} 列选区",
+                r1.saturating_sub(r0) + 1,
+                c1.saturating_sub(c0) + 1
+            ));
+        }
+    }
+
     fn push_undo(&mut self, action: UndoAction) {
         self.undo_stack.push(action);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
@@ -594,6 +642,7 @@ impl ViewerApp {
             rows: sheet.rows.clone(),
             formulas: sheet.formulas.clone(),
             merges: sheet.merges.clone(),
+            styles: sheet.styles.clone(),
             col_count: sheet.col_count,
             col_widths: layout.col_widths.clone(),
             row_heights: layout.row_heights.clone(),
@@ -607,6 +656,7 @@ impl ViewerApp {
                 sheet.rows = snap.rows;
                 sheet.formulas = snap.formulas;
                 sheet.merges = snap.merges;
+                sheet.styles = snap.styles;
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
