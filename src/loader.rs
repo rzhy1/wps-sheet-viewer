@@ -4190,15 +4190,19 @@ mod biff8_style_tests {
         append_record(&mut stream, 0x0017, &extern_sheet);
 
         // NAME：工作表级且隐藏的名称，localSheetId 在 BIFF 中从 1 开始。
-        let mut defined_name = vec![0; 19];
+        let mut defined_name = vec![0; 27];
         defined_name[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // hidden + built-in
         defined_name[3] = 1; // one-character built-in name code
-        defined_name[4..6].copy_from_slice(&3u16.to_le_bytes()); // PtgInt formula length
+        defined_name[4..6].copy_from_slice(&11u16.to_le_bytes()); // PtgArea3d formula length
         defined_name[8..10].copy_from_slice(&1u16.to_le_bytes()); // local sheet 0
         defined_name[14] = 0; // compressed string
         defined_name[15] = 0x0D; // _FilterDatabase
-        defined_name[16] = 0x1E;
-        defined_name[17..19].copy_from_slice(&1u16.to_le_bytes());
+        defined_name[16] = 0x3B; // PtgArea3d
+        defined_name[17..19].copy_from_slice(&0u16.to_le_bytes()); // internal XTI
+        defined_name[19..21].copy_from_slice(&2u16.to_le_bytes()); // first row
+        defined_name[21..23].copy_from_slice(&10u16.to_le_bytes()); // last row
+        defined_name[23..25].copy_from_slice(&0u16.to_le_bytes()); // first column
+        defined_name[25..27].copy_from_slice(&3u16.to_le_bytes()); // last column
         append_record(&mut stream, 0x0018, &defined_name);
 
         let mut boundsheet = vec![0; 8];
@@ -4304,6 +4308,10 @@ mod biff8_style_tests {
         assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
         assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
         assert_eq!(parsed.freeze_panes_by_sheet.get("S"), Some(&(2, 1)));
+        assert_eq!(
+            parsed.auto_filter_ranges_by_sheet.get("S"),
+            Some(&AutoFilterRange { r0: 2, c0: 0, r1: 10, c1: 3 })
+        );
         assert_eq!(
             parsed.defined_name_scopes,
             vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
