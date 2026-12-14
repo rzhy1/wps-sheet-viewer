@@ -1377,7 +1377,10 @@ fn paint_quadrant(
                 }
             }
 
-            paint_cell_borders(&painter, m_rect, st);
+            // 合并区域的边框可能分散存储在各边缘单元格上，不能只取左上角样式。
+            paint_merged_cell_borders(
+                &painter, sheet, m.r0, m.c0, m.r1, m.c1, col_x, row_y, origin_x, origin_y,
+            );
         }
     }
 
@@ -1575,6 +1578,86 @@ fn draw_edge_line(painter: &egui::Painter, p1: egui::Pos2, p2: egui::Pos2, edge:
         _ => {
             painter.line_segment([p1, p2], stroke);
         }
+    }
+}
+
+fn paint_merged_cell_borders(
+    painter: &egui::Painter,
+    sheet: &SheetData,
+    r0: usize,
+    c0: usize,
+    r1: usize,
+    c1: usize,
+    col_x: &[f32],
+    row_y: &[f32],
+    origin_x: f32,
+    origin_y: f32,
+) {
+    // Excel/WPS 通常把合并区域的边框分配给边缘单元格，而不是集中在左上角。
+    // 按每一段边缘分别读取样式，避免边框颜色、线型或粗细丢失。
+    for c in c0..=c1 {
+        if c + 1 >= col_x.len() {
+            continue;
+        }
+        let x0 = origin_x + col_x[c];
+        let x1 = origin_x + col_x[c + 1];
+        let top_style = sheet
+            .rows
+            .get(r0)
+            .and_then(|row| row.get(c))
+            .map(|cell| sheet.style_of(cell.style_idx))
+            .unwrap_or(&sheet.styles[0]);
+        let top_y = origin_y + row_y[r0.min(row_y.len() - 1)];
+        draw_edge_line(painter, egui::pos2(x0, top_y), egui::pos2(x1, top_y), top_style.border_top);
+
+        let bottom_style = sheet
+            .rows
+            .get(r1)
+            .and_then(|row| row.get(c))
+            .map(|cell| sheet.style_of(cell.style_idx))
+            .unwrap_or(&sheet.styles[0]);
+        let bottom_y = origin_y + row_y[(r1 + 1).min(row_y.len() - 1)];
+        draw_edge_line(
+            painter,
+            egui::pos2(x0, bottom_y),
+            egui::pos2(x1, bottom_y),
+            bottom_style.border_bottom,
+        );
+    }
+
+    for r in r0..=r1 {
+        if r + 1 >= row_y.len() {
+            continue;
+        }
+        let y0 = origin_y + row_y[r];
+        let y1 = origin_y + row_y[r + 1];
+        let left_style = sheet
+            .rows
+            .get(r)
+            .and_then(|row| row.get(c0))
+            .map(|cell| sheet.style_of(cell.style_idx))
+            .unwrap_or(&sheet.styles[0]);
+        let left_x = origin_x + col_x[c0.min(col_x.len() - 1)];
+        draw_edge_line(
+            painter,
+            egui::pos2(left_x, y0),
+            egui::pos2(left_x, y1),
+            left_style.border_left,
+        );
+
+        let right_style = sheet
+            .rows
+            .get(r)
+            .and_then(|row| row.get(c1))
+            .map(|cell| sheet.style_of(cell.style_idx))
+            .unwrap_or(&sheet.styles[0]);
+        let right_x = origin_x + col_x[(c1 + 1).min(col_x.len() - 1)];
+        draw_edge_line(
+            painter,
+            egui::pos2(right_x, y0),
+            egui::pos2(right_x, y1),
+            right_style.border_right,
+        );
     }
 }
 
