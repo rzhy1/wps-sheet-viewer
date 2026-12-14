@@ -2,9 +2,9 @@ name: Rust CI
 
 on:
   pull_request:
-    branches: [main]
-  push:
     branches: [main, "fix/**"]
+  push:
+    branches: [main, "fix/**", "feat/**"]
 
 jobs:
   windows:
