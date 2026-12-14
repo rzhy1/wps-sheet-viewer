@@ -146,6 +146,10 @@ fn biff_builtin_num_format(index: u16) -> Option<String> {
         2 => "0.00",
         3 => "#,##0",
         4 => "#,##0.00",
+        5 => "$#,##0;($#,##0)",
+        6 => "$#,##0;[Red]($#,##0)",
+        7 => "$#,##0.00;($#,##0.00)",
+        8 => "$#,##0.00;[Red]($#,##0.00)",
         9 => "0%",
         10 => "0.00%",
         11 => "0.00E+00",
@@ -164,6 +168,10 @@ fn biff_builtin_num_format(index: u16) -> Option<String> {
         38 => "#,##0;[Red](#,##0)",
         39 => "#,##0.00;(#,##0.00)",
         40 => "#,##0.00;[Red](#,##0.00)",
+        41 => "#,##0;(#,##0);-",
+        42 => "$#,##0;($#,##0);-",
+        43 => "#,##0.00;(#,##0.00);-",
+        44 => "$#,##0.00;($#,##0.00);-",
         45 => "mm:ss",
         46 => "[h]:mm:ss",
         47 => "mm:ss.0",
@@ -888,7 +896,7 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
             workbook.risk_info.has_unsupported_parts = true;
             if styles_applied {
                 workbook.risk_info.notes.push(
-                    "已从 OLE2/BIFF 工作簿流解析并恢复单元格字体、颜色、填充、边框、对齐及数字格式；其他 BIFF 专有对象仍可能无法无损保留。"
+                    "已从 OLE2/BIFF 工作簿流解析并恢复单元格字体、颜色、填充、边框、对齐及常见数字格式；复杂图案填充以主色近似，其他 BIFF 专有对象仍可能无法无损保留。"
                         .to_string(),
                 );
             } else {
