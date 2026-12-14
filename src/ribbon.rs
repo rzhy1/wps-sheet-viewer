@@ -265,30 +265,53 @@ impl ViewerApp {
                             }
 
                             ui.separator();
-                            let mut font_color = active_style
-                                .as_ref()
-                                .and_then(|style| style.font_color)
-                                .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
-                                .unwrap_or(egui::Color32::BLACK);
+                            // 采用常用固定色板，避免原生颜色编辑器展开大量不常用颜色。
+                            const FONT_PALETTE: [(&str, egui::Color32); 8] = [
+                                ("黑色", egui::Color32::from_rgb(0, 0, 0)),
+                                ("深灰", egui::Color32::from_rgb(89, 89, 89)),
+                                ("红色", egui::Color32::from_rgb(255, 0, 0)),
+                                ("橙色", egui::Color32::from_rgb(237, 125, 49)),
+                                ("黄色", egui::Color32::from_rgb(255, 192, 0)),
+                                ("绿色", egui::Color32::from_rgb(0, 176, 80)),
+                                ("蓝色", egui::Color32::from_rgb(0, 112, 192)),
+                                ("紫色", egui::Color32::from_rgb(112, 48, 160)),
+                            ];
+                            const FILL_PALETTE: [(&str, egui::Color32); 8] = [
+                                ("白色", egui::Color32::from_rgb(255, 255, 255)),
+                                ("浅灰", egui::Color32::from_rgb(242, 242, 242)),
+                                ("浅红", egui::Color32::from_rgb(255, 199, 206)),
+                                ("浅橙", egui::Color32::from_rgb(252, 228, 214)),
+                                ("浅黄", egui::Color32::from_rgb(255, 242, 204)),
+                                ("浅绿", egui::Color32::from_rgb(226, 239, 218)),
+                                ("浅蓝", egui::Color32::from_rgb(221, 235, 247)),
+                                ("浅紫", egui::Color32::from_rgb(234, 209, 220)),
+                            ];
                             ui.add_enabled_ui(has_wb, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("A 字体颜色");
-                                    if ui.color_edit_button_srgba(&mut font_color).changed() {
-                                        picked_font_color = Some([font_color.r(), font_color.g(), font_color.b()]);
-                                    }
+                                ui.menu_button("A 字体颜色", |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, color) in FONT_PALETTE {
+                                            let response = ui
+                                                .add_sized(egui::vec2(22.0, 22.0), egui::Button::new(" ").fill(color))
+                                                .on_hover_text(label);
+                                            if response.clicked() {
+                                                picked_font_color = Some([color.r(), color.g(), color.b()]);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 });
-                            });
-                            let mut fill_color = active_style
-                                .as_ref()
-                                .and_then(|style| style.bg_color)
-                                .map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))
-                                .unwrap_or(egui::Color32::from_rgb(255, 242, 204));
-                            ui.add_enabled_ui(has_wb, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("▰ 填充颜色");
-                                    if ui.color_edit_button_srgba(&mut fill_color).changed() {
-                                        picked_bg_color = Some([fill_color.r(), fill_color.g(), fill_color.b()]);
-                                    }
+                                ui.menu_button("▰ 填充颜色", |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, color) in FILL_PALETTE {
+                                            let response = ui
+                                                .add_sized(egui::vec2(22.0, 22.0), egui::Button::new(" ").fill(color))
+                                                .on_hover_text(label);
+                                            if response.clicked() {
+                                                picked_bg_color = Some([color.r(), color.g(), color.b()]);
+                                                ui.close();
+                                            }
+                                        }
+                                    });
                                 });
                             });
                             if ui.add_enabled(
