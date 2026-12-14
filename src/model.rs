@@ -46,6 +46,19 @@ pub struct DefinedName {
     pub hidden: bool,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ExternalWorkbookDefinedName {
+    pub name: String,
+    pub formula: String,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ExternalWorkbookLink {
+    pub target: Option<String>,
+    pub sheet_names: Vec<String>,
+    pub defined_names: Vec<ExternalWorkbookDefinedName>,
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct WorkbookRiskInfo {
     pub has_macros: bool,
@@ -56,6 +69,8 @@ pub struct WorkbookRiskInfo {
     pub has_conditional_formatting: bool,
     pub has_data_validations: bool,
     pub has_external_links: bool,
+    /// 已解析的外部工作簿链接元数据；写入器尚未完成原始部件回写，风险提示继续保留。
+    pub external_workbook_links: Vec<ExternalWorkbookLink>,
     /// 元数据扫描不完整时必须禁止覆盖原文件，避免把未知扩展内容当成不存在。
     pub metadata_scan_incomplete: bool,
     /// 当前模型/写入器无法保留的 OOXML 扩展部件或工作表功能。
