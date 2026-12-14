@@ -1068,6 +1068,34 @@ mod ref_error_tests {
     }
 
     #[test]
+    fn incremental_recalculation_tracks_cross_sheet_range_dependencies() {
+        use super::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
+
+        let mut workbook = WorkbookData::default();
+        let summary = add_sheet(&mut workbook, "Summary");
+        let data = add_sheet(&mut workbook, "Data Sheet");
+        set_value(&mut workbook.sheets[data], 0, 0, "1");
+        set_value(&mut workbook.sheets[data], 0, 1, "2");
+        set_value(&mut workbook.sheets[data], 1, 0, "3");
+        set_value(&mut workbook.sheets[data], 1, 1, "4");
+        set_formula(
+            &mut workbook.sheets[summary],
+            0,
+            0,
+            "=SUM('Data Sheet'!A1:B2)",
+        );
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "10");
+
+        set_value(&mut workbook.sheets[data], 1, 1, "9");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, data, 1, 1);
+
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "15");
+    }
+
+    #[test]
     fn ref_error_is_evaluated_as_excel_error_value() {
         let mut workbook = WorkbookData::default();
         let idx = add_sheet(&mut workbook, "Sheet1");
