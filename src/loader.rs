@@ -49,7 +49,27 @@ struct BiffStyleData {
     hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
     hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
     row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
-    defined_name_scopes: Vec<(Option<usize>, bool)>,
+    defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
+}
+
+fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
+    match code {
+        0x00 => Some("Consolidate_Area"),
+        0x01 => Some("Auto_Open"),
+        0x02 => Some("Auto_Close"),
+        0x03 => Some("Extract"),
+        0x04 => Some("Database"),
+        0x05 => Some("Criteria"),
+        0x06 => Some("Print_Area"),
+        0x07 => Some("Print_Titles"),
+        0x08 => Some("Recorder"),
+        0x09 => Some("Data_Form"),
+        0x0A => Some("Auto_Activate"),
+        0x0B => Some("Auto_Deactivate"),
+        0x0C => Some("Sheet_Title"),
+        0x0D => Some("_FilterDatabase"),
+        _ => None,
+    }
 }
 
 fn biff_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -252,10 +272,16 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             0x0018 if payload.len() >= 14 => {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
+                let builtin_name = if flags & 0x0020 != 0 && payload[3] == 1 && payload.len() >= 16 {
+                    biff_builtin_defined_name(payload[15]).map(str::to_string)
+                } else {
+                    None
+                };
                 defined_name_scopes.push((
                     (local_sheet > 0 && local_sheet < u16::MAX)
                         .then_some(local_sheet.saturating_sub(1) as usize),
                     flags & 0x0001 != 0,
+                    builtin_name,
                 ));
             }
             0x0085 if payload.len() >= 8 => {
@@ -483,18 +509,21 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
 
     // Calamine 已解析 NAME 记录的名称与公式；这里补回 BIFF 中的局部作用域和 hidden 标记。
     if parsed.defined_name_scopes.len() == workbook.risk_info.defined_names.len() {
-        for (defined_name, (local_sheet_id, hidden)) in workbook
+        for (defined_name, (local_sheet_id, hidden, builtin_name)) in workbook
             .risk_info
             .defined_names
             .iter_mut()
-            .zip(parsed.defined_name_scopes.iter().copied())
+            .zip(parsed.defined_name_scopes.iter())
         {
+            if let Some(name) = builtin_name {
+                defined_name.name = name.clone();
+            }
             let valid_scope = local_sheet_id.filter(|idx| *idx < workbook.sheets.len());
             if local_sheet_id.is_some() && valid_scope.is_none() {
                 workbook.risk_info.metadata_scan_incomplete = true;
             }
             defined_name.local_sheet_id = valid_scope;
-            defined_name.hidden = hidden;
+            defined_name.hidden = *hidden;
             if let Some(sheet_idx) = valid_scope {
                 if let Some(sheet) = workbook.sheets.get(sheet_idx) {
                     let prefix = format!("{}!", sheet.name);
@@ -3869,9 +3898,15 @@ mod biff8_style_tests {
         append_record(&mut stream, 0x00E0, &xf);
 
         // NAME：工作表级且隐藏的名称，localSheetId 在 BIFF 中从 1 开始。
-        let mut defined_name = vec![0; 14];
-        defined_name[0..2].copy_from_slice(&1u16.to_le_bytes());
-        defined_name[8..10].copy_from_slice(&1u16.to_le_bytes());
+        let mut defined_name = vec![0; 19];
+        defined_name[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // hidden + built-in
+        defined_name[3] = 1; // one-character built-in name code
+        defined_name[4..6].copy_from_slice(&3u16.to_le_bytes()); // PtgInt formula length
+        defined_name[8..10].copy_from_slice(&1u16.to_le_bytes()); // local sheet 0
+        defined_name[14] = 0; // compressed string
+        defined_name[15] = 0x0D; // _FilterDatabase
+        defined_name[16] = 0x1E;
+        defined_name[17..19].copy_from_slice(&1u16.to_le_bytes());
         append_record(&mut stream, 0x0018, &defined_name);
 
         let mut boundsheet = vec![0; 8];
@@ -4049,6 +4084,7 @@ mod biff8_style_tests {
             }],
         };
         assert!(apply_ole2_biff_styles(&path, &mut workbook));
+        assert_eq!(workbook.risk_info.defined_names[0].name, "_FilterDatabase");
         assert_eq!(workbook.risk_info.defined_names[0].local_sheet_id, Some(0));
         assert!(workbook.risk_info.defined_names[0].hidden);
         assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
