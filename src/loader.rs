@@ -4640,4 +4640,40 @@ mod biff8_style_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn restores_biff_names_when_calamine_returns_none() {
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_biff_names_{}.et",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let stream_data = synthetic_biff8_stream();
+            let mut compound = cfb::create(&path).unwrap();
+            let mut stream = compound.create_stream("/Workbook").unwrap();
+            stream.write_all(&stream_data).unwrap();
+        }
+        let mut workbook = WorkbookData {
+            file_name: "synthetic.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![SheetData {
+                name: "S".to_string(),
+                rows: vec![vec![CellValue::default()]],
+                col_count: 4,
+                ..Default::default()
+            }],
+        };
+        assert!(apply_ole2_biff_styles(&path, &mut workbook));
+        assert_eq!(workbook.risk_info.defined_names_count, 1);
+        assert_eq!(workbook.risk_info.defined_names.len(), 1);
+        let name = &workbook.risk_info.defined_names[0];
+        assert_eq!(name.name, "_FilterDatabase");
+        assert_eq!(name.formula, "'S'!$A$3:$D$11");
+        assert_eq!(name.local_sheet_id, Some(0));
+        assert!(name.hidden);
+        assert!(workbook.risk_info.notes.iter().any(|note| note.contains("恢复 1 个命名定义")));
+        let _ = std::fs::remove_file(&path);
+    }
+
 }
