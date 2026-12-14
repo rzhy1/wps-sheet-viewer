@@ -2030,7 +2030,8 @@ mod large_selection_stats_regression_tests {
     #[test]
     fn large_sparse_full_sheet_selection_skips_expensive_stats_scan() {
         let mut sheet = SheetData::default();
-        sheet.rows = vec![Vec::new(); 150_001];
+        // 选区本身模拟整个工作表；数据只需保留一行即可验证统计保护先于逐行扫描执行。
+        sheet.rows = vec![Vec::new()];
         sheet.col_count = 16_384;
         let mut app = ViewerApp::new(false);
         app.workbook = Some(WorkbookData {
