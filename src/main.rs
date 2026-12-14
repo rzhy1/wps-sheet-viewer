@@ -11,8 +11,9 @@ use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph,
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
-    CellKind, CellValue, FilterModalState, RibbonTab, SelectionStats, SheetData, SheetLayoutState,
-    SheetSnapshot, SourceFormat, UndoAction, WorkbookData, WorkbookRiskInfo,
+    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, RibbonTab,
+    SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
+    WorkbookData, WorkbookRiskInfo,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -578,22 +579,21 @@ impl ViewerApp {
     }
 
     /// 将字体色/填充色应用到当前矩形选区，并纳入撤销/重做。
-    pub fn apply_selection_colors(
-        &mut self,
-        font_color: Option<[u8; 3]>,
-        bg_color: Option<[u8; 3]>,
-    ) {
+    fn apply_selection_style_update<F>(&mut self, mut update: F, label: &str)
+    where
+        F: FnMut(&mut CellStyle, usize, usize, (usize, usize, usize, usize)),
+    {
         let Some(bounds) = self.selection_bounds() else { return };
         let Some(before) = self.capture_sheet_snapshot(self.active_sheet) else { return };
-        let Some(wb) = self.workbook.as_mut() else { return };
-        let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
         let (r0, c0, r1, c1) = bounds;
         let cell_count = (r1.saturating_sub(r0) + 1)
             .saturating_mul(c1.saturating_sub(c0) + 1);
         if cell_count > 250_000 {
-            self.status_toast = Some("当前选区超过 25 万个单元格，请缩小选区后再设置颜色".to_string());
+            self.status_toast = Some("当前选区超过 25 万个单元格，请缩小选区后再设置格式".to_string());
             return;
         }
+        let Some(wb) = self.workbook.as_mut() else { return };
+        let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
         for r in r0..=r1.min(1_048_575) {
             for c in c0..=c1.min(16_383) {
                 if sheet.rows.len() <= r {
@@ -604,12 +604,7 @@ impl ViewerApp {
                 }
                 let old_idx = sheet.rows[r][c].style_idx;
                 let mut style = sheet.style_of(old_idx).clone();
-                if let Some(color) = font_color {
-                    style.font_color = Some(color);
-                }
-                if let Some(color) = bg_color {
-                    style.bg_color = Some(color);
-                }
+                update(&mut style, r, c, bounds);
                 let style_idx = if let Some(idx) = sheet.styles.iter().position(|item| item == &style) {
                     idx as u32
                 } else {
@@ -624,11 +619,93 @@ impl ViewerApp {
             self.push_undo(UndoAction::SheetState { before, after });
             self.is_dirty = true;
             self.status_toast = Some(format!(
-                "已将格式应用到 {} 行 × {} 列选区",
+                "已将{}应用到 {} 行 × {} 列选区",
+                label,
                 r1.saturating_sub(r0) + 1,
                 c1.saturating_sub(c0) + 1
             ));
         }
+    }
+
+    pub fn apply_selection_colors(
+        &mut self,
+        font_color: Option<[u8; 3]>,
+        bg_color: Option<[u8; 3]>,
+    ) {
+        self.apply_selection_style_update(
+            |style, _, _, _| {
+                if let Some(color) = font_color {
+                    style.font_color = Some(color);
+                }
+                if let Some(color) = bg_color {
+                    style.bg_color = Some(color);
+                }
+            },
+            "颜色",
+        );
+    }
+
+    pub fn apply_selection_format(
+        &mut self,
+        bold: Option<bool>,
+        italic: Option<bool>,
+        wrap_text: Option<bool>,
+        h_align: Option<HAlign>,
+        v_align: Option<VAlign>,
+    ) {
+        self.apply_selection_style_update(
+            |style, _, _, _| {
+                if let Some(value) = bold {
+                    style.bold = value;
+                }
+                if let Some(value) = italic {
+                    style.italic = value;
+                }
+                if let Some(value) = wrap_text {
+                    style.wrap_text = value;
+                }
+                if let Some(value) = h_align {
+                    style.h_align = value;
+                }
+                if let Some(value) = v_align {
+                    style.v_align = value;
+                }
+            },
+            "格式",
+        );
+    }
+
+    pub fn apply_selection_border_mode(&mut self, mode: u8) {
+        self.apply_selection_style_update(
+            |style, row, col, (r0, c0, r1, c1)| {
+                let edge = BorderEdge {
+                    style: BorderStyle::Thin,
+                    color: Some([0, 0, 0]),
+                };
+                match mode {
+                    0 => {
+                        if row == r0 { style.border_top = edge; }
+                        if row == r1 { style.border_bottom = edge; }
+                        if col == c0 { style.border_left = edge; }
+                        if col == c1 { style.border_right = edge; }
+                    }
+                    1 => {
+                        style.border_top = edge;
+                        style.border_bottom = edge;
+                        style.border_left = edge;
+                        style.border_right = edge;
+                    }
+                    2 => style.border_bottom = edge,
+                    _ => {
+                        style.border_top = BorderEdge::default();
+                        style.border_bottom = BorderEdge::default();
+                        style.border_left = BorderEdge::default();
+                        style.border_right = BorderEdge::default();
+                    }
+                }
+            },
+            "边框",
+        );
     }
 
     fn push_undo(&mut self, action: UndoAction) {
