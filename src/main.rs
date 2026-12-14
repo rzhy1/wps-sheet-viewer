@@ -26,6 +26,39 @@ use theme::{
 
 const MAX_UNDO_STEPS: usize = 40;
 
+fn same_output_path(source: &Path, target: &Path) -> bool {
+    let source_path = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+    let target_path = target.canonicalize().unwrap_or_else(|_| {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+        parent.join(target.file_name().unwrap_or_default())
+    });
+    #[cfg(windows)]
+    {
+        source_path.to_string_lossy().eq_ignore_ascii_case(&target_path.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        source_path == target_path
+    }
+}
+
+fn validate_xlsx_save_path(
+    source_path: Option<&Path>,
+    source_format: SourceFormat,
+    target: &Path,
+) -> Result<(), String> {
+    if !target.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")) {
+        return Err("导出文件必须使用 .xlsx 扩展名；原始 .et/.ett 文件不会被覆盖。".to_string());
+    }
+    if source_format != SourceFormat::Xlsx
+        && source_path.is_some_and(|source| same_output_path(source, target))
+    {
+        return Err("安全保护：禁止将 .xlsx 导出到原始工作簿路径。请另选一个 .xlsx 文件名，原始 .et/.ett 文件保持不变。".to_string());
+    }
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
@@ -366,6 +399,17 @@ impl ViewerApp {
     }
 
     pub fn execute_save_xlsx(&mut self, path: &Path, backup_first: bool) {
+        let Some(current) = self.workbook.as_ref() else {
+            return;
+        };
+        if let Err(error) = validate_xlsx_save_path(
+            self.current_path.as_deref(),
+            current.source_format,
+            path,
+        ) {
+            self.error_msg = Some(error);
+            return;
+        }
         let Some(wb) = &mut self.workbook else {
             return;
         };
@@ -1894,6 +1938,26 @@ impl eframe::App for ViewerApp {
 mod selection_format_tests {
     use super::*;
     use crate::model::{BorderStyle, CellStyle, HAlign, VAlign, WorkbookRiskInfo};
+
+    #[test]
+    fn et_save_as_rejects_original_path_and_non_xlsx_extension() {
+        let source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.et");
+        let same_path = validate_xlsx_save_path(Some(&source), SourceFormat::EtOle2, &source)
+            .expect_err("must reject overwriting the original ET file");
+        assert!(same_path.contains("禁止"));
+
+        let wrong_extension = std::env::temp_dir().join("wps_sheet_viewer_safety_target.et");
+        let extension_error = validate_xlsx_save_path(
+            Some(&source),
+            SourceFormat::EtOle2,
+            &wrong_extension,
+        )
+        .expect_err("must reject non-XLSX output");
+        assert!(extension_error.contains(".xlsx"));
+
+        let valid_target = std::env::temp_dir().join("wps_sheet_viewer_safety_target.xlsx");
+        assert!(validate_xlsx_save_path(Some(&source), SourceFormat::EtOle2, &valid_target).is_ok());
+    }
 
     #[test]
     fn applying_colors_formats_every_selected_cell_and_undo_restores_styles() {
