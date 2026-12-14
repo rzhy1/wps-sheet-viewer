@@ -249,7 +249,6 @@ pub struct MergeRange {
     pub c1: usize,
 }
 
-#[derive(Clone)]
 /// XLSX 自动筛选范围（含表头行，坐标为从 0 开始）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoFilterRange {
@@ -259,6 +258,7 @@ pub struct AutoFilterRange {
     pub c1: usize,
 }
 
+#[derive(Clone)]
 pub struct SheetData {
     pub name: String,
     pub hidden: bool,
