@@ -26,13 +26,23 @@ use theme::{
 
 const MAX_UNDO_STEPS: usize = 40;
 
+fn normalized_output_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+    parent.join(path.file_name().unwrap_or_default())
+}
+
 fn same_output_path(source: &Path, target: &Path) -> bool {
-    let source_path = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
-    let target_path = target.canonicalize().unwrap_or_else(|_| {
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let parent = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
-        parent.join(target.file_name().unwrap_or_default())
-    });
+    // The exact same path must be rejected even when the file does not exist
+    // yet (or cannot be canonicalized).
+    if source == target {
+        return true;
+    }
+    let source_path = normalized_output_path(source);
+    let target_path = normalized_output_path(target);
     #[cfg(windows)]
     {
         source_path.to_string_lossy().eq_ignore_ascii_case(&target_path.to_string_lossy())
@@ -1941,10 +1951,19 @@ mod selection_format_tests {
 
     #[test]
     fn et_save_as_rejects_original_path_and_non_xlsx_extension() {
-        let source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.xlsx");
+        let source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.et");
         let same_path = validate_xlsx_save_path(Some(&source), SourceFormat::EtOle2, &source)
             .expect_err("must reject overwriting the original ET file");
         assert!(same_path.contains("禁止"));
+
+        let spoofed_xlsx_source = std::env::temp_dir().join("wps_sheet_viewer_safety_source.xlsx");
+        let same_xlsx_path = validate_xlsx_save_path(
+            Some(&spoofed_xlsx_source),
+            SourceFormat::EtOle2,
+            &spoofed_xlsx_source,
+        )
+        .expect_err("must reject writing an ET-origin workbook to its original path even if the extension is spoofed");
+        assert!(same_xlsx_path.contains("禁止"));
 
         let wrong_extension = std::env::temp_dir().join("wps_sheet_viewer_safety_target.et");
         let extension_error = validate_xlsx_save_path(
