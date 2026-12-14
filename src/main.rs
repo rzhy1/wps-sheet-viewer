@@ -588,6 +588,12 @@ impl ViewerApp {
         let Some(wb) = self.workbook.as_mut() else { return };
         let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
         let (r0, c0, r1, c1) = bounds;
+        let cell_count = (r1.saturating_sub(r0) + 1)
+            .saturating_mul(c1.saturating_sub(c0) + 1);
+        if cell_count > 250_000 {
+            self.status_toast = Some("当前选区超过 25 万个单元格，请缩小选区后再设置颜色".to_string());
+            return;
+        }
         for r in r0..=r1.min(1_048_575) {
             for c in c0..=c1.min(16_383) {
                 if sheet.rows.len() <= r {
