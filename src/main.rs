@@ -2094,3 +2094,46 @@ mod large_selection_stats_regression_tests {
         assert!(app.compute_selection_stats().is_none());
     }
 }
+
+
+#[cfg(test)]
+mod selection_number_format_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, NumFormatMode, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn number_format_changes_only_cells_inside_selection() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 1))).collect(),
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 5))).collect(),
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 9))).collect(),
+        ];
+        sheet.col_count = 4;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "selection-number-format.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 2));
+
+        app.apply_selection_number_format(NumFormatMode::TwoDecimals);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for r in 0..3 {
+            for c in 0..4 {
+                let expected = (r <= 1 && (1..=2).contains(&c)).then_some("#,##0.00");
+                assert_eq!(sheet.style_of(sheet.rows[r][c].style_idx).num_fmt.as_deref(), expected);
+            }
+        }
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows.iter().flatten().all(|cell| sheet.style_of(cell.style_idx).num_fmt.is_none()));
+    }
+}
