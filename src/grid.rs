@@ -1174,6 +1174,10 @@ fn draw_row_headers(
                     vr
                 };
                 *ctx_row = Some(real_r);
+                // 右键行号时同步选中整行，避免上下文菜单作用于旧焦点或旧选区。
+                *sel_anchor = Some((real_r, 0));
+                *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                *dragging_row_selection = false;
             }
         }
     }
@@ -1347,12 +1351,7 @@ fn paint_quadrant(
                 );
             } else if let Some(cell) = cell {
                 if !cell.text.is_empty() {
-                    let fmt = layout
-                        .col_formats
-                        .get(&c)
-                        .copied()
-                        .unwrap_or(NumFormatMode::Auto);
-                    let display_text = format_cell_display(cell, st, fmt);
+                    let display_text = format_cell_display(cell, st, NumFormatMode::Auto);
                     paint_styled_text(
                         &painter,
                         cell_rect,

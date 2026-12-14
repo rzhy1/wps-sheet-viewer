@@ -266,30 +266,22 @@ impl ViewerApp {
 
                             ui.separator();
                             // 采用常用固定色板，避免原生颜色编辑器展开大量不常用颜色。
-                            const FONT_PALETTE: [(&str, egui::Color32); 8] = [
-                                ("黑色", egui::Color32::from_rgb(0, 0, 0)),
-                                ("深灰", egui::Color32::from_rgb(89, 89, 89)),
+                            const COMMON_PALETTE: [(&str, egui::Color32); 10] = [
+                                ("深红", egui::Color32::from_rgb(156, 0, 6)),
                                 ("红色", egui::Color32::from_rgb(255, 0, 0)),
                                 ("橙色", egui::Color32::from_rgb(237, 125, 49)),
                                 ("黄色", egui::Color32::from_rgb(255, 192, 0)),
+                                ("浅绿", egui::Color32::from_rgb(169, 208, 142)),
                                 ("绿色", egui::Color32::from_rgb(0, 176, 80)),
+                                ("浅蓝", egui::Color32::from_rgb(155, 194, 230)),
                                 ("蓝色", egui::Color32::from_rgb(0, 112, 192)),
+                                ("深蓝", egui::Color32::from_rgb(31, 78, 121)),
                                 ("紫色", egui::Color32::from_rgb(112, 48, 160)),
-                            ];
-                            const FILL_PALETTE: [(&str, egui::Color32); 8] = [
-                                ("白色", egui::Color32::from_rgb(255, 255, 255)),
-                                ("浅灰", egui::Color32::from_rgb(242, 242, 242)),
-                                ("浅红", egui::Color32::from_rgb(255, 199, 206)),
-                                ("浅橙", egui::Color32::from_rgb(252, 228, 214)),
-                                ("浅黄", egui::Color32::from_rgb(255, 242, 204)),
-                                ("浅绿", egui::Color32::from_rgb(226, 239, 218)),
-                                ("浅蓝", egui::Color32::from_rgb(221, 235, 247)),
-                                ("浅紫", egui::Color32::from_rgb(234, 209, 220)),
                             ];
                             ui.add_enabled_ui(has_wb, |ui| {
                                 ui.menu_button("A 字体颜色", |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        for (label, color) in FONT_PALETTE {
+                                        for (label, color) in COMMON_PALETTE {
                                             let response = ui
                                                 .add_sized(egui::vec2(22.0, 22.0), egui::Button::new(" ").fill(color))
                                                 .on_hover_text(label);
@@ -302,7 +294,7 @@ impl ViewerApp {
                                 });
                                 ui.menu_button("▰ 填充颜色", |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        for (label, color) in FILL_PALETTE {
+                                        for (label, color) in COMMON_PALETTE {
                                             let response = ui
                                                 .add_sized(egui::vec2(22.0, 22.0), egui::Button::new(" ").fill(color))
                                                 .on_hover_text(label);
@@ -369,9 +361,15 @@ impl ViewerApp {
                                 });
                             });
                             let cur_fmt = self
-                                .sheet_layouts
-                                .get(self.active_sheet)
-                                .and_then(|l| l.col_formats.get(&active_col).copied())
+                                .focus_cell()
+                                .and_then(|(r, c)| self.workbook.as_ref()?.sheets.get(self.active_sheet)?.rows.get(r)?.get(c))
+                                .and_then(|cell| self.workbook.as_ref()?.sheets.get(self.active_sheet)?.style_of(cell.style_idx).num_fmt.as_deref())
+                                .map(|code| match code {
+                                    "#,##0.####" => NumFormatMode::Thousands,
+                                    "#,##0.00" => NumFormatMode::TwoDecimals,
+                                    "0.00%" => NumFormatMode::Percent,
+                                    _ => NumFormatMode::Auto,
+                                })
                                 .unwrap_or(NumFormatMode::Auto);
                             let mut set_fmt: Option<NumFormatMode> = None;
                             if ui
@@ -415,17 +413,7 @@ impl ViewerApp {
                                 set_fmt = Some(NumFormatMode::Percent);
                             }
                             if let Some(fmt) = set_fmt {
-                                let bounds = self.selection_bounds();
-                                if let Some(layout) = self.sheet_layouts.get_mut(self.active_sheet)
-                                {
-                                    let (c0, c1) = match bounds {
-                                        Some((_, a, _, b)) => (a, b),
-                                        None => (active_col, active_col),
-                                    };
-                                    for c in c0..=c1 {
-                                        layout.col_formats.insert(c, fmt);
-                                    }
-                                }
+                                self.apply_selection_number_format(fmt);
                             }
                         }
 

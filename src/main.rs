@@ -11,7 +11,7 @@ use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph,
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
-    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, RibbonTab,
+    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
     SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
     WorkbookData, WorkbookRiskInfo,
 };
@@ -654,6 +654,19 @@ impl ViewerApp {
         );
     }
 
+    pub fn apply_selection_number_format(&mut self, mode: NumFormatMode) {
+        let code = match mode {
+            NumFormatMode::Auto => None,
+            NumFormatMode::Thousands => Some("#,##0.####"),
+            NumFormatMode::TwoDecimals => Some("#,##0.00"),
+            NumFormatMode::Percent => Some("0.00%"),
+        };
+        self.apply_selection_style_update(
+            |style, _, _, _| style.num_fmt = code.map(str::to_string),
+            "数字格式",
+        );
+    }
+
     pub fn apply_selection_format(
         &mut self,
         bold: Option<bool>,
@@ -1031,7 +1044,9 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
+        // 插入后将焦点收敛到新行首格，避免保留整行选区的极大列坐标，
+        // 也让后续格式、公式栏和键盘操作明确落在新插入的行上。
+        self.select_single_cell(Some((insert_at, 0)), false);
         self.status_toast = Some(format!("已在第 {} 行上方插入空白行", insert_at + 1));
     }
 
@@ -1991,6 +2006,36 @@ mod row_insert_app_regression_tests {
     use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
 
     #[test]
+    fn inserting_after_full_row_selection_collapses_focus_to_new_row() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("one".to_string())],
+            vec![CellValue::infer_from_text("two".to_string())],
+        ];
+        sheet.col_count = 8;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "insert-selected-row.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((1, 0));
+        app.sel_focus = Some((1, 7));
+
+        app.insert_row(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 3);
+        assert!(sheet.rows[1].is_empty());
+        assert_eq!(app.selection_bounds(), Some((1, 0, 1, 0)));
+        assert_eq!(app.focus_cell(), Some((1, 0)));
+    }
+
+    #[test]
     fn inserting_from_blank_row_header_clamps_to_used_row_end() {
         let mut sheet = SheetData::default();
         sheet.rows = vec![
@@ -2047,5 +2092,48 @@ mod large_selection_stats_regression_tests {
         app.sel_focus = Some((150_000, 16_383));
 
         assert!(app.compute_selection_stats().is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod selection_number_format_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, NumFormatMode, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn number_format_changes_only_cells_inside_selection() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 1))).collect(),
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 5))).collect(),
+            (0..4).map(|c| CellValue::infer_from_text(format!("{}", c + 9))).collect(),
+        ];
+        sheet.col_count = 4;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "selection-number-format.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 2));
+
+        app.apply_selection_number_format(NumFormatMode::TwoDecimals);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for r in 0..3 {
+            for c in 0..4 {
+                let expected = (r <= 1 && (1..=2).contains(&c)).then_some("#,##0.00");
+                assert_eq!(sheet.style_of(sheet.rows[r][c].style_idx).num_fmt.as_deref(), expected);
+            }
+        }
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows.iter().flatten().all(|cell| sheet.style_of(cell.style_idx).num_fmt.is_none()));
     }
 }
