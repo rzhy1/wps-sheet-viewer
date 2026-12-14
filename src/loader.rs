@@ -4214,6 +4214,12 @@ mod biff8_style_tests {
 
         append_record(&mut stream, 0x0809, &[0; 16]);
 
+        let mut pane = vec![0; 10];
+        pane[0..2].copy_from_slice(&1u16.to_le_bytes()); // freeze one column
+        pane[2..4].copy_from_slice(&2u16.to_le_bytes()); // freeze two rows
+        pane[9] = 0; // frozen pane
+        append_record(&mut stream, 0x0041, &pane);
+
         let mut row_info = vec![0; 16];
         row_info[0..2].copy_from_slice(&2u16.to_le_bytes());
         row_info[2..4].copy_from_slice(&0u16.to_le_bytes()); // first column
@@ -4297,6 +4303,7 @@ mod biff8_style_tests {
         assert_eq!(parsed.col_widths_by_sheet["S"].get(&2), Some(&86.0));
         assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
         assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
+        assert_eq!(parsed.freeze_panes_by_sheet.get("S"), Some(&(2, 1)));
         assert_eq!(
             parsed.defined_name_scopes,
             vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
@@ -4316,6 +4323,25 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn decodes_biff8_builtin_filter_database_area_reference() {
+        let tokens = [
+            0x3B, 0x00, 0x00, // PtgArea3d, XTI 0
+            0x04, 0x00, // first row (zero-based)
+            0x09, 0x00, // last row
+            0x01, 0x00, // first column
+            0x05, 0x00, // last column
+        ];
+        let external_sheets = [(0u16, 0u16, 0u16)];
+        let sheets = [("明细".to_string(), 0usize)];
+        assert_eq!(
+            biff_builtin_filter_range(&tokens, &external_sheets, &sheets),
+            Some(("明细".to_string(), AutoFilterRange { r0: 4, c0: 1, r1: 9, c1: 5 }))
+        );
+        let external = [(1u16, 0u16, 0u16)];
+        assert!(biff_builtin_filter_range(&tokens, &external, &sheets).is_none());
     }
 
     #[test]
