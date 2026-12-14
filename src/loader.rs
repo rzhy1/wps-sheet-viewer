@@ -273,7 +273,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
                 let builtin_name = if flags & 0x0020 != 0 && payload[3] == 1 && payload.len() >= 16 {
-                    biff_builtin_defined_name(payload[15]).map(str::to_string)
+                    biff_builtin_defined_name(payload[15]).map(|name| name.to_string())
                 } else {
                     None
                 };
@@ -518,7 +518,7 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             if let Some(name) = builtin_name {
                 defined_name.name = name.clone();
             }
-            let valid_scope = local_sheet_id.filter(|idx| *idx < workbook.sheets.len());
+            let valid_scope = (*local_sheet_id).filter(|idx| *idx < workbook.sheets.len());
             if local_sheet_id.is_some() && valid_scope.is_none() {
                 workbook.risk_info.metadata_scan_incomplete = true;
             }
