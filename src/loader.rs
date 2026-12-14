@@ -862,11 +862,19 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
             }
             let date1904 = wb.has_1904_epoch();
             let mut workbook = extract_from_reader(&mut wb, file_name, fmt, date1904, &merges_map)?;
+            let styles_applied = apply_ole2_biff_styles(path, &mut workbook);
             workbook.risk_info.has_unsupported_parts = true;
-            workbook.risk_info.notes.push(
-                "OLE2/BIFF 文件已读取数据、公式、合并单元格及工作表可见性；Calamine 不提供 XLS/ET 单元格样式读取接口，另存为 XLSX 将无法保留原字体、填充、边框和数字格式。"
-                    .to_string(),
-            );
+            if styles_applied {
+                workbook.risk_info.notes.push(
+                    "已从 OLE2/BIFF 工作簿流解析并恢复单元格字体、颜色、填充、边框、对齐及数字格式；其他 BIFF 专有对象仍可能无法无损保留。"
+                        .to_string(),
+                );
+            } else {
+                workbook.risk_info.notes.push(
+                    "已读取 OLE2/BIFF 单元格数据与合并区域，但未能识别兼容的 BIFF8 样式流；原字体、填充、边框和数字格式可能无法保留。"
+                        .to_string(),
+                );
+            }
             Ok(workbook)
         }
         ContainerKind::Text => load_delimited_text(path, file_name),
