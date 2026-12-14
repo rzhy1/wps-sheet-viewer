@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -51,6 +51,8 @@ struct BiffStyleData {
     row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
     unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
     has_external_supbooks: bool,
+    external_workbook_links: Vec<ExternalWorkbookLink>,
+    extern_sheet_refs: Vec<(u16, u16, u16)>,
     defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
     defined_names: Vec<DefinedName>,
     defined_name_record_count: usize,
@@ -149,6 +151,7 @@ fn biff_defined_name_formula(
     tokens: &[u8],
     local_sheet_id: Option<usize>,
     extern_sheets: &[(u16, u16, u16)],
+    supbooks: &[Option<ExternalWorkbookLink>],
     sheet_offsets: &[(String, usize)],
 ) -> Option<(String, bool)> {
     if tokens.is_empty() {
@@ -172,7 +175,21 @@ fn biff_defined_name_formula(
     };
     let sheet_prefix = |sheet_index: usize| -> Option<String> {
         let name = &sheet_offsets.get(sheet_index)?.0;
-        Some(format!("'{}'!", name.replace('\'', "''")))
+        Some(format!("'{}'!", name.replace("'", "''")))
+    };
+    let external_sheet_prefix = |supbook_index: u16, sheet_index: usize| -> Option<String> {
+        let link = supbooks.get(supbook_index as usize)?.as_ref()?;
+        let target = link.target.as_deref()?;
+        let sheet = link.sheet_names.get(sheet_index)?;
+        let target = target.strip_prefix("file:///").unwrap_or(target).replace('/', char::from(92));
+        let (directory, file_name) = target.rsplit_once(char::from(92)).unwrap_or(("", target.as_str()));
+        if file_name.is_empty() { return None; }
+        let qualifier = if directory.is_empty() {
+            format!("[{file_name}]{sheet}")
+        } else {
+            format!("{directory}{}[{file_name}]{sheet}", char::from(92))
+        };
+        Some(format!("'{}'!", qualifier.replace("'", "''")))
     };
     let unresolved = || Some(("#REF!".to_string(), true));
 
@@ -182,12 +199,15 @@ fn biff_defined_name_formula(
             let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) else {
                 return unresolved();
             };
-            if *supbook != 0 || first_sheet != last_sheet {
+            if first_sheet != last_sheet {
                 return unresolved();
             }
-            let Some(prefix) = sheet_prefix(*first_sheet as usize) else {
-                return unresolved();
+            let prefix = if supbooks.get(*supbook as usize).is_some_and(Option::is_some) {
+                external_sheet_prefix(*supbook, *first_sheet as usize)
+            } else {
+                sheet_prefix(*first_sheet as usize)
             };
+            let Some(prefix) = prefix else { return unresolved(); };
             let Some(first) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 7)?) else {
                 return unresolved();
             };
@@ -201,12 +221,15 @@ fn biff_defined_name_formula(
             let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) else {
                 return unresolved();
             };
-            if *supbook != 0 || first_sheet != last_sheet {
+            if first_sheet != last_sheet {
                 return unresolved();
             }
-            let Some(prefix) = sheet_prefix(*first_sheet as usize) else {
-                return unresolved();
+            let prefix = if *supbook == 0 {
+                sheet_prefix(*first_sheet as usize)
+            } else {
+                external_sheet_prefix(*supbook, *first_sheet as usize)
             };
+            let Some(prefix) = prefix else { return unresolved(); };
             let Some(reference) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 5)?) else {
                 return unresolved();
             };
@@ -336,6 +359,43 @@ fn decode_biff8_chars(data: &[u8], char_count: usize, flags: u8) -> Option<Strin
         Some(bytes.iter().map(|byte| char::from(*byte)).collect())
     }
 }
+ 
+fn read_biff8_unicode_string(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let char_count = biff_u16(data, offset)? as usize;
+    let flags_offset = offset.checked_add(2)?;
+    let flags = *data.get(flags_offset)?;
+    let chars_offset = flags_offset.checked_add(1)?;
+    let byte_count = char_count.checked_mul(if flags & 0x01 != 0 { 2 } else { 1 })?;
+    let end = chars_offset.checked_add(byte_count)?;
+    let value = decode_biff8_chars(data.get(chars_offset..end)?, char_count, flags)?;
+    Some((value, end))
+}
+
+fn parse_biff_supbook(payload: &[u8], supbook_index: u16) -> Option<ExternalWorkbookLink> {
+    if payload.len() < 5 { return None; }
+    let sheet_count = biff_u16(payload, 0)? as usize;
+    let path_chars = biff_u16(payload, 2)?;
+    // 0x0401 表示当前工作簿，0x3A01 表示加载项 SUPBOOK，不是外部工作簿文件。
+    if path_chars == 0x0401 || path_chars == 0x3A01 { return None; }
+    let flags = payload[4];
+    let path_byte_count = (path_chars as usize).checked_mul(if flags & 0x01 != 0 { 2 } else { 1 })?;
+    let path_end = 5usize.checked_add(path_byte_count)?;
+    let target = decode_biff8_chars(payload.get(5..path_end)?, path_chars as usize, flags)?;
+    let mut offset = path_end;
+    let mut sheet_names = Vec::with_capacity(sheet_count.min(4096));
+    for _ in 0..sheet_count.min(4096) {
+        let (name, next) = read_biff8_unicode_string(payload, offset)?;
+        sheet_names.push(name);
+        offset = next;
+    }
+    Some(ExternalWorkbookLink {
+        supbook_index: Some(supbook_index),
+        target: Some(target),
+        sheet_names,
+        defined_names: Vec::new(),
+    })
+}
+
 
 fn biff_default_palette() -> Vec<Option<[u8; 3]>> {
     // BIFF8 固定色索引 0..7，以及默认可变调色板 8..63。
@@ -465,6 +525,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut raw_defined_names: Vec<(Option<String>, Option<usize>, bool, Vec<u8>)> = Vec::new();
     let mut raw_filter_name_formulas: Vec<Vec<u8>> = Vec::new();
     let mut extern_sheets: Vec<(u16, u16, u16)> = Vec::new();
+    let mut supbooks: Vec<Option<ExternalWorkbookLink>> = Vec::new();
     let mut has_external_supbooks = false;
 
     let mut pos = 0usize;
@@ -514,6 +575,10 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 }
             }
             0x00E0 if payload.len() >= 20 => raw_xfs.push(payload[..20].to_vec()),
+            0x01AE => {
+                let index = u16::try_from(supbooks.len()).ok()?;
+                supbooks.push(parse_biff_supbook(payload, index));
+            }
             0x0017 if payload.len() >= 2 => {
                 let count = biff_u16(payload, 0)? as usize;
                 if payload.len() >= 2 + count * 6 {
@@ -582,6 +647,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         }
         pos = payload_end;
     }
+
+    has_external_supbooks |= supbooks.iter().any(|link| link.is_some());
 
     if !globals_eof || raw_xfs.is_empty() || sheet_offsets.is_empty() {
         return None;
@@ -656,6 +723,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             tokens,
             *local_sheet_id,
             &extern_sheets,
+            &supbooks,
             &sheet_offsets,
         ) else {
             continue;
@@ -844,6 +912,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         row_styles_by_sheet,
         unresolvable_formula_cells_by_sheet,
         has_external_supbooks,
+        external_workbook_links: supbooks.into_iter().flatten().collect(),
+        extern_sheet_refs: extern_sheets.clone(),
         defined_name_record_count: defined_name_scopes.len(),
         defined_name_scopes,
         unresolved_defined_name_count,
@@ -1033,6 +1103,10 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 sheet.col_count = sheet.col_count.max(end_col);
             }
         }
+    }
+    workbook.risk_info.external_sheet_references = parsed.extern_sheet_refs.iter().map(|(supbook_index, first_sheet_index, last_sheet_index)| ExternalSheetReference { supbook_index: *supbook_index, first_sheet_index: *first_sheet_index, last_sheet_index: *last_sheet_index }).collect();
+    if !parsed.external_workbook_links.is_empty() {
+        workbook.risk_info.external_workbook_links.extend(parsed.external_workbook_links.clone());
     }
     if parsed.has_external_supbooks {
         workbook.risk_info.has_external_links = true;
@@ -1781,7 +1855,7 @@ fn parse_external_workbook_link(
             _ => {}
         }
     }
-    Some(ExternalWorkbookLink { target, sheet_names, defined_names })
+    Some(ExternalWorkbookLink { supbook_index: None, target, sheet_names, defined_names })
 }
 
 
@@ -4696,6 +4770,31 @@ mod tests {
     }
 
 
+
+    #[test]
+    fn biff_supbook_parses_external_workbook_path_and_sheet_names() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_le_bytes()); // one external sheet
+        payload.extend_from_slice(&9u16.to_le_bytes()); // "Book.xlsx"
+        payload.push(0); // compressed Unicode
+        payload.extend_from_slice(b"Book.xlsx");
+        payload.extend_from_slice(&6u16.to_le_bytes()); // sheet name length
+        payload.push(0);
+        payload.extend_from_slice(b"Sheet1");
+
+        let link = parse_biff_supbook(&payload, 1).unwrap();
+        assert_eq!(link.supbook_index, Some(1));
+        assert_eq!(link.target.as_deref(), Some("Book.xlsx"));
+        assert_eq!(link.sheet_names, vec!["Sheet1"]);
+        assert!(link.defined_names.is_empty());
+
+        let mut internal = Vec::new();
+        internal.extend_from_slice(&1u16.to_le_bytes());
+        internal.extend_from_slice(&0x0401u16.to_le_bytes());
+        internal.extend_from_slice(&[0, 0, 0]);
+        assert!(parse_biff_supbook(&internal, 0).is_none());
+    }
+
     #[test]
     fn external_workbook_link_metadata_reads_target_sheets_and_names() {
         let path = temp_test_path("external_link_metadata.xlsx");
@@ -4947,6 +5046,8 @@ mod biff8_style_tests {
         assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
         assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
         assert_eq!(parsed.freeze_panes_by_sheet.get("S"), Some(&(2, 1)));
+        assert_eq!(parsed.extern_sheet_refs, vec![(0, 0, 0), (1, 0, 0)]);
+        assert!(parsed.has_external_supbooks);
         assert_eq!(
             parsed.auto_filter_ranges_by_sheet.get("S"),
             Some(&AutoFilterRange { r0: 2, c0: 0, r1: 10, c1: 3 })
@@ -4977,15 +5078,33 @@ mod biff8_style_tests {
     }
 
     #[test]
-    fn biff_name_formula_falls_back_to_ref_for_external_workbooks() {
+    fn biff_name_formula_resolves_external_workbook_from_supbook() {
         let tokens = [
             0x3B, 0x01, 0x00, // PtgArea3d, XTI 1
             0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x03, 0x00,
         ];
         let external_sheets = [(0u16, 0u16, 0u16), (1u16, 0u16, 0u16)];
         let sheets = [("S".to_string(), 0usize)];
+        let supbooks = vec![
+            None,
+            Some(ExternalWorkbookLink {
+                supbook_index: Some(1),
+                target: Some("Book.xlsx".to_string()),
+                sheet_names: vec!["Sheet1".to_string()],
+                defined_names: Vec::new(),
+            }),
+        ];
         assert_eq!(
-            biff_defined_name_formula(&tokens, Some(0), &external_sheets, &sheets),
+            biff_defined_name_formula(&tokens, Some(0), &external_sheets, &supbooks, &sheets),
+            Some(("'[Book.xlsx]Sheet1'!$A$1:$D$10".to_string(), false))
+        );
+        let ref_tokens = [0x3A, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00];
+        assert_eq!(
+            biff_defined_name_formula(&ref_tokens, Some(0), &external_sheets, &supbooks, &sheets),
+            Some(("'[Book.xlsx]Sheet1'!$B$1".to_string(), false))
+        );
+        assert_eq!(
+            biff_defined_name_formula(&tokens, Some(0), &external_sheets, &[], &sheets),
             Some(("#REF!".to_string(), true))
         );
     }
