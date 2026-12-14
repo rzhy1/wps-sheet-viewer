@@ -1808,18 +1808,52 @@ fn verify_saved_xlsx(
             }
         }
 
-        let expected_formula_count = orig_sheet.formulas.len();
-        let actual_formula_count = wb
+        let formula_range = wb
             .worksheet_formula(got_name)
-            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 公式失败: {e}"))?
-            .rows()
-            .flatten()
-            .filter(|formula| !formula.is_empty())
-            .count();
+            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 公式失败: {e}"))?;
+        let (formula_start_r, formula_start_c) = formula_range.start().unwrap_or((0, 0));
+        let mut actual_formulas = HashMap::new();
+        for (r_offset, row) in formula_range.rows().enumerate() {
+            for (c_offset, formula) in row.iter().enumerate() {
+                if !formula.is_empty() {
+                    actual_formulas.insert(
+                        (
+                            formula_start_r as usize + r_offset,
+                            formula_start_c as usize + c_offset,
+                        ),
+                        formula.as_str(),
+                    );
+                }
+            }
+        }
+
+        let expected_formula_count = orig_sheet.formulas.len();
+        let actual_formula_count = actual_formulas.len();
         if expected_formula_count != actual_formula_count {
             return Err(format!(
                 "保存校验失败：工作表 [{got_name}] 公式数量不一致（预期 {expected_formula_count}，实际 {actual_formula_count}）"
             ));
+        }
+
+        // 只比较公式总数无法发现“公式数量相同但坐标错位/公式文本被改写”。
+        // 必须逐个核对单元格坐标与公式正文，避免错误文件通过保存校验。
+        for (&(r, c), expected_formula) in &orig_sheet.formulas {
+            let Some(actual_formula) = actual_formulas.get(&(r, c)) else {
+                return Err(format!(
+                    "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的公式丢失或坐标发生变化",
+                    col_to_excel_name(c),
+                    r + 1
+                ));
+            };
+            let expected_formula = expected_formula.strip_prefix('=').unwrap_or(expected_formula);
+            let actual_formula = actual_formula.strip_prefix('=').unwrap_or(actual_formula);
+            if expected_formula != actual_formula {
+                return Err(format!(
+                    "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的公式内容发生变化（预期: {expected_formula}，实际: {actual_formula}）",
+                    col_to_excel_name(c),
+                    r + 1
+                ));
+            }
         }
 
         let expected_merge_count = orig_sheet.merges.len();
