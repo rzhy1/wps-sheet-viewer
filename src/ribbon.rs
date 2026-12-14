@@ -1,4 +1,4 @@
-use crate::model::{CellKind, NumFormatMode, RibbonTab};
+use crate::model::{CellKind, HAlign, NumFormatMode, RibbonTab, VAlign};
 use crate::theme::{
     col_to_excel_name, format_with_commas, parse_excel_coord, WPS_GREEN, WPS_GREEN_DARK,
     WPS_GRID_LINE, WPS_TAB_BAR_BG, WPS_TEXT, WPS_TEXT_MUTED, WPS_TOP_BG,
