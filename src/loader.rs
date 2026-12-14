@@ -3787,15 +3787,21 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
 
     for (index, link) in links.iter().enumerate() {
         let part = link.ooxml_part_path.as_deref().ok_or_else(|| "外部链接缺少原始部件路径".to_string())?;
-        if !part.starts_with("xl/externalLinks/externalLink") || !part.ends_with(".xml") || part.ends_with(".rels") {
+        let file_name = part.strip_prefix("xl/externalLinks/")
+            .filter(|name| !name.contains('/'))
+            .ok_or_else(|| format!("外部链接部件路径不安全: {part}"))?;
+        let numeric_suffix = file_name.strip_prefix("externalLink")
+            .and_then(|name| name.strip_suffix(".xml"))
+            .filter(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()));
+        if numeric_suffix.is_none() {
             return Err(format!("外部链接部件路径不安全: {part}"));
         }
         let xml = link.ooxml_xml.as_ref().ok_or_else(|| format!("外部链接原始 XML 缺失: {part}"))?;
         let rels = link.ooxml_rels_xml.as_ref().ok_or_else(|| format!("外部链接关系 XML 缺失: {part}"))?;
         let (directory, file_name) = part.rsplit_once('/').ok_or_else(|| format!("外部链接部件路径无效: {part}"))?;
         let rels_path = format!("{directory}/_rels/{file_name}.rels");
-        if existing_names.contains(part) || existing_names.contains(&rels_path) {
-            return Err(format!("导出 XLSX 已存在外部链接部件，拒绝覆盖: {part}"));
+        if !existing_names.insert(part.to_string()) || !existing_names.insert(rels_path.clone()) {
+            return Err(format!("导出 XLSX 存在重复外部链接部件，拒绝覆盖: {part}"));
         }
         let xml_text = std::str::from_utf8(xml).map_err(|e| format!("外部链接 XML 编码错误: {e}"))?;
         let rels_text = std::str::from_utf8(rels).map_err(|e| format!("外部链接关系 XML 编码错误: {e}"))?;
@@ -3820,14 +3826,23 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
     }
 
     if !workbook_xml.contains("xmlns:r=") {
-        let root_end = workbook_xml.find('>').ok_or_else(|| "工作簿 XML 根元素无效".to_string())?;
+        let root_start = workbook_xml.find("<workbook").ok_or_else(|| "工作簿 XML 根元素无效".to_string())?;
+        let root_end = workbook_xml[root_start..].find('>').map(|offset| root_start + offset)
+            .ok_or_else(|| "工作簿 XML 根元素无效".to_string())?;
         workbook_xml.insert_str(root_end, " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"");
     }
-    let references = format!("<externalReferences>{reference_nodes}</externalReferences>");
-    let workbook_insert = ["<definedNames", "<calcPr", "<extLst", "</workbook>"]
-        .iter().find_map(|needle| workbook_xml.find(needle))
-        .ok_or_else(|| "无法定位工作簿 XML externalReferences 插入位置".to_string())?;
-    workbook_xml.insert_str(workbook_insert, &references);
+    if let Some(start) = workbook_xml.find("<externalReferences") {
+        let close = workbook_xml[start..].find("</externalReferences>")
+            .map(|offset| start + offset)
+            .ok_or_else(|| "工作簿 externalReferences 缺少结束标签".to_string())?;
+        workbook_xml.insert_str(close, &reference_nodes);
+    } else {
+        let references = format!("<externalReferences>{reference_nodes}</externalReferences>");
+        let workbook_insert = ["<definedNames", "<calcPr", "<extLst", "</workbook>"]
+            .iter().find_map(|needle| workbook_xml.find(needle))
+            .ok_or_else(|| "无法定位工作簿 XML externalReferences 插入位置".to_string())?;
+        workbook_xml.insert_str(workbook_insert, &references);
+    }
 
     let rels_insert = workbook_rels_xml.find("</Relationships>").ok_or_else(|| "工作簿关系 XML 缺少结束标签".to_string())?;
     workbook_rels_xml.insert_str(rels_insert, &relationship_nodes);
