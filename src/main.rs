@@ -58,13 +58,13 @@ fn validate_xlsx_save_path(
     source_format: SourceFormat,
     target: &Path,
 ) -> Result<(), String> {
-    if !target.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")) {
-        return Err("导出文件必须使用 .xlsx 扩展名；原始 .et/.ett 文件不会被覆盖。".to_string());
-    }
     if source_format != SourceFormat::Xlsx
         && source_path.is_some_and(|source| same_output_path(source, target))
     {
         return Err("安全保护：禁止将 .xlsx 导出到原始工作簿路径。请另选一个 .xlsx 文件名，原始 .et/.ett 文件保持不变。".to_string());
+    }
+    if !target.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx")) {
+        return Err("导出文件必须使用 .xlsx 扩展名；原始 .et/.ett 文件不会被覆盖。".to_string());
     }
     Ok(())
 }
