@@ -1593,6 +1593,9 @@ fn paint_merged_cell_borders(
     origin_x: f32,
     origin_y: f32,
 ) {
+    if col_x.len() < 2 || row_y.len() < 2 {
+        return;
+    }
     // Excel/WPS 通常把合并区域的边框分配给边缘单元格，而不是集中在左上角。
     // 按每一段边缘分别读取样式，避免边框颜色、线型或粗细丢失。
     for c in c0..=c1 {
