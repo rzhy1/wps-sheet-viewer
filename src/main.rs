@@ -913,6 +913,8 @@ impl ViewerApp {
             layout.original_rows_backup = Some(sheet.rows.clone());
             layout.original_formulas_backup = Some(sheet.formulas.clone());
             layout.original_row_heights_backup = Some(layout.row_heights.clone());
+            layout.original_row_heights_hint_backup = Some(sheet.row_heights_hint.clone());
+            layout.original_merges_backup = Some(sheet.merges.clone());
         }
         let start = if self.sort_has_header && sheet.rows.len() > 1 { 1 } else { 0 };
         let mut order: Vec<usize> = (0..sheet.rows.len()).collect();
@@ -937,6 +939,8 @@ impl ViewerApp {
                 layout.original_rows_backup = None;
                 layout.original_formulas_backup = None;
                 layout.original_row_heights_backup = None;
+                layout.original_row_heights_hint_backup = None;
+                layout.original_merges_backup = None;
             }
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
             return;
@@ -974,6 +978,13 @@ impl ViewerApp {
             }
             if let Some(heights) = layout.original_row_heights_backup.take() {
                 layout.row_heights = heights;
+            }
+            if let Some(heights_hint) = layout.original_row_heights_hint_backup.take() {
+                sheet.row_heights_hint = heights_hint;
+            }
+            if let Some(merges) = layout.original_merges_backup.take() {
+                sheet.merges = merges;
+                sheet.rebuild_merge_map();
             }
             recalculate_sheet(sheet);
             if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
