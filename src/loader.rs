@@ -202,10 +202,13 @@ fn biff_defined_name_formula(
             if first_sheet != last_sheet {
                 return unresolved();
             }
-            let prefix = if supbooks.get(*supbook as usize).is_some_and(Option::is_some) {
-                external_sheet_prefix(*supbook, *first_sheet as usize)
-            } else {
+            // SUPBOOK index 0 is the current workbook. Any non-zero index
+            // identifies an external/add-in SUPBOOK and must never be
+            // reinterpreted as a local worksheet when its metadata is missing.
+            let prefix = if *supbook == 0 {
                 sheet_prefix(*first_sheet as usize)
+            } else {
+                external_sheet_prefix(*supbook, *first_sheet as usize)
             };
             let Some(prefix) = prefix else { return unresolved(); };
             let Some(first) = cell_ref(biff_u16(tokens, 3)?, biff_u16(tokens, 7)?) else {
