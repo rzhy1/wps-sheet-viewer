@@ -271,6 +271,7 @@ where
             rows,
             formulas,
             merges,
+            auto_filter_range: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
@@ -1464,7 +1465,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     "autoFilter" => {
                         let mut reference = None;
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref() == b"ref" {
+                            if a.key.as_ref() == "ref" {
                                 if let Ok(value) = std::str::from_utf8(a.value.as_bytes()) {
                                     reference = Some(value.to_string());
                                 }
@@ -2688,6 +2689,7 @@ mod tests {
                 r1: 0,
                 c1: 1,
             }],
+            auto_filter_range: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default(), style_pct],
             col_widths_hint: HashMap::new(),
