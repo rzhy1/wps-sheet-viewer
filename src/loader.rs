@@ -4110,6 +4110,15 @@ mod biff8_style_tests {
         xf[18..20].copy_from_slice(&5u16.to_le_bytes()); // yellow fill
         append_record(&mut stream, 0x00E0, &xf);
 
+        // EXTERNSHEET：第 2 项引用外部工作簿，即使 iTabFirst 与本工作表索引相同也不能误映射为本地表。
+        let mut extern_sheet = Vec::new();
+        extern_sheet.extend_from_slice(&2u16.to_le_bytes());
+        extern_sheet.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // local workbook / first sheet
+        extern_sheet.extend_from_slice(&1u16.to_le_bytes()); // external SUPBOOK
+        extern_sheet.extend_from_slice(&0u16.to_le_bytes());
+        extern_sheet.extend_from_slice(&0u16.to_le_bytes());
+        append_record(&mut stream, 0x0017, &extern_sheet);
+
         // NAME：工作表级且隐藏的名称，localSheetId 在 BIFF 中从 1 开始。
         let mut defined_name = vec![0; 19];
         defined_name[0..2].copy_from_slice(&0x0021u16.to_le_bytes()); // hidden + built-in
@@ -4196,6 +4205,13 @@ mod biff8_style_tests {
             0x05, // multiply
         ]);
         append_record(&mut stream, 0x04BC, &shared_formula);
+
+        let mut external_formula = vec![0; 22];
+        external_formula[0..2].copy_from_slice(&3u16.to_le_bytes());
+        external_formula[2..4].copy_from_slice(&1u16.to_le_bytes());
+        external_formula[20..22].copy_from_slice(&7u16.to_le_bytes());
+        external_formula.extend_from_slice(&[0x5A, 1, 0, 0, 0, 0, 0]); // external PtgRef3d
+        append_record(&mut stream, 0x0006, &external_formula);
         append_record(&mut stream, 0x000A, &[]);
         stream
     }
@@ -4310,6 +4326,9 @@ mod biff8_style_tests {
         assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
         assert_eq!(workbook.sheets[0].rows[2][0].style_idx, 1);
         assert_eq!(workbook.sheets[0].rows[2][3].style_idx, 1);
+        assert_eq!(workbook.sheets[0].formulas.get(&(3, 1)).map(String::as_str), Some("=#REF!"));
+        assert_eq!(workbook.sheets[0].rows[3][1].text, "#REF!");
+        assert!(workbook.risk_info.has_external_links);
 
         let _ = std::fs::remove_file(&path);
     }
