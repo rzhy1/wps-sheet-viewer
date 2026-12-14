@@ -1014,11 +1014,13 @@ pub fn recalculate_workbook_incremental(
 }
 
 /// 兼容旧调用方：不保留缓存的完整重算入口。
+#[allow(dead_code)]
 pub fn recalculate_workbook(workbook: &mut WorkbookData) {
     recalculate_workbook_with_graph(workbook, &mut FormulaDependencyGraph::default());
 }
 
 /// 单工作表兼容入口，供不持有 WorkbookData 的独立调用方使用。
+#[allow(dead_code)]
 pub fn recalculate_sheet(sheet: &mut SheetData) {
     let mut workbook = WorkbookData::default();
     workbook.sheets.push(sheet.clone());
