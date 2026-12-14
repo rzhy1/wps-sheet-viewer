@@ -548,7 +548,6 @@ impl ViewerApp {
                 sheet.merges = snap.merges;
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
-                drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
@@ -595,7 +594,6 @@ impl ViewerApp {
                                 sheet.formulas.remove(&(r, c));
                             }
                         }
-                        drop(sheet);
                 if old_formula == new_formula {
                             recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
                         } else {
@@ -658,7 +656,6 @@ impl ViewerApp {
                                 sheet.formulas.remove(&(r, c));
                             }
                         }
-                        drop(sheet);
                         if old_formula == new_formula {
                             recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
                         } else {
@@ -781,7 +778,6 @@ impl ViewerApp {
                     }
                 }
                 if changed {
-                    drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 }
             }
@@ -806,7 +802,6 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_row_at(at);
-                drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
@@ -832,7 +827,6 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_row_at(at);
-                drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
@@ -858,7 +852,6 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_col_at(at);
-                drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
@@ -884,7 +877,6 @@ impl ViewerApp {
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_col_at(at);
-                drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
@@ -947,7 +939,6 @@ impl ViewerApp {
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
             return;
         }
-        drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
         let old_heights = layout.row_heights.clone();
         let mut reordered_heights: Vec<f32> = order.iter()
@@ -989,7 +980,6 @@ impl ViewerApp {
                 sheet.merges = merges;
                 sheet.rebuild_merge_map();
             }
-            drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
                 self.push_undo(UndoAction::SheetState { before, after });
@@ -1284,7 +1274,6 @@ impl ViewerApp {
                     }
                 }
                 if count > 0 {
-                    drop(sheet);
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 }
             }
