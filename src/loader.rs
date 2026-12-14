@@ -4079,6 +4079,28 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_font_underline_is_parsed_and_preserved_in_cell_style() {
+        let xml = r#"<styleSheet>
+            <fonts count="2">
+                <font><sz val="11"/><u/></font>
+                <font><sz val="11"/><u val="none"/></font>
+            </fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="2">
+                <xf fontId="0" fillId="0" borderId="0" numFmtId="0"/>
+                <xf fontId="1" fillId="0" borderId="0" numFmtId="0"/>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &[]);
+        assert_eq!(styles.len(), 2);
+        assert!(styles[0].underline, "single underline must be retained");
+        assert!(!styles[1].underline, "explicit underline=none must remain disabled");
+        let format = build_xlsx_format(&styles[0]);
+        let _ = format;
+    }
+
+    #[test]
     fn test_merged_cell_perimeter_styles_survive_xlsx_roundtrip() {
         let path = temp_test_path("merged_perimeter_styles.xlsx");
         let styles = vec![
