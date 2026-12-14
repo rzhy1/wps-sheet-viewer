@@ -49,7 +49,95 @@ struct BiffStyleData {
     hidden_cols_by_sheet: HashMap<String, HashSet<usize>>,
     hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
     row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
+    unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
+    has_external_supbooks: bool,
     defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)>,
+}
+
+fn biff_formula_has_unresolvable_xref(
+    tokens: &[u8],
+    extern_sheets: &[(u16, u16, u16)],
+) -> bool {
+    let mut offset = 0usize;
+    while offset < tokens.len() {
+        let token = tokens[offset];
+        offset += 1;
+        let base = if (0x40..=0x9F).contains(&token) {
+            (token & 0x1F) | 0x20
+        } else {
+            token
+        };
+
+        let mut payload_len = match base {
+            0x01 => 4, // PtgExp
+            0x03..=0x16 => 0,
+            0x17 => {
+                if offset + 2 > tokens.len() {
+                    return false;
+                }
+                let char_count = tokens[offset] as usize;
+                let flags = tokens[offset + 1];
+                2 + char_count * if flags & 0x01 != 0 { 2 } else { 1 }
+            }
+            0x18 => 5,
+            0x19 => {
+                if offset >= tokens.len() {
+                    return false;
+                }
+                let attr = tokens[offset];
+                match attr {
+                    0x01 | 0x02 | 0x08 | 0x20 | 0x21 | 0x10 | 0x40 | 0x41 => 3,
+                    0x04 => {
+                        if offset + 3 > tokens.len() {
+                            return false;
+                        }
+                        3 + 2 * (u16::from_le_bytes([tokens[offset + 1], tokens[offset + 2]]) as usize + 1)
+                    }
+                    _ => return false,
+                }
+            }
+            0x1C | 0x1D => 1,
+            0x1E => 2,
+            0x1F => 8,
+            0x20 => 7,
+            0x21 => 2,
+            0x22 => 3,
+            0x23 => 4,
+            0x24 | 0x2C => 4,
+            0x25 | 0x2D => 8,
+            0x26 | 0x27 | 0x28 => 6,
+            0x29 => 2,
+            0x2A => 4,
+            0x2B => 8,
+            0x39 | 0x3A => 6,
+            0x3B => 10,
+            0x3C => 6,
+            0x3D => 10,
+            _ => return false,
+        };
+
+        if matches!(base, 0x39 | 0x3A | 0x3B) {
+            if offset + 2 > tokens.len() {
+                return false;
+            }
+            let xti = u16::from_le_bytes([tokens[offset], tokens[offset + 1]]) as usize;
+            if let Some((supbook, first_sheet, last_sheet)) = extern_sheets.get(xti) {
+                if *supbook != 0 || *first_sheet >= 0xFFFE || *last_sheet >= 0xFFFE {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        } else if matches!(base, 0x3C | 0x3D) {
+            return true;
+        }
+
+        if offset + payload_len > tokens.len() {
+            return false;
+        }
+        offset += payload_len;
+    }
+    false
 }
 
 fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
@@ -221,6 +309,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
     let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
     let mut defined_name_scopes: Vec<(Option<usize>, bool, Option<String>)> = Vec::new();
+    let mut extern_sheets: Vec<(u16, u16, u16)> = Vec::new();
+    let mut has_external_supbooks = false;
 
     let mut pos = 0usize;
     let mut globals_eof = false;
@@ -269,6 +359,19 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 }
             }
             0x00E0 if payload.len() >= 20 => raw_xfs.push(payload[..20].to_vec()),
+            0x0017 if payload.len() >= 2 => {
+                let count = biff_u16(payload, 0)? as usize;
+                if payload.len() >= 2 + count * 6 {
+                    for index in 0..count {
+                        let offset = 2 + index * 6;
+                        let supbook = biff_u16(payload, offset)?;
+                        let first_sheet = biff_u16(payload, offset + 2)?;
+                        let last_sheet = biff_u16(payload, offset + 4)?;
+                        has_external_supbooks |= supbook != 0;
+                        extern_sheets.push((supbook, first_sheet, last_sheet));
+                    }
+                }
+            }
             0x0018 if payload.len() >= 14 => {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
@@ -373,6 +476,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut hidden_cols_by_sheet = HashMap::new();
     let mut hidden_rows_by_sheet = HashMap::new();
     let mut row_styles_by_sheet = HashMap::new();
+    let mut unresolvable_formula_cells_by_sheet = HashMap::new();
     for (sheet_name, sheet_offset) in sheet_offsets {
         if sheet_offset >= stream.len() {
             continue;
@@ -383,6 +487,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut hidden_cols = HashSet::new();
         let mut hidden_rows = HashSet::new();
         let mut row_styles = HashMap::new();
+        let mut unresolvable_formula_cells = HashSet::new();
+        let mut shared_formula_cells = Vec::new();
+        let mut unresolvable_shared_ranges = Vec::new();
         let mut sheet_pos = sheet_offset;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
@@ -392,6 +499,32 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             let payload = stream.get(payload_start..payload_end)?;
 
             match record_id {
+                0x0006 if payload.len() >= 22 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let col = biff_u16(payload, 2)? as usize;
+                    let xf = biff_u16(payload, 4)?;
+                    cells.insert((row, col), xf);
+                    let token_len = biff_u16(payload, 20)? as usize;
+                    if let Some(tokens) = payload.get(22..22 + token_len) {
+                        if tokens.first() == Some(&0x01) {
+                            shared_formula_cells.push((row, col));
+                        } else if biff_formula_has_unresolvable_xref(tokens, &extern_sheets) {
+                            unresolvable_formula_cells.insert((row, col));
+                        }
+                    }
+                }
+                0x04BC if payload.len() >= 10 => {
+                    let token_len = biff_u16(payload, 8)? as usize;
+                    if let Some(tokens) = payload.get(10..10 + token_len) {
+                        if biff_formula_has_unresolvable_xref(tokens, &extern_sheets) {
+                            let first_row = biff_u16(payload, 0)? as usize;
+                            let last_row = biff_u16(payload, 2)? as usize;
+                            let first_col = payload[4] as usize;
+                            let last_col = payload[5] as usize;
+                            unresolvable_shared_ranges.push((first_row, last_row, first_col, last_col));
+                        }
+                    }
+                }
                 0x0208 if payload.len() >= 16 => {
                     let row = biff_u16(payload, 0)? as usize;
                     let first_col = biff_u16(payload, 2)? as usize;
@@ -425,7 +558,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         }
                     }
                 }
-                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x007E | 0x027E | 0x00D6 | 0x00FD
+                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x007E | 0x027E | 0x00D6 | 0x00FD
                     if payload.len() >= 6 =>
                 {
                     let row = biff_u16(payload, 0)? as usize;
@@ -464,7 +597,15 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             }
             sheet_pos = payload_end;
         }
+        for (row, col) in shared_formula_cells {
+            if unresolvable_shared_ranges.iter().any(|(first_row, last_row, first_col, last_col)| {
+                row >= *first_row && row <= *last_row && col >= *first_col && col <= *last_col
+            }) {
+                unresolvable_formula_cells.insert((row, col));
+            }
+        }
         cells_by_sheet.insert(sheet_name.clone(), cells);
+        unresolvable_formula_cells_by_sheet.insert(sheet_name.clone(), unresolvable_formula_cells);
         row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
         col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
         hidden_cols_by_sheet.insert(sheet_name.clone(), hidden_cols);
@@ -481,6 +622,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         hidden_cols_by_sheet,
         hidden_rows_by_sheet,
         row_styles_by_sheet,
+        unresolvable_formula_cells_by_sheet,
+        has_external_supbooks,
         defined_name_scopes,
     })
 }
@@ -550,6 +693,7 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     }
 
     let mut matched_sheet = false;
+    let mut unresolvable_formula_count = 0usize;
     let mut row_style_cell_budget = 2_000_000usize;
     let mut row_style_budget_exceeded = false;
     for sheet in &mut workbook.sheets {
@@ -570,6 +714,25 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         };
         matched_sheet = true;
         sheet.styles = parsed.styles.clone();
+        if let Some(formula_cells) = parsed.unresolvable_formula_cells_by_sheet.get(&sheet.name) {
+            for &(row, col) in formula_cells {
+                if row >= 1_048_576 || col >= 16_384 {
+                    continue;
+                }
+                if sheet.rows.len() <= row {
+                    sheet.rows.resize_with(row + 1, Vec::new);
+                }
+                if sheet.rows[row].len() <= col {
+                    sheet.rows[row].resize_with(col + 1, CellValue::default);
+                }
+                sheet.formulas.insert((row, col), "=#REF!".to_string());
+                sheet.rows[row][col].text = "#REF!".to_string();
+                sheet.rows[row][col].kind = CellKind::Error;
+                sheet.rows[row][col].date_serial = None;
+                sheet.col_count = sheet.col_count.max(col + 1);
+                unresolvable_formula_count += 1;
+            }
+        }
         for (&(row, col), &xf_index) in cell_styles {
             let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
                 continue;
@@ -621,6 +784,16 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 sheet.col_count = sheet.col_count.max(end_col);
             }
         }
+    }
+    if parsed.has_external_supbooks {
+        workbook.risk_info.has_external_links = true;
+        workbook.risk_info.has_unsupported_parts = true;
+    }
+    if unresolvable_formula_count > 0 {
+        workbook.risk_info.has_unsupported_parts = true;
+        workbook.risk_info.notes.push(format!(
+            "有 {unresolvable_formula_count} 个 BIFF 公式引用了失效工作表或外部工作簿，已保留公式单元格并规范为 #REF!，避免 Excel 删除公式记录。"
+        ));
     }
     if row_style_budget_exceeded {
         workbook.risk_info.metadata_scan_incomplete = true;
@@ -3207,6 +3380,24 @@ mod tests {
 
     use super::*;
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn detects_biff_external_and_deleted_sheet_references() {
+        let extern_sheets = vec![(0, 0, 0), (12, 4, 4), (0, u16::MAX, u16::MAX)];
+        // PtgRef3d + ixti + row + column
+        assert!(biff_formula_has_unresolvable_xref(
+            &[0x5A, 1, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+        assert!(biff_formula_has_unresolvable_xref(
+            &[0x5A, 2, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+        assert!(!biff_formula_has_unresolvable_xref(
+            &[0x5A, 0, 0, 0, 0, 0, 0],
+            &extern_sheets
+        ));
+    }
 
     #[test]
     fn normalizes_unresolvable_biff_external_references() {
