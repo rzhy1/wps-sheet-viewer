@@ -299,7 +299,7 @@ where
     }
     if defined_names_count > 0 {
         risk_info.notes.push(format!(
-            "检测到 {defined_names_count} 个命名区域；当前工作簿模型尚未保存名称定义，另存为 XLSX 会丢失这些定义。"
+            "检测到 {defined_names_count} 个命名区域；当前文件格式读取器尚未提取完整名称定义。"
         ));
     }
 
@@ -1449,7 +1449,21 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         workbook.risk_info.has_unsupported_parts = true;
     }
     workbook.risk_info.defined_names_count = meta.defined_names_count;
+    workbook.risk_info.defined_names = meta.defined_names.clone();
     workbook.risk_info.hidden_sheets_count = meta.hidden_sheets.len();
+    workbook.risk_info.notes.retain(|note| !note.contains("命名区域"));
+    if !meta.defined_names.is_empty() {
+        workbook.risk_info.notes.push(format!(
+            "已读取 {} 个工作簿级/工作表级命名区域定义；保存时将保留名称与引用公式。",
+            meta.defined_names.len()
+        ));
+        if meta.defined_names.iter().any(|name| name.hidden) {
+            workbook.risk_info.has_unsupported_parts = true;
+            workbook.risk_info.notes.push(
+                "部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string(),
+            );
+        }
+    }
 
     for (idx, sheet) in workbook.sheets.iter_mut().enumerate() {
         sheet.hidden = meta.hidden_sheets.contains(&sheet.name);
