@@ -681,6 +681,7 @@ where
             formulas,
             merges,
             auto_filter_range: None,
+            auto_filter_xml: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default()],
             col_widths_hint: HashMap::new(),
@@ -1779,14 +1780,14 @@ fn xml_element_range(xml: &str, target: &[u8]) -> Result<Option<(usize, usize)>,
         let event_end = reader.buffer_position() as usize;
         match event {
             Event::Start(e) => {
-                if start.is_none() && e.name().as_ref() == target {
+                if start.is_none() && e.name().as_ref().as_bytes() == target {
                     start = Some(event_start);
                     depth = 1;
                 } else if start.is_some() {
                     depth += 1;
                 }
             }
-            Event::Empty(e) if start.is_none() && e.name().as_ref() == target => {
+            Event::Empty(e) if start.is_none() && e.name().as_ref().as_bytes() == target => {
                 return Ok(Some((event_start, event_end)));
             }
             Event::End(_) if start.is_some() => {
@@ -1827,7 +1828,7 @@ fn restore_auto_filter_xml(path: &Path, sheets: &[SheetData]) -> Result<(), Stri
     let mut writer = ZipWriter::new(target);
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
         let is_dir = entry.is_dir();
         let mut data = Vec::new();
         entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
@@ -3343,6 +3344,7 @@ mod tests {
                 c1: 1,
             }],
             auto_filter_range: None,
+            auto_filter_xml: None,
             merge_map: HashMap::new(),
             styles: vec![CellStyle::default(), style_pct],
             col_widths_hint: HashMap::new(),
