@@ -2938,16 +2938,20 @@ mod tests {
         source_wb
             .define_name("Data!Sales", "=Data!$A$1:$A$2")
             .unwrap();
+        source_wb.define_name("Label", "=\"A&B\"").unwrap();
         source_wb.save(&source).unwrap();
 
         let loaded = load_spreadsheet(&source).unwrap();
-        assert_eq!(loaded.risk_info.defined_names_count, 2);
-        assert_eq!(loaded.risk_info.defined_names.len(), 2);
+        assert_eq!(loaded.risk_info.defined_names_count, 3);
+        assert_eq!(loaded.risk_info.defined_names.len(), 3);
         assert!(loaded.risk_info.defined_names.iter().any(|name| {
             name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
         }));
         assert!(loaded.risk_info.defined_names.iter().any(|name| {
             name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "Label" && name.formula == "\"A&B\""
         }));
 
         let layouts = vec![SheetLayoutState::from_sheet(&loaded.sheets[0])];
@@ -2955,12 +2959,15 @@ mod tests {
 
         let mut archive = ZipArchive::new(File::open(&target).unwrap()).unwrap();
         let meta = parse_workbook_xml_meta(&mut archive);
-        assert_eq!(meta.defined_names_count, 2);
+        assert_eq!(meta.defined_names_count, 3);
         assert!(meta.defined_names.iter().any(|name| {
             name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
         }));
         assert!(meta.defined_names.iter().any(|name| {
             name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "Label" && name.formula == "\"A&B\""
         }));
 
         let _ = std::fs::remove_file(&source);
