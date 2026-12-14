@@ -577,6 +577,60 @@ impl ViewerApp {
         });
     }
 
+    /// 将字体色/填充色应用到当前矩形选区，并纳入撤销/重做。
+    pub fn apply_selection_colors(
+        &mut self,
+        font_color: Option<[u8; 3]>,
+        bg_color: Option<[u8; 3]>,
+    ) {
+        let Some(bounds) = self.selection_bounds() else { return };
+        let Some(before) = self.capture_sheet_snapshot(self.active_sheet) else { return };
+        let Some(wb) = self.workbook.as_mut() else { return };
+        let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
+        let (r0, c0, r1, c1) = bounds;
+        let cell_count = (r1.saturating_sub(r0) + 1)
+            .saturating_mul(c1.saturating_sub(c0) + 1);
+        if cell_count > 250_000 {
+            self.status_toast = Some("当前选区超过 25 万个单元格，请缩小选区后再设置颜色".to_string());
+            return;
+        }
+        for r in r0..=r1.min(1_048_575) {
+            for c in c0..=c1.min(16_383) {
+                if sheet.rows.len() <= r {
+                    sheet.rows.resize_with(r + 1, Vec::new);
+                }
+                if sheet.rows[r].len() <= c {
+                    sheet.rows[r].resize_with(c + 1, CellValue::default);
+                }
+                let old_idx = sheet.rows[r][c].style_idx;
+                let mut style = sheet.style_of(old_idx).clone();
+                if let Some(color) = font_color {
+                    style.font_color = Some(color);
+                }
+                if let Some(color) = bg_color {
+                    style.bg_color = Some(color);
+                }
+                let style_idx = if let Some(idx) = sheet.styles.iter().position(|item| item == &style) {
+                    idx as u32
+                } else {
+                    sheet.styles.push(style);
+                    (sheet.styles.len() - 1) as u32
+                };
+                sheet.rows[r][c].style_idx = style_idx;
+            }
+        }
+        let after = self.capture_sheet_snapshot(self.active_sheet);
+        if let Some(after) = after {
+            self.push_undo(UndoAction::SheetState { before, after });
+            self.is_dirty = true;
+            self.status_toast = Some(format!(
+                "已将格式应用到 {} 行 × {} 列选区",
+                r1.saturating_sub(r0) + 1,
+                c1.saturating_sub(c0) + 1
+            ));
+        }
+    }
+
     fn push_undo(&mut self, action: UndoAction) {
         self.undo_stack.push(action);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
@@ -594,6 +648,7 @@ impl ViewerApp {
             rows: sheet.rows.clone(),
             formulas: sheet.formulas.clone(),
             merges: sheet.merges.clone(),
+            styles: sheet.styles.clone(),
             col_count: sheet.col_count,
             col_widths: layout.col_widths.clone(),
             row_heights: layout.row_heights.clone(),
@@ -607,6 +662,7 @@ impl ViewerApp {
                 sheet.rows = snap.rows;
                 sheet.formulas = snap.formulas;
                 sheet.merges = snap.merges;
+                sheet.styles = snap.styles;
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
@@ -1714,5 +1770,59 @@ impl eframe::App for ViewerApp {
                         });
                 });
         }
+    }
+}
+
+
+#[cfg(test)]
+mod selection_format_tests {
+    use super::*;
+    use crate::model::{CellStyle, WorkbookRiskInfo};
+
+    #[test]
+    fn applying_colors_formats_every_selected_cell_and_undo_restores_styles() {
+        let mut sheet = SheetData::default();
+        sheet.name = "格式测试".to_string();
+        sheet.col_count = 3;
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("A1".into()), CellValue::default(), CellValue::default()],
+            vec![CellValue::default(), CellValue::default(), CellValue::default()],
+        ];
+        sheet.styles = vec![CellStyle::default()];
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "format-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 1));
+
+        app.apply_selection_colors(Some([10, 20, 30]), Some([240, 230, 220]));
+
+        let wb = app.workbook.as_ref().unwrap();
+        let sheet = &wb.sheets[0];
+        for r in 0..=1 {
+            for c in 0..=1 {
+                let style = sheet.style_of(sheet.rows[r][c].style_idx);
+                assert_eq!(style.font_color, Some([10, 20, 30]));
+                assert_eq!(style.bg_color, Some([240, 230, 220]));
+            }
+        }
+        assert_eq!(sheet.rows[0][2].style_idx, 0);
+        assert_eq!(sheet.rows[1][2].style_idx, 0);
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for row in &sheet.rows {
+            for cell in row {
+                assert_eq!(cell.style_idx, 0);
+            }
+        }
+        assert_eq!(sheet.styles.len(), 1);
     }
 }

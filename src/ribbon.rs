@@ -123,6 +123,8 @@ impl ViewerApp {
                 .show(ui, |ui| {
                     let has_wb = self.workbook.is_some();
                     let active_col = self.focus_cell().map(|(_, c)| c).unwrap_or(0);
+                    let mut picked_font_color = None;
+                    let mut picked_bg_color = None;
 
                     ui.horizontal(|ui| match self.ribbon_tab {
                         RibbonTab::File => {
@@ -246,6 +248,22 @@ impl ViewerApp {
                             }
 
                             ui.separator();
+                            let mut font_color = egui::Color32::BLACK;
+                            ui.add_enabled_ui(has_wb, |ui| {
+                                ui.menu_button("A 字体颜色", |ui| {
+                                    if ui.color_edit_button_srgba(&mut font_color).changed() {
+                                        picked_font_color = Some([font_color.r(), font_color.g(), font_color.b()]);
+                                    }
+                                });
+                            });
+                            let mut fill_color = egui::Color32::from_rgb(255, 242, 204);
+                            ui.add_enabled_ui(has_wb, |ui| {
+                                ui.menu_button("▰ 填充颜色", |ui| {
+                                    if ui.color_edit_button_srgba(&mut fill_color).changed() {
+                                        picked_bg_color = Some([fill_color.r(), fill_color.g(), fill_color.b()]);
+                                    }
+                                });
+                            });
                             let cur_fmt = self
                                 .sheet_layouts
                                 .get(self.active_sheet)
@@ -418,6 +436,9 @@ impl ViewerApp {
                             }
                         }
                     });
+                    if picked_font_color.is_some() || picked_bg_color.is_some() {
+                        self.apply_selection_colors(picked_font_color, picked_bg_color);
+                    }
                 });
         }
 
