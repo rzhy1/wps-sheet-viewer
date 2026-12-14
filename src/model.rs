@@ -1910,7 +1910,6 @@ mod formula_reference_edit_tests {
                             out.extend_from_slice(&bytes[start..row_start]);
                             out.extend_from_slice(new_row.to_string().as_bytes());
                         } else {
-                            out.extend_from_slice(&bytes[start..col_end]);
                             out.extend_from_slice(b"#REF!");
                         }
                         i = j;
@@ -2409,7 +2408,7 @@ mod row_sort_formula_tests {
 
     #[test]
     fn moved_formula_does_not_allow_row_zero() {
-        assert_eq!(translate_formula_for_row_move("=A1+1", -1), "=A#REF!+1");
+        assert_eq!(translate_formula_for_row_move("=A1+1", -1), "=#REF!+1");
     }
 
     #[test]

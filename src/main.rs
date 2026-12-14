@@ -908,7 +908,8 @@ impl ViewerApp {
         let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) else { return };
         if sheet.rows.is_empty() { return; }
 
-        if layout.original_rows_backup.is_none() {
+        let created_backup = layout.original_rows_backup.is_none();
+        if created_backup {
             layout.original_rows_backup = Some(sheet.rows.clone());
             layout.original_formulas_backup = Some(sheet.formulas.clone());
             layout.original_row_heights_backup = Some(layout.row_heights.clone());
@@ -932,6 +933,11 @@ impl ViewerApp {
         });
 
         if !sheet.reorder_rows(&order) {
+            if created_backup {
+                layout.original_rows_backup = None;
+                layout.original_formulas_backup = None;
+                layout.original_row_heights_backup = None;
+            }
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
             return;
         }
