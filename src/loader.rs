@@ -478,9 +478,13 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             .iter_mut()
             .zip(parsed.defined_name_scopes.iter().copied())
         {
-            defined_name.local_sheet_id = local_sheet_id;
+            let valid_scope = local_sheet_id.filter(|idx| *idx < workbook.sheets.len());
+            if local_sheet_id.is_some() && valid_scope.is_none() {
+                workbook.risk_info.metadata_scan_incomplete = true;
+            }
+            defined_name.local_sheet_id = valid_scope;
             defined_name.hidden = hidden;
-            if let Some(sheet_idx) = local_sheet_id {
+            if let Some(sheet_idx) = valid_scope {
                 if let Some(sheet) = workbook.sheets.get(sheet_idx) {
                     let prefix = format!("{}!", sheet.name);
                     if let Some(formula) = defined_name.formula.strip_prefix(&prefix) {
@@ -489,8 +493,20 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 }
             }
         }
+        workbook.risk_info.notes.retain(|note| {
+            !note.contains("工作表级作用域将在 BIFF 元数据补齐后写回")
+        });
+        if !workbook.risk_info.defined_names.is_empty() {
+            workbook.risk_info.notes.push(format!(
+                "已从 BIFF NAME 记录恢复 {} 个命名定义的工作表作用域与 hidden 标记。",
+                workbook.risk_info.defined_names.len()
+            ));
+        }
     } else if !workbook.risk_info.defined_names.is_empty() {
         workbook.risk_info.metadata_scan_incomplete = true;
+        workbook.risk_info.notes.push(
+            "BIFF NAME 记录数量与公式解析器返回的命名定义数量不一致，已禁止将不完整名称元数据视为完整保留。".to_string(),
+        );
     }
 
     let mut matched_sheet = false;
@@ -896,7 +912,7 @@ where
         risk_info.has_external_links = true;
         risk_info.has_unsupported_parts = true;
         risk_info.notes.push(format!(
-            "有 {unresolved_biff_formula_count} 个公式引用了已删除的外部工作表或外部名称，已规范为 #REF! 错误值，避免生成 Excel 无法解析的公式记录。"
+            "有 {unresolved_biff_formula_count} 个公式包含无法解析的工作表引用或外部名称，已规范为 #REF! 错误值，避免生成 Excel 无法解析的公式记录。"
         ));
     }
 
