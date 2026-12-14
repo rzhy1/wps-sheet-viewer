@@ -320,22 +320,54 @@ fn biff_builtin_filter_range(
     Some((sheet_name, AutoFilterRange { r0, c0, r1, c1 }))
 }
 
+/// BIFF8 stores built-in names as compact numeric IDs. OOXML requires the
+/// reserved "_xlnm." prefix in workbook.xml; writing the BIFF display name
+/// verbatim creates invalid definedName entries that Excel repairs by deleting.
+#[cfg(test)]
+mod biff_builtin_defined_name_tests {
+    use super::biff_builtin_defined_name;
+
+    #[test]
+    fn every_biff8_builtin_name_uses_the_ooxml_reserved_prefix() {
+        let expected = [
+            "_xlnm.Consolidate_Area",
+            "_xlnm.Auto_Open",
+            "_xlnm.Auto_Close",
+            "_xlnm.Extract",
+            "_xlnm.Database",
+            "_xlnm.Criteria",
+            "_xlnm.Print_Area",
+            "_xlnm.Print_Titles",
+            "_xlnm.Recorder",
+            "_xlnm.Data_Form",
+            "_xlnm.Auto_Activate",
+            "_xlnm.Auto_Deactivate",
+            "_xlnm.Sheet_Title",
+            "_xlnm._FilterDatabase",
+        ];
+        for (code, name) in expected.iter().enumerate() {
+            assert_eq!(biff_builtin_defined_name(code as u8), Some(*name));
+        }
+        assert_eq!(biff_builtin_defined_name(0x0E), None);
+    }
+}
+
 fn biff_builtin_defined_name(code: u8) -> Option<&'static str> {
     match code {
-        0x00 => Some("Consolidate_Area"),
-        0x01 => Some("Auto_Open"),
-        0x02 => Some("Auto_Close"),
-        0x03 => Some("Extract"),
-        0x04 => Some("Database"),
-        0x05 => Some("Criteria"),
-        0x06 => Some("Print_Area"),
-        0x07 => Some("Print_Titles"),
-        0x08 => Some("Recorder"),
-        0x09 => Some("Data_Form"),
-        0x0A => Some("Auto_Activate"),
-        0x0B => Some("Auto_Deactivate"),
-        0x0C => Some("Sheet_Title"),
-        0x0D => Some("_FilterDatabase"),
+        0x00 => Some("_xlnm.Consolidate_Area"),
+        0x01 => Some("_xlnm.Auto_Open"),
+        0x02 => Some("_xlnm.Auto_Close"),
+        0x03 => Some("_xlnm.Extract"),
+        0x04 => Some("_xlnm.Database"),
+        0x05 => Some("_xlnm.Criteria"),
+        0x06 => Some("_xlnm.Print_Area"),
+        0x07 => Some("_xlnm.Print_Titles"),
+        0x08 => Some("_xlnm.Recorder"),
+        0x09 => Some("_xlnm.Data_Form"),
+        0x0A => Some("_xlnm.Auto_Activate"),
+        0x0B => Some("_xlnm.Auto_Deactivate"),
+        0x0C => Some("_xlnm.Sheet_Title"),
+        0x0D => Some("_xlnm._FilterDatabase"),
         _ => None,
     }
 }
@@ -624,7 +656,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 };
                 let formula_start = 15usize.checked_add(name_byte_len)?;
                 if let Some(tokens) = payload.get(formula_start..formula_start.checked_add(formula_len)?) {
-                    if name.as_deref() == Some("_FilterDatabase") {
+                    if name.as_deref() == Some("_xlnm._FilterDatabase") {
                         raw_filter_name_formulas.push(tokens.to_vec());
                     }
                     raw_defined_names.push((name, local_sheet_id, hidden, tokens.to_vec()));
@@ -3007,6 +3039,107 @@ fn restore_defined_name_hidden_in_workbook_xml(
     Ok(output)
 }
 
+
+/// 将 BIFF/OOXML 的 Excel 保留名称直接恢复到 workbook.xml。
+/// rust_xlsxwriter 会拒绝通过 define_name() 写入 _xlnm.*，但这些名称是
+/// SpreadsheetML 的合法内置名称，必须作为 OOXML 节点写入，而不能改名或丢弃。
+fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
+    let builtins: Vec<_> = defined_names.iter()
+        .filter(|name| name.name.starts_with("_xlnm."))
+        .collect();
+    if builtins.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let rewrite_path = path.with_extension("builtin-names.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path).map_err(|e| format!("创建内置命名区域临时文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut found_workbook = false;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+
+        if !is_dir && name == "xl/workbook.xml" {
+            let mut xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+            let mut current_archive = ZipArchive::new(File::open(path)
+                .map_err(|e| format!("重新解析内置命名区域失败: {e}"))?)
+                .map_err(|e| format!("重新解析内置命名区域 ZIP 失败: {e}"))?;
+            let current = parse_workbook_xml_meta(&mut current_archive).defined_names;
+            let mut nodes = String::new();
+
+            for expected in &builtins {
+                if let Some(actual) = current.iter().find(|actual| {
+                    actual.name == expected.name
+                        && actual.local_sheet_id == expected.local_sheet_id
+                }) {
+                    let expected_formula = expected.formula.strip_prefix('=').unwrap_or(&expected.formula);
+                    let actual_formula = actual.formula.strip_prefix('=').unwrap_or(&actual.formula);
+                    // 自动筛选名称由 rust_xlsxwriter 根据工作表 autoFilter
+                    // 自动生成；其公式引号格式可能与 BIFF 原始公式不同。
+                    // 名称、作用域与 hidden 仍由后续完整性校验严格核对。
+                    if expected.name != "_xlnm._FilterDatabase"
+                        && expected_formula != actual_formula
+                    {
+                        return Err(format!(
+                            "恢复内置命名区域 [{}] 失败：自动生成的公式与源文件不一致",
+                            expected.name
+                        ));
+                    }
+                    continue;
+                }
+
+                let name = quick_xml::escape::escape(&expected.name);
+                let formula = quick_xml::escape::escape(
+                    expected.formula.strip_prefix('=').unwrap_or(&expected.formula)
+                );
+                let mut attrs = format!("name=\"{name}\"");
+                if let Some(sheet_id) = expected.local_sheet_id {
+                    attrs.push_str(&format!(" localSheetId=\"{sheet_id}\""));
+                }
+                if expected.hidden {
+                    attrs.push_str(" hidden=\"1\"");
+                }
+                nodes.push_str(&format!("<definedName {attrs}>{formula}</definedName>"));
+            }
+
+            if !nodes.is_empty() {
+                if let Some(position) = xml.find("</definedNames>") {
+                    xml.insert_str(position, &nodes);
+                } else if let Some(position) = xml.find("</workbook>") {
+                    xml.insert_str(position, &format!("<definedNames>{nodes}</definedNames>"));
+                } else {
+                    return Err("workbook.xml 缺少 workbook 结束标签，无法恢复内置命名区域".to_string());
+                }
+            }
+            data = xml.into_bytes();
+            found_workbook = true;
+        }
+
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
+            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+        }
+    }
+    if !found_workbook {
+        return Err("导出 XLSX 缺少 xl/workbook.xml，无法恢复内置命名区域".to_string());
+    }
+    writer.finish().map_err(|e| format!("完成内置命名区域 ZIP 重写失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 将模型中的命名定义 hidden 属性注回 workbook.xml，避免写入器丢失该 OOXML 属性。
 fn restore_defined_name_hidden_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
     if !defined_names.iter().any(|name| name.hidden) {
@@ -3741,6 +3874,47 @@ fn verify_saved_xlsx(
             ));
         }
     }
+
+    // 不能只校验 ZIP/XML 语法：Excel 会在加载时修复或删除语义非法的
+    // definedNames。重新解析 workbook.xml，并逐项核对名称、公式、作用域和 hidden。
+    let file = File::open(tmp_path).map_err(|e| format!("保存校验失败：重新打开命名区域 XML 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("保存校验失败：读取命名区域 XML 容器失败: {e}"))?;
+    let actual_defined_names = parse_workbook_xml_meta(&mut archive).defined_names;
+    let expected_defined_names = &expected.risk_info.defined_names;
+    // rust_xlsxwriter 会为每个启用自动筛选的工作表自动生成
+    // _xlnm._FilterDatabase；它不属于输入模型中的显式命名区域。
+    let generated_filter_names = expected.sheets.iter().enumerate().filter(|(sheet_idx, sheet)| {
+        sheet.auto_filter_range.is_some()
+            && !expected_defined_names.iter().any(|name| {
+                name.name == "_xlnm._FilterDatabase"
+                    && name.local_sheet_id == Some(*sheet_idx)
+            })
+    }).count();
+    let expected_count = expected_defined_names.len() + generated_filter_names;
+    if actual_defined_names.len() != expected_count {
+        return Err(format!(
+            "保存校验失败：命名区域数量不一致（预期 {}，实际 {}，其中自动筛选内置名称 {} 个）；已阻止输出可能被 Excel/WPS 修复删除名称的文件",
+            expected_count,
+            actual_defined_names.len(),
+            generated_filter_names
+        ));
+    }
+    for expected_name in expected_defined_names {
+        let expected_formula = expected_name.formula.strip_prefix('=').unwrap_or(&expected_name.formula);
+        let found = actual_defined_names.iter().any(|actual| {
+            actual.name == expected_name.name
+                && actual.local_sheet_id == expected_name.local_sheet_id
+                && actual.hidden == expected_name.hidden
+                && (expected_name.name == "_xlnm._FilterDatabase"
+                    || actual.formula.strip_prefix('=').unwrap_or(&actual.formula) == expected_formula)
+        });
+        if !found {
+            return Err(format!(
+                "保存校验失败：命名区域 [{}] 的公式、作用域或 hidden 属性发生变化；已阻止输出",
+                expected_name.name
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -4166,6 +4340,11 @@ pub fn save_workbook_xlsx_safe(
 
     // 命名区域必须在保存前写入；工作表级名称通过“工作表名!名称”指定作用域。
     for defined_name in &wb.risk_info.defined_names {
+        // Excel 保留名称不能通过 rust_xlsxwriter::define_name() 写入；
+        // 这些名称在工作簿保存后以 OOXML definedName 节点恢复。
+        if defined_name.name.starts_with("_xlnm.") {
+            continue;
+        }
         if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
             return Err(format!(
                 "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
@@ -4200,6 +4379,7 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
+    restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_external_workbook_links(&tmp_path, &wb.risk_info.external_workbook_links)?;
     verify_xlsx_package_integrity(&tmp_path)?;
@@ -5133,6 +5313,57 @@ mod tests {
     }
 
     #[test]
+    fn safe_export_preserves_ooxml_builtin_defined_name_names_and_scope() {
+        let target = temp_test_path("builtin_defined_names_roundtrip.xlsx");
+        let workbook = WorkbookData {
+            file_name: "builtin.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo {
+                defined_names_count: 2,
+                defined_names: vec![
+                    DefinedName {
+                        name: "_xlnm.Print_Area".to_string(),
+                        formula: "'Data'!$A$1:$D$20".to_string(),
+                        local_sheet_id: Some(0),
+                        hidden: true,
+                    },
+                    DefinedName {
+                        name: "_xlnm._FilterDatabase".to_string(),
+                        formula: "'Data'!$A$1:$D$20".to_string(),
+                        local_sheet_id: Some(0),
+                        hidden: true,
+                    },
+                ],
+                ..Default::default()
+            },
+            sheets: vec![SheetData {
+                name: "Data".to_string(),
+                rows: vec![vec![CellValue::infer_from_text("value".to_string())]],
+                col_count: 1,
+                ..Default::default()
+            }],
+        };
+        let layouts = vec![SheetLayoutState::from_sheet(&workbook.sheets[0])];
+        save_workbook_xlsx_safe(&workbook, &layouts, &target, false).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let meta = parse_workbook_xml_meta(&mut archive);
+        assert_eq!(meta.defined_names.len(), 2);
+        for name in [
+            "_xlnm.Print_Area",
+            "_xlnm._FilterDatabase",
+        ] {
+            assert!(meta.defined_names.iter().any(|item| {
+                item.name == name
+                    && item.local_sheet_id == Some(0)
+                    && item.hidden
+                    && item.formula == "'Data'!$A$1:$D$20"
+            }), "missing or changed built-in name: {name}");
+        }
+        let _ = std::fs::remove_file(target);
+    }
+
+    #[test]
     fn defined_names_global_and_local_roundtrip() {
         let source = temp_test_path("defined_names_source.xlsx");
         let target = temp_test_path("defined_names_roundtrip.xlsx");
@@ -5353,11 +5584,11 @@ mod biff8_style_tests {
         );
         assert_eq!(
             parsed.defined_name_scopes,
-            vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
+            vec![(Some(0), true, Some("_xlnm._FilterDatabase".to_string()))]
         );
         assert_eq!(parsed.defined_name_record_count, 1);
         assert_eq!(parsed.defined_names.len(), 1);
-        assert_eq!(parsed.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(parsed.defined_names[0].name, "_xlnm._FilterDatabase");
         assert_eq!(parsed.defined_names[0].formula, "'S'!$A$3:$D$11");
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
@@ -5498,7 +5729,7 @@ mod biff8_style_tests {
             }],
         };
         assert!(apply_ole2_biff_styles(&path, &mut workbook));
-        assert_eq!(workbook.risk_info.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(workbook.risk_info.defined_names[0].name, "_xlnm._FilterDatabase");
         assert_eq!(workbook.risk_info.defined_names[0].local_sheet_id, Some(0));
         assert!(workbook.risk_info.defined_names[0].hidden);
         assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
@@ -5549,7 +5780,7 @@ mod biff8_style_tests {
         assert_eq!(workbook.risk_info.defined_names_count, 1);
         assert_eq!(workbook.risk_info.defined_names.len(), 1);
         let name = &workbook.risk_info.defined_names[0];
-        assert_eq!(name.name, "_FilterDatabase");
+        assert_eq!(name.name, "_xlnm._FilterDatabase");
         assert_eq!(name.formula, "'S'!$A$3:$D$11");
         assert_eq!(name.local_sheet_id, Some(0));
         assert!(name.hidden);
