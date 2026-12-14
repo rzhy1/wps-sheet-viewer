@@ -784,7 +784,8 @@ impl ViewerApp {
                 });
             });
         if confirm {
-            if let Err(err) = self.rename_sheet(idx, &self.rename_sheet_text.clone()) {
+            let new_name = self.rename_sheet_text.clone();
+            if let Err(err) = self.rename_sheet(idx, &new_name) {
                 self.status_toast = Some(err);
             }
         } else if cancel || !open {
