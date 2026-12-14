@@ -1669,6 +1669,122 @@ fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String>
     String::from_utf8(buf).ok()
 }
 
+fn parse_external_workbook_link(
+    archive: &mut ZipArchive<File>,
+    part_path: &str,
+) -> Option<crate::model::ExternalWorkbookLink> {
+    use crate::model::{ExternalWorkbookDefinedName, ExternalWorkbookLink};
+
+    let xml = read_zip_string(archive, part_path)?;
+    let (directory, file_name) = part_path.rsplit_once('/')?;
+    let rels_path = format!("{directory}/_rels/{file_name}.rels");
+    let rels_xml = read_zip_string(archive, &rels_path)?;
+    let mut target = None;
+    {
+        let mut reader = XmlReader::from_str(&rels_xml);
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(e) | Event::Empty(e) if e.name().as_ref() == "Relationship" => {
+                    let mut is_external_path = false;
+                    let mut candidate = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "Type" => {
+                                is_external_path = attr.normalized_value(XmlVersion::Implicit1_0)
+                                    .ok()?.ends_with("/externalLinkPath");
+                            }
+                            "Target" => {
+                                candidate = Some(attr.normalized_value(XmlVersion::Implicit1_0)
+                                    .ok()?.into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_external_path { target = candidate; }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+    }
+    if target.is_none() { return None; }
+
+    let mut sheet_names = Vec::new();
+    let mut defined_names = Vec::new();
+    let mut in_defined_names = false;
+    let mut current_defined_name: Option<ExternalWorkbookDefinedName> = None;
+    let mut reader = XmlReader::from_str(&xml);
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => match e.name().as_ref() {
+                "definedNames" => in_defined_names = true,
+                "definedName" if in_defined_names => {
+                    let mut name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            name = attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned();
+                        }
+                    }
+                    current_defined_name = Some(ExternalWorkbookDefinedName { name, formula: String::new() });
+                }
+                _ => {}
+            },
+            Event::Empty(e) => match e.name().as_ref() {
+                "sheetName" => {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "val" {
+                            sheet_names.push(attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned());
+                        }
+                    }
+                }
+                "definedName" if in_defined_names => {
+                    let mut name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "name" {
+                            name = attr.normalized_value(XmlVersion::Implicit1_0).ok()?.into_owned();
+                        }
+                    }
+                    defined_names.push(ExternalWorkbookDefinedName { name, formula: String::new() });
+                }
+                _ => {}
+            },
+            Event::Text(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    current.formula.push_str(e.as_ref());
+                }
+            }
+            Event::CData(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    current.formula.push_str(e.as_ref());
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(current) = current_defined_name.as_mut() {
+                    let reference = format!("&{};", e.as_ref());
+                    if let Ok(decoded) = quick_xml::escape::unescape(&reference) {
+                        current.formula.push_str(&decoded);
+                    } else {
+                        current.formula.push_str(&reference);
+                    }
+                }
+            }
+            Event::End(e) => match e.name().as_ref() {
+                "definedName" => {
+                    if let Some(current) = current_defined_name.take() {
+                        defined_names.push(current);
+                    }
+                }
+                "definedNames" => in_defined_names = false,
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Some(ExternalWorkbookLink { target, sheet_names, defined_names })
+}
+
+
 fn default_office_theme() -> Vec<[u8; 3]> {
     vec![
         [255, 255, 255], // 0: lt1
@@ -2896,6 +3012,25 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             if name.starts_with("xl/") && !supported_core_part {
                 workbook.risk_info.has_unsupported_parts = true;
             }
+    }
+
+    let external_link_parts: Vec<String> = archive.file_names()
+        .filter_map(|name| name.ok().map(|value| value.to_string()))
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("xl/externallinks/externallink")
+                && lower.ends_with(".xml")
+                && !lower.ends_with(".rels")
+        })
+        .collect();
+    for part in external_link_parts {
+        match parse_external_workbook_link(&mut archive, &part) {
+            Some(link) => workbook.risk_info.external_workbook_links.push(link),
+            None => {
+                workbook.risk_info.metadata_scan_incomplete = true;
+                workbook.risk_info.notes.push(format!("无法完整解析外部工作簿链接元数据: {part}"));
+            }
+        }
     }
 
     let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
