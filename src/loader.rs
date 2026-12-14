@@ -2279,6 +2279,35 @@ pub fn save_workbook_xlsx_safe(
         }
     }
 
+    // 命名区域必须在保存前写入；工作表级名称通过“工作表名!名称”指定作用域。
+    for defined_name in &wb.risk_info.defined_names {
+        if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
+            return Err(format!(
+                "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
+                defined_name.name
+            ));
+        }
+        let scoped_name = if let Some(sheet_idx) = defined_name.local_sheet_id {
+            let sheet_name = written_names.get(sheet_idx).ok_or_else(|| {
+                format!(
+                    "命名区域 [{}] 引用了不存在的工作表索引 {}",
+                    defined_name.name, sheet_idx
+                )
+            })?;
+            format!("'{}'!{}", sheet_name.replace('\'', "''"), defined_name.name)
+        } else {
+            defined_name.name.clone()
+        };
+        let formula = if defined_name.formula.trim_start().starts_with('=') {
+            defined_name.formula.clone()
+        } else {
+            format!("={}", defined_name.formula)
+        };
+        out_wb
+            .define_name(scoped_name, &formula)
+            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", defined_name.name))?;
+    }
+
     // 1. 写入临时文件
     out_wb
         .save(&tmp_path)
