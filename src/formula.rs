@@ -1,4 +1,4 @@
-use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+use crate::model::{CellKind, CellValue, WorkbookData};
 use crate::theme::parse_excel_coord;
 use std::collections::{HashMap, HashSet};
 
@@ -1013,20 +1013,12 @@ pub fn recalculate_workbook_incremental(
     apply_formula_results(workbook, &coords, &graph.cache);
 }
 
-/// 兼容旧调用方：不保留缓存的完整重算入口。
+/// 兼容旧测试：不保留缓存的完整重算入口。
+#[cfg(test)]
 pub fn recalculate_workbook(workbook: &mut WorkbookData) {
     recalculate_workbook_with_graph(workbook, &mut FormulaDependencyGraph::default());
 }
 
-/// 单工作表兼容入口，供不持有 WorkbookData 的独立调用方使用。
-pub fn recalculate_sheet(sheet: &mut SheetData) {
-    let mut workbook = WorkbookData::default();
-    workbook.sheets.push(sheet.clone());
-    recalculate_workbook(&mut workbook);
-    if let Some(updated) = workbook.sheets.into_iter().next() {
-        *sheet = updated;
-    }
-}
 
 #[cfg(test)]
 mod ref_error_tests {
