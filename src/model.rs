@@ -237,6 +237,8 @@ pub enum VAlign {
 pub struct CellStyle {
     pub bold: bool,
     pub italic: bool,
+    /// 字体下划线；读取 OOXML/BIFF 并在界面和 XLSX 导出中保留。
+    pub underline: bool,
     pub font_size: Option<f32>,
     pub font_color: Option<[u8; 3]>,
     pub bg_color: Option<[u8; 3]>,

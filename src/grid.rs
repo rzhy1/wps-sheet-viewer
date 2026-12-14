@@ -45,6 +45,7 @@ pub fn draw_spreadsheet_grid(
     sel_focus: &mut Option<(usize, usize)>,
     dragging_selection: &mut bool,
     dragging_row_selection: &mut bool,
+    dragging_col_selection: &mut bool,
     pending_scroll_to: &mut Option<(usize, usize, bool)>,
     resizing_col: &mut Option<(usize, f32, f32)>,
     resizing_row: &mut Option<(usize, f32, f32)>,
@@ -598,6 +599,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
+        dragging_col_selection,
         resizing_col,
         ctx_col,
     ) {
@@ -688,6 +690,7 @@ fn draw_col_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    dragging_col_selection: &mut bool,
     resizing_col: &mut Option<(usize, f32, f32)>,
     ctx_col: &mut Option<usize>,
 ) -> Option<GridCommand> {
@@ -843,6 +846,10 @@ fn draw_col_headers(
                 if let Some(&w) = layout.col_widths.get(c) {
                     *resizing_col = Some((c, pos.x, w));
                 }
+            } else if let Some(c) = hit_col_body(pos.x) {
+                *sel_anchor = Some((0, c));
+                *sel_focus = Some((display_rows.saturating_sub(1), c));
+                *dragging_col_selection = true;
             }
         }
     }
@@ -873,12 +880,32 @@ fn draw_col_headers(
         } else {
             *resizing_col = None;
         }
+    } else if *dragging_col_selection {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                if col_header_rect.contains(pos) || grid_rect.contains(pos) {
+                    if let Some(c) = hit_col_body(pos.x) {
+                        let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        *sel_anchor = Some((0, anchor_col));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    }
+                }
+            }
+        } else {
+            *dragging_col_selection = false;
+        }
     } else if hdr_resp.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = hdr_resp.interact_pointer_pos() {
             if find_divider(pos.x).is_none() {
                 if let Some(c) = hit_col_body(pos.x) {
-                    *sel_anchor = Some((0, c));
-                    *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                        let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        *sel_anchor = Some((0, anchor_col));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    } else {
+                        *sel_anchor = Some((0, c));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    }
                 }
             }
         }
@@ -1556,7 +1583,14 @@ fn paint_styled_text(
             VAlign::Center => rect.center().y - galley.rect.height() * 0.5,
             VAlign::Bottom => rect.bottom() - galley.rect.height() - 2.0 * zoom,
         };
-        clipped.galley(egui::pos2(gx, gy), galley, color);
+        clipped.galley(egui::pos2(gx, gy), galley.clone(), color);
+        if st.underline {
+            let y = gy + galley.rect.height() - 1.0 * zoom;
+            clipped.line_segment(
+                [egui::pos2(gx, y), egui::pos2(gx + galley.rect.width(), y)],
+                egui::Stroke::new((1.0 * zoom).max(0.7), color),
+            );
+        }
         return;
     }
 
@@ -1582,7 +1616,14 @@ fn paint_styled_text(
         (HAlign::Right, VAlign::Bottom) => egui::Align2::RIGHT_BOTTOM,
     };
 
-    clipped.text(egui::pos2(x, y), align, text, font, color);
+    let text_rect = clipped.text(egui::pos2(x, y), align, text, font, color);
+    if st.underline {
+        let underline_y = text_rect.bottom() - 1.0 * zoom;
+        clipped.line_segment(
+            [egui::pos2(text_rect.left(), underline_y), egui::pos2(text_rect.right(), underline_y)],
+            egui::Stroke::new((1.0 * zoom).max(0.7), color),
+        );
+    }
 }
 
 fn edge_stroke(edge: BorderEdge) -> Option<(egui::Stroke, BorderStyle)> {
