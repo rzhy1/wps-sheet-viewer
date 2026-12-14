@@ -96,6 +96,7 @@ enum Tok {
     RParen,
     Comma,
     Colon,
+    RefError,
 }
 
 fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
@@ -110,6 +111,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
             continue;
         }
         match c {
+            '#' if chars.get(i..i + 5).is_some_and(|s| s.iter().copied().collect::<String>().eq_ignore_ascii_case("#REF!")) => {
+                tokens.push(Tok::RefError);
+                i += 5;
+            }
             '+' => {
                 tokens.push(Tok::Plus);
                 i += 1;
@@ -426,6 +431,10 @@ impl<'a> Evaluator<'a> {
             return Err(());
         };
         match tok {
+            Tok::RefError => {
+                *p += 1;
+                Ok(FVal::Err("#REF!"))
+            }
             Tok::Num(n) => {
                 *p += 1;
                 Ok(FVal::Num(n))
@@ -813,5 +822,36 @@ pub fn recalculate_sheet(sheet: &mut SheetData) {
             };
             sheet.col_count = sheet.col_count.max(c + 1);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod ref_error_tests {
+    use super::recalculate_sheet;
+    use crate::model::{CellKind, SheetData};
+
+    #[test]
+    fn ref_error_is_evaluated_as_excel_error_value() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(0, 0, "=#REF!".to_string());
+        sheet.formulas.insert((0, 0), "=#REF!".to_string());
+
+        recalculate_sheet(&mut sheet);
+
+        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
+        assert_eq!(sheet.rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn ref_error_propagates_through_arithmetic() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(0, 0, "=#REF!+1".to_string());
+        sheet.formulas.insert((0, 0), "=#REF!+1".to_string());
+
+        recalculate_sheet(&mut sheet);
+
+        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
+        assert_eq!(sheet.rows[0][0].text, "#REF!");
     }
 }

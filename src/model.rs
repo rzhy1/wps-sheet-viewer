@@ -385,6 +385,64 @@ impl SheetData {
         self.rebuild_merge_map();
     }
 
+    /// Reorders complete worksheet rows and keeps formula positions and relative references aligned.
+    /// Returns false for invalid permutations or multi-row merged cells crossing the sorted region.
+    pub fn reorder_rows(&mut self, order: &[usize]) -> bool {
+        if order.len() != self.rows.len() {
+            return false;
+        }
+        let mut seen = vec![false; order.len()];
+        for &old_row in order {
+            if old_row >= order.len() || seen[old_row] {
+                return false;
+            }
+            seen[old_row] = true;
+        }
+        let mut row_map = vec![0usize; order.len()];
+        for (new_row, &old_row) in order.iter().enumerate() {
+            row_map[old_row] = new_row;
+        }
+        if self.merges.iter().any(|m| {
+            m.r0 != m.r1
+                && (m.r0..=m.r1).any(|r| row_map.get(r).is_some_and(|&nr| nr != r))
+        }) {
+            return false;
+        }
+
+        let old_rows = std::mem::take(&mut self.rows);
+        self.rows = order.iter().map(|&old_row| old_rows[old_row].clone()).collect();
+
+        let old_formulas = std::mem::take(&mut self.formulas);
+        for ((old_row, col), formula) in old_formulas {
+            if let Some(&new_row) = row_map.get(old_row) {
+                let delta = new_row as isize - old_row as isize;
+                self.formulas.insert(
+                    (new_row, col),
+                    translate_formula_for_row_move(&formula, delta),
+                );
+            }
+        }
+
+        for merge in &mut self.merges {
+            if merge.r0 == merge.r1 {
+                if let Some(&new_row) = row_map.get(merge.r0) {
+                    merge.r0 = new_row;
+                    merge.r1 = new_row;
+                }
+            }
+        }
+        let old_heights = std::mem::take(&mut self.row_heights_hint);
+        for (old_row, height) in old_heights {
+            if let Some(&new_row) = row_map.get(old_row) {
+                self.row_heights_hint.insert(new_row, height);
+            } else {
+                self.row_heights_hint.insert(old_row, height);
+            }
+        }
+        self.rebuild_merge_map();
+        true
+    }
+
     pub fn delete_col_at(&mut self, at: usize) {
         for row in &mut self.rows {
             if at < row.len() {
@@ -415,6 +473,87 @@ impl SheetData {
         });
         self.rebuild_merge_map();
     }
+}
+
+/// Adjusts relative row references when a formula cell moves with a sorted row.
+fn translate_formula_for_row_move(formula: &str, delta: isize) -> String {
+    if delta == 0 {
+        return formula.to_string();
+    }
+    let bytes = formula.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    let mut in_quotes = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+
+        let prev_is_ident = i > 0
+            && ((bytes[i - 1] as char).is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && (bytes[i] == b'$' || (bytes[i] as char).is_ascii_alphabetic()) {
+            let start_ref = i;
+            let mut j = i;
+            let col_is_absolute = bytes.get(j) == Some(&b'$');
+            if col_is_absolute {
+                j += 1;
+            }
+            let col_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_alphabetic() {
+                j += 1;
+            }
+            let col_end = j;
+            let row_is_absolute = bytes.get(j) == Some(&b'$');
+            if row_is_absolute {
+                j += 1;
+            }
+            let row_start = j;
+            while j < bytes.len() && (bytes[j] as char).is_ascii_digit() {
+                j += 1;
+            }
+
+            let next_is_ident = j < bytes.len()
+                && ((bytes[j] as char) == '('
+                    || (bytes[j] as char).is_ascii_alphanumeric()
+                    || bytes[j] == b'_');
+            if col_end > col_start
+                && col_end - col_start <= 3
+                && row_start < j
+                && !next_is_ident
+            {
+                if let Ok(row) = formula[row_start..j].parse::<usize>() {
+                    if row > 0 {
+                        if row_is_absolute {
+                            out.extend_from_slice(&bytes[start_ref..j]);
+                        } else if let Some(new_row) =
+                            (row as isize).checked_add(delta).filter(|value| *value > 0)
+                        {
+                            out.extend_from_slice(&bytes[start_ref..row_start]);
+                            out.extend_from_slice(new_row.to_string().as_bytes());
+                        } else {
+                            out.extend_from_slice(b"#REF!");
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|_| formula.to_string())
 }
 
 fn shift_formula_refs(
@@ -493,19 +632,55 @@ fn shift_formula_refs(
                     if valid && row_1based > 0 && col_idx > 0 {
                         let mut r0 = row_1based - 1;
                         let mut c0 = col_idx - 1;
+                        let prev_non_space = formula[..start]
+                            .bytes()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let next_non_space = formula[j..]
+                            .bytes()
+                            .find(|b| !b.is_ascii_whitespace());
+                        let is_range_end = prev_non_space == Some(b':');
+                        let is_range_start = next_non_space == Some(b':');
+                        let mut deleted_reference = false;
+
                         if let Some((at, delta)) = row_shift {
                             if delta > 0 && r0 >= at {
                                 r0 += delta as usize;
-                            } else if delta < 0 && r0 > at {
-                                r0 = r0.saturating_sub((-delta) as usize);
+                            } else if delta < 0 {
+                                if r0 > at {
+                                    r0 = r0.saturating_sub((-delta) as usize);
+                                } else if r0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        r0 = r0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
                             }
                         }
                         if let Some((at, delta)) = col_shift {
                             if delta > 0 && c0 >= at {
                                 c0 += delta as usize;
-                            } else if delta < 0 && c0 > at {
-                                c0 = c0.saturating_sub((-delta) as usize);
+                            } else if delta < 0 {
+                                if c0 > at {
+                                    c0 = c0.saturating_sub((-delta) as usize);
+                                } else if c0 == at {
+                                    if is_range_start && !is_range_end {
+                                        // 删除区域起点：后续单元格顶替起点，坐标不变。
+                                    } else if is_range_end && !is_range_start {
+                                        c0 = c0.saturating_sub(1);
+                                    } else {
+                                        deleted_reference = true;
+                                    }
+                                }
                             }
+                        }
+                        if deleted_reference {
+                            out.push_str("#REF!");
+                            i = row_end;
+                            continue;
                         }
                         if col_dollar {
                             out.push('$');
@@ -687,6 +862,10 @@ pub struct SheetLayoutState {
     pub col_filters: HashMap<usize, HashSet<String>>,
     pub filter_keep_header: bool,
     pub original_rows_backup: Option<Vec<Vec<CellValue>>>,
+    pub original_formulas_backup: Option<HashMap<(usize, usize), String>>,
+    pub original_row_heights_backup: Option<Vec<f32>>,
+    pub original_row_heights_hint_backup: Option<HashMap<usize, f32>>,
+    pub original_merges_backup: Option<Vec<MergeRange>>,
 }
 
 impl SheetLayoutState {
@@ -723,6 +902,10 @@ impl SheetLayoutState {
             col_filters: HashMap::new(),
             filter_keep_header: true,
             original_rows_backup: None,
+            original_formulas_backup: None,
+            original_row_heights_backup: None,
+            original_row_heights_hint_backup: None,
+            original_merges_backup: None,
         }
     }
 }
@@ -797,4 +980,95 @@ pub enum UndoAction {
         before: SheetSnapshot,
         after: SheetSnapshot,
     },
+}
+
+
+#[cfg(test)]
+mod formula_reference_edit_tests {
+    use super::shift_formula_refs;
+
+    #[test]
+    fn deleting_referenced_row_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=A3+1", Some((2, -1)), None),
+            "=#REF!+1"
+        );
+    }
+
+    #[test]
+    fn deleting_range_end_shrinks_range() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A1:A3)", Some((2, -1)), None),
+            "=SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn deleting_range_start_keeps_next_row_at_range_start() {
+        assert_eq!(
+            shift_formula_refs("=SUM(A3:A5)", Some((2, -1)), None),
+            "=SUM(A3:A4)"
+        );
+    }
+
+    #[test]
+    fn deleting_referenced_column_turns_single_cell_reference_into_ref_error() {
+        assert_eq!(
+            shift_formula_refs("=B1+2", None, Some((1, -1))),
+            "=#REF!+2"
+        );
+    }
+
+    #[test]
+    fn references_inside_string_literals_are_not_changed() {
+        assert_eq!(
+            shift_formula_refs("=\"A3\"&A3", Some((2, -1)), None),
+            "=\"A3\"&#REF!"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod row_sort_formula_tests {
+    use super::{translate_formula_for_row_move, CellValue, SheetData};
+
+    #[test]
+    fn moved_formula_adjusts_relative_row_references() {
+        assert_eq!(translate_formula_for_row_move("=A2+$B3+C$4+$D$5", 2), "=A4+$B5+C$4+$D$5");
+    }
+
+    #[test]
+    fn moved_formula_preserves_string_literals_and_sheet_names() {
+        assert_eq!(
+            translate_formula_for_row_move("='销售 数据'!A2&\"A2\"+Sheet2!B3", -1),
+            "='销售 数据'!A1&\"A2\"+Sheet2!B2"
+        );
+    }
+
+    #[test]
+    fn moved_formula_does_not_allow_row_zero() {
+        assert_eq!(translate_formula_for_row_move("=A1+1", -1), "=#REF!+1");
+    }
+
+    #[test]
+    fn reorder_rows_moves_formula_positions_and_rebases_formula() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("a".into())],
+            vec![CellValue::infer_from_text("b".into())],
+            vec![CellValue::infer_from_text("c".into())],
+        ];
+        sheet.formulas.insert((1, 1), "=A2*2".into());
+        assert!(sheet.reorder_rows(&[0, 2, 1]));
+        assert_eq!(sheet.rows[1][0].text, "c");
+        assert_eq!(sheet.formulas.get(&(2, 1)).map(String::as_str), Some("=A3*2"));
+    }
+
+    #[test]
+    fn reorder_rows_rejects_invalid_permutation() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![], vec![]];
+        assert!(!sheet.reorder_rows(&[0, 0]));
+    }
 }
