@@ -98,6 +98,8 @@ pub struct ViewerApp {
     pub filter_modal: Option<FilterModalState>,
     pub pending_overwrite_path: Option<PathBuf>,
     pub pending_open_path: Option<PathBuf>,
+    pub rename_sheet_idx: Option<usize>,
+    pub rename_sheet_text: String,
 
     // 就地单元格编辑
     pub editing_cell: Option<(usize, usize)>,
@@ -157,6 +159,8 @@ impl ViewerApp {
             filter_modal: None,
             pending_overwrite_path: None,
             pending_open_path: None,
+            rename_sheet_idx: None,
+            rename_sheet_text: String::new(),
             editing_cell: None,
             editing_text: String::new(),
             editing_just_started: false,
@@ -171,6 +175,63 @@ impl ViewerApp {
             error_msg: None,
             status_toast: None,
         }
+    }
+
+    pub fn rename_sheet(&mut self, idx: usize, requested_name: &str) -> Result<(), String> {
+        let name = requested_name.trim();
+        if name.is_empty() {
+            return Err("工作表名称不能为空".to_string());
+        }
+        if name.chars().count() > 31 {
+            return Err("工作表名称不能超过 31 个字符".to_string());
+        }
+        if name.chars().any(|c| matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')) {
+            return Err("工作表名称不能包含 [ ] : * ? / \\\\ 字符".to_string());
+        }
+        let Some(wb) = self.workbook.as_ref() else {
+            return Err("当前没有打开工作簿".to_string());
+        };
+        if idx >= wb.sheets.len() {
+            return Err("工作表不存在".to_string());
+        }
+        if wb.sheets.iter().enumerate().any(|(i, s)| i != idx && s.name.eq_ignore_ascii_case(name)) {
+            return Err("工作表名称不能与其他工作表重复".to_string());
+        }
+        let old_name = wb.sheets[idx].name.clone();
+        if old_name != name {
+            self.workbook.as_mut().unwrap().sheets[idx].name = name.to_string();
+            self.is_dirty = true;
+            self.status_toast = Some(format!("工作表已重命名：{old_name} → {name}"));
+        }
+        self.rename_sheet_idx = None;
+        Ok(())
+    }
+
+    pub fn hide_sheet(&mut self, idx: usize) -> Result<(), String> {
+        let Some(wb) = self.workbook.as_ref() else { return Err("当前没有打开工作簿".to_string()) };
+        if idx >= wb.sheets.len() { return Err("工作表不存在".to_string()); }
+        if wb.sheets[idx].hidden { return Ok(()); }
+        if wb.sheets.iter().filter(|s| !s.hidden).count() <= 1 {
+            return Err("至少保留一个可见工作表".to_string());
+        }
+        self.workbook.as_mut().unwrap().sheets[idx].hidden = true;
+        if self.active_sheet == idx {
+            self.active_sheet = self.workbook.as_ref().unwrap().sheets.iter().position(|s| !s.hidden).unwrap_or(0);
+            self.select_single_cell(Some((0, 0)), false);
+        }
+        self.is_dirty = true;
+        self.status_toast = Some("工作表已隐藏；可在其他工作表标签的右键菜单中取消隐藏".to_string());
+        Ok(())
+    }
+
+    pub fn unhide_sheet(&mut self, idx: usize) -> Result<(), String> {
+        let Some(wb) = self.workbook.as_ref() else { return Err("当前没有打开工作簿".to_string()) };
+        if idx >= wb.sheets.len() { return Err("工作表不存在".to_string()); }
+        if !wb.sheets[idx].hidden { return Ok(()); }
+        self.workbook.as_mut().unwrap().sheets[idx].hidden = false;
+        self.is_dirty = true;
+        self.status_toast = Some(format!("已取消隐藏工作表：{}", self.workbook.as_ref().unwrap().sheets[idx].name));
+        Ok(())
     }
 
     pub fn start_async_open(&mut self, path: PathBuf) {
@@ -218,9 +279,9 @@ impl ViewerApp {
                         self.current_path = Some(path);
                         self.sheet_layouts =
                             wb.sheets.iter().map(SheetLayoutState::from_sheet).collect();
+                        self.active_sheet = wb.sheets.iter().position(|s| !s.hidden).unwrap_or(0);
                         self.workbook = Some(wb);
                         self.formula_graph = FormulaDependencyGraph::default();
-                        self.active_sheet = 0;
                         self.is_dirty = false;
                         self.undo_stack.clear();
                         self.redo_stack.clear();
