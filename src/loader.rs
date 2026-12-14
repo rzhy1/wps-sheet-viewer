@@ -386,20 +386,23 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     let Some(parsed) = load_ole2_biff_style_data(path) else {
         return false;
     };
+    let mut matched_sheet = false;
     for sheet in &mut workbook.sheets {
+        let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) else {
+            continue;
+        };
+        matched_sheet = true;
         sheet.styles = parsed.styles.clone();
-        if let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) {
-            for (&(row, col), &xf_index) in cell_styles {
-                let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
-                    continue;
-                };
-                if let Some(cell) = sheet.rows.get_mut(row).and_then(|line| line.get_mut(col)) {
-                    cell.style_idx = style_idx;
-                }
+        for (&(row, col), &xf_index) in cell_styles {
+            let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
+                continue;
+            };
+            if let Some(cell) = sheet.rows.get_mut(row).and_then(|line| line.get_mut(col)) {
+                cell.style_idx = style_idx;
             }
         }
     }
-    true
+    matched_sheet
 }
 
 fn sniff_container(path: &Path) -> std::io::Result<ContainerKind> {
@@ -3321,4 +3324,23 @@ mod biff8_style_tests {
         append_record(&mut encrypted, 0x002F, &[0; 4]);
         assert!(parse_biff8_style_data(&encrypted).is_none());
     }
+    #[test]
+    fn reads_workbook_stream_from_ole2_compound_file() {
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_biff_style_{}.et",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let stream_data = synthetic_biff8_stream();
+        {
+            let mut compound = cfb::create(&path).unwrap();
+            let mut stream = compound.create_stream("/Workbook").unwrap();
+            stream.write_all(&stream_data).unwrap();
+        }
+        let parsed = load_ole2_biff_style_data(&path).expect("BIFF style stream");
+        assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
+        assert!(parsed.styles.len() > 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
 }
