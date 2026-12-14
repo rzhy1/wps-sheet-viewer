@@ -3346,6 +3346,11 @@ mod biff8_style_tests {
     }
 
     #[test]
+    fn decodes_biff8_compressed_unicode_as_latin1_codepoints() {
+        assert_eq!(decode_biff8_chars(&[0xE9], 1, 0).as_deref(), Some("é"));
+    }
+
+    #[test]
     fn rejects_truncated_or_encrypted_biff_streams_without_panicking() {
         assert!(parse_biff8_style_data(&[0x09, 0x08, 0xFF]).is_none());
         let mut encrypted = Vec::new();
