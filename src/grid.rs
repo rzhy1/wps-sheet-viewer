@@ -45,6 +45,7 @@ pub fn draw_spreadsheet_grid(
     sel_focus: &mut Option<(usize, usize)>,
     dragging_selection: &mut bool,
     dragging_row_selection: &mut bool,
+    dragging_col_selection: &mut bool,
     pending_scroll_to: &mut Option<(usize, usize, bool)>,
     resizing_col: &mut Option<(usize, f32, f32)>,
     resizing_row: &mut Option<(usize, f32, f32)>,
@@ -843,6 +844,10 @@ fn draw_col_headers(
                 if let Some(&w) = layout.col_widths.get(c) {
                     *resizing_col = Some((c, pos.x, w));
                 }
+            } else if let Some(c) = hit_col_body(pos.x) {
+                *sel_anchor = Some((0, c));
+                *sel_focus = Some((display_rows.saturating_sub(1), c));
+                *dragging_col_selection = true;
             }
         }
     }
@@ -873,12 +878,32 @@ fn draw_col_headers(
         } else {
             *resizing_col = None;
         }
+    } else if *dragging_col_selection {
+        if ui.input(|i| i.pointer.primary_down()) {
+            if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                if col_header_rect.contains(pos) || grid_rect.contains(pos) {
+                    if let Some(c) = hit_col_body(pos.x) {
+                        let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        *sel_anchor = Some((0, anchor_col));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    }
+                }
+            }
+        } else {
+            *dragging_col_selection = false;
+        }
     } else if hdr_resp.clicked_by(egui::PointerButton::Primary) {
         if let Some(pos) = hdr_resp.interact_pointer_pos() {
             if find_divider(pos.x).is_none() {
                 if let Some(c) = hit_col_body(pos.x) {
-                    *sel_anchor = Some((0, c));
-                    *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                        let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        *sel_anchor = Some((0, anchor_col));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    } else {
+                        *sel_anchor = Some((0, c));
+                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                    }
                 }
             }
         }
