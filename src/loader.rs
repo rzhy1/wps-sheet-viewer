@@ -2607,16 +2607,16 @@ fn restore_defined_name_hidden_in_workbook_xml(
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref().ends_with(b"definedName") => {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref().ends_with("definedName") => {
                 let mut name = String::new();
                 let mut local_sheet_id = None;
                 let mut hidden_value = None;
                 for attr in e.attributes().flatten() {
                     if let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) {
                         match attr.key.as_ref() {
-                            b"name" => name = value.into_owned(),
-                            b"localSheetId" => local_sheet_id = value.parse::<usize>().ok(),
-                            b"hidden" => hidden_value = Some(value.into_owned()),
+                            "name" => name = value.into_owned(),
+                            "localSheetId" => local_sheet_id = value.parse::<usize>().ok(),
+                            "hidden" => hidden_value = Some(value.into_owned()),
                             _ => {}
                         }
                     }
