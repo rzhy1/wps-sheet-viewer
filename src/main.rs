@@ -185,7 +185,7 @@ impl ViewerApp {
         if name.chars().count() > 31 {
             return Err("工作表名称不能超过 31 个字符".to_string());
         }
-        if name.chars().any(|c| matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\\\')) {
+        if name.chars().any(|c| matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\')) {
             return Err("工作表名称不能包含 [ ] : * ? / \\\\ 字符".to_string());
         }
         let Some(wb) = self.workbook.as_ref() else {
