@@ -1115,6 +1115,8 @@ fn draw_row_headers(
                             vr
                         };
                         if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                            let anchor_row = sel_anchor.map(|(r, _)| r).unwrap_or(real_r);
+                            *sel_anchor = Some((anchor_row, 0));
                             *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
                         } else {
                             *sel_anchor = Some((real_r, 0));
