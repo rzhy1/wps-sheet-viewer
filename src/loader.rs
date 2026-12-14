@@ -283,6 +283,7 @@ where
 
     let mut risk_info = WorkbookRiskInfo::default();
     risk_info.defined_names_count = defined_names_count;
+    risk_info.hidden_sheets_count = sheets.iter().filter(|sheet| sheet.hidden).count();
     if sheets.iter().any(|sheet| {
         sheet_visibility.get(&sheet.name) == Some(&SheetVisible::VeryHidden)
     }) {
