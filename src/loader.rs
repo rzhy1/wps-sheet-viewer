@@ -2589,6 +2589,130 @@ fn restore_auto_filter_xml(path: &Path, sheets: &[SheetData]) -> Result<(), Stri
     Ok(())
 }
 
+
+fn restore_defined_name_hidden_in_workbook_xml(
+    xml: &str,
+    defined_names: &[DefinedName],
+) -> Result<String, String> {
+    let hidden: HashSet<(String, Option<usize>)> = defined_names
+        .iter()
+        .filter(|name| name.hidden)
+        .map(|name| (name.name.clone(), name.local_sheet_id))
+        .collect();
+    if hidden.is_empty() {
+        return Ok(xml.to_string());
+    }
+
+    let mut reader = XmlReader::from_str(xml);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref().ends_with(b"definedName") => {
+                let mut name = String::new();
+                let mut local_sheet_id = None;
+                let mut hidden_value = None;
+                for attr in e.attributes().flatten() {
+                    if let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                        match attr.key.as_ref() {
+                            b"name" => name = value.into_owned(),
+                            b"localSheetId" => local_sheet_id = value.parse::<usize>().ok(),
+                            b"hidden" => hidden_value = Some(value.into_owned()),
+                            _ => {}
+                        }
+                    }
+                }
+                if hidden.contains(&(name, local_sheet_id)) {
+                    let end = reader.buffer_position() as usize;
+                    let start = xml[..end].rfind('<')
+                        .ok_or_else(|| "定位 definedName XML 起始标签失败".to_string())?;
+                    let tag_end = xml[start..end].rfind('>')
+                        .map(|offset| start + offset)
+                        .ok_or_else(|| "定位 definedName XML 标签结束符失败".to_string())?;
+                    let tag = &xml[start..=tag_end];
+                    let replacement = if hidden_value.as_deref() == Some("1")
+                        || hidden_value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                    {
+                        tag.to_string()
+                    } else if let Some(attr_pos) = tag.find("hidden") {
+                        let value_start = tag[attr_pos..].find('=')
+                            .map(|offset| attr_pos + offset + 1)
+                            .ok_or_else(|| "解析 definedName hidden 属性失败".to_string())?;
+                        let quote_pos = tag[value_start..].find(['"', '\''])
+                            .map(|offset| value_start + offset)
+                            .ok_or_else(|| "解析 definedName hidden 属性引号失败".to_string())?;
+                        let quote = tag.as_bytes()[quote_pos] as char;
+                        let value_end = tag[quote_pos + 1..].find(quote)
+                            .map(|offset| quote_pos + 1 + offset)
+                            .ok_or_else(|| "解析 definedName hidden 属性值失败".to_string())?;
+                        let mut updated = tag.to_string();
+                        updated.replace_range(quote_pos + 1..value_end, "1");
+                        updated
+                    } else {
+                        let insert_at = if tag.ends_with("/>") { tag.len() - 2 } else { tag.len() - 1 };
+                        let mut updated = tag.to_string();
+                        updated.insert_str(insert_at, " hidden=\"1\"");
+                        updated
+                    };
+                    if replacement != tag {
+                        edits.push((start, tag_end + 1, replacement));
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("解析 workbook.xml 失败: {error}")),
+            _ => {}
+        }
+    }
+
+    let mut output = xml.to_string();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        output.replace_range(start..end, &replacement);
+    }
+    Ok(output)
+}
+
+/// 将模型中的命名定义 hidden 属性注回 workbook.xml，避免写入器丢失该 OOXML 属性。
+fn restore_defined_name_hidden_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
+    if !defined_names.iter().any(|name| name.hidden) {
+        return Ok(());
+    }
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let rewrite_path = path.with_extension("definednames.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path).map_err(|e| format!("创建命名定义临时文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut found_workbook = false;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+        if !is_dir && name == "xl/workbook.xml" {
+            let xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+            data = restore_defined_name_hidden_in_workbook_xml(&xml, defined_names)?.into_bytes();
+            found_workbook = true;
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 目录失败: {e}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件内容失败: {e}"))?;
+        }
+    }
+    if !found_workbook {
+        return Err("导出 XLSX 缺少 xl/workbook.xml，无法恢复命名定义 hidden 属性".to_string());
+    }
+    writer.finish().map_err(|e| format!("完成 XLSX ZIP 重写失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let Ok(file) = File::open(path) else {
         workbook.risk_info.metadata_scan_incomplete = true;
@@ -2697,12 +2821,6 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             "已读取 {} 个工作簿级/工作表级命名区域定义；保存时将保留名称与引用公式。",
             meta.defined_names.len()
         ));
-        if meta.defined_names.iter().any(|name| name.hidden) {
-            workbook.risk_info.has_unsupported_parts = true;
-            workbook.risk_info.notes.push(
-                "部分命名区域带有 hidden 标记；当前 XLSX 写入器无法保留该隐藏标记。".to_string(),
-            );
-        }
     }
 
     for (idx, sheet) in workbook.sheets.iter_mut().enumerate() {
@@ -3569,6 +3687,7 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
+    restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
     verify_saved_xlsx(&tmp_path, wb, &written_names)?;
 
     // 3. 若目标已存在且需要备份，先生成 .bak 备份
@@ -4274,6 +4393,39 @@ mod tests {
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&bak_path);
     }
+    #[test]
+    fn defined_name_hidden_attribute_survives_read_save_and_reopen() {
+        let source = temp_test_path("defined_name_hidden_source.xlsx");
+        let target = temp_test_path("defined_name_hidden_roundtrip.xlsx");
+        let mut source_wb = Workbook::new();
+        source_wb.add_worksheet().set_name("Data").unwrap();
+        source_wb.define_name("VisibleRate", "=0.05").unwrap();
+        source_wb.define_name("HiddenRate", "=0.08").unwrap();
+        source_wb.save(&source).unwrap();
+
+        let mut loaded = load_spreadsheet(&source).unwrap();
+        let hidden = loaded.risk_info.defined_names.iter_mut()
+            .find(|name| name.name == "HiddenRate")
+            .expect("HiddenRate should be loaded");
+        hidden.hidden = true;
+
+        let layouts = vec![SheetLayoutState::from_sheet(&loaded.sheets[0])];
+        save_workbook_xlsx_safe(&loaded, &layouts, &target, false).unwrap();
+
+        let reopened = load_spreadsheet(&target).unwrap();
+        assert!(reopened.risk_info.defined_names.iter().any(|name| {
+            name.name == "HiddenRate" && name.hidden && name.formula == "0.08"
+        }));
+        assert!(reopened.risk_info.defined_names.iter().any(|name| {
+            name.name == "VisibleRate" && !name.hidden && name.formula == "0.05"
+        }));
+        assert!(!reopened.risk_info.loss_warnings(SourceFormat::Xlsx)
+            .iter().any(|warning| warning.contains("hidden 标记")));
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
+    }
+
     #[test]
     fn defined_names_global_and_local_roundtrip() {
         let source = temp_test_path("defined_names_source.xlsx");
