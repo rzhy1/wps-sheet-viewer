@@ -262,6 +262,10 @@ pub struct SheetData {
     pub row_heights_hint: HashMap<usize, f32>,
     pub hidden_rows_hint: HashSet<usize>,
     pub hidden_cols_hint: HashSet<usize>,
+    /// XLSX OOXML 冻结窗格提示：冻结的顶部行数。
+    pub freeze_rows_hint: usize,
+    /// XLSX OOXML 冻结窗格提示：冻结的左侧列数。
+    pub freeze_cols_hint: usize,
     pub col_count: usize,
 }
 
@@ -279,6 +283,8 @@ impl Default for SheetData {
             row_heights_hint: HashMap::new(),
             hidden_rows_hint: HashSet::new(),
             hidden_cols_hint: HashSet::new(),
+            freeze_rows_hint: 0,
+            freeze_cols_hint: 0,
             col_count: 0,
         }
     }
@@ -900,8 +906,8 @@ impl SheetLayoutState {
             col_widths,
             row_heights,
             hidden_cols: sheet.hidden_cols_hint.clone(),
-            freeze_rows: 0,
-            freeze_cols: 0,
+            freeze_rows: sheet.freeze_rows_hint,
+            freeze_cols: sheet.freeze_cols_hint,
             col_formats: HashMap::new(),
             col_filters: HashMap::new(),
             filter_keep_header: true,

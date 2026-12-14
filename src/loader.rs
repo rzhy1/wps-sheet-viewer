@@ -277,6 +277,8 @@ where
             row_heights_hint: HashMap::new(),
             hidden_rows_hint: HashSet::new(),
             hidden_cols_hint: HashSet::new(),
+            freeze_rows_hint: 0,
+            freeze_cols_hint: 0,
             col_count,
         };
         sheet.rebuild_merge_map();
@@ -1417,6 +1419,38 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     "conditionalFormatting" => {
                         workbook.risk_info.has_conditional_formatting = true;
                     }
+                    "pane" => {
+                        let mut state = None;
+                        let mut x_split = None;
+                        let mut y_split = None;
+                        let mut invalid_split = false;
+                        for a in e.attributes().flatten() {
+                            let Ok(value) = std::str::from_utf8(a.value.as_bytes()) else {
+                                continue;
+                            };
+                            match a.key.as_ref() {
+                                "state" => state = Some(value.to_string()),
+                                "xSplit" => match value.parse::<usize>() {
+                                    Ok(v) => x_split = Some(v),
+                                    Err(_) => invalid_split = true,
+                                },
+                                "ySplit" => match value.parse::<usize>() {
+                                    Ok(v) => y_split = Some(v),
+                                    Err(_) => invalid_split = true,
+                                },
+                                _ => {}
+                            }
+                        }
+                        if invalid_split {
+                            workbook.risk_info.metadata_scan_incomplete = true;
+                        } else if matches!(state.as_deref(), Some("frozen" | "frozenSplit")) {
+                            sheet.freeze_cols_hint = x_split.unwrap_or(0);
+                            sheet.freeze_rows_hint = y_split.unwrap_or(0);
+                        } else {
+                            // 普通 split pane 不能等同于冻结窗格；当前模型不支持时明确标记风险。
+                            workbook.risk_info.has_unsupported_parts = true;
+                        }
+                    }
                     "hyperlink" | "autoFilter" | "sheetProtection" | "tableParts"
                     | "pageSetup" | "pageMargins" | "printOptions" | "headerFooter"
                     | "drawing" | "legacyDrawing" | "oleObjects" | "controls" | "extLst" => {
@@ -2197,6 +2231,48 @@ mod tests {
     }
 
     #[test]
+    fn test_freeze_panes_roundtrip_rows_columns_and_both() {
+        let path = temp_test_path("freeze_panes_roundtrip.xlsx");
+        let cases = [
+            ("冻结首行", 1usize, 0usize),
+            ("冻结首列", 0usize, 1usize),
+            ("同时冻结首行首列", 1usize, 1usize),
+        ];
+        let sheets: Vec<SheetData> = cases
+            .iter()
+            .map(|(name, rows, cols)| SheetData {
+                name: (*name).to_string(),
+                rows: vec![vec![CellValue::infer_from_text("测试".to_string())]],
+                freeze_rows_hint: *rows,
+                freeze_cols_hint: *cols,
+                col_count: 1,
+                ..Default::default()
+            })
+            .collect();
+        let workbook = WorkbookData {
+            file_name: "freeze_panes_roundtrip.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets,
+        };
+        let layouts: Vec<SheetLayoutState> = workbook
+            .sheets
+            .iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        assert_eq!(reopened.sheets.len(), cases.len());
+        for (sheet, (name, expected_rows, expected_cols)) in reopened.sheets.iter().zip(cases) {
+            assert_eq!(sheet.name, name);
+            assert_eq!(sheet.freeze_rows_hint, expected_rows, "{}", name);
+            assert_eq!(sheet.freeze_cols_hint, expected_cols, "{}", name);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_1904_date_serial_is_normalized_for_xlsx_output() {
         let date = CellValue {
             text: "1905-03-24".to_string(),
@@ -2404,6 +2480,8 @@ mod tests {
             row_heights_hint: HashMap::new(),
             hidden_rows_hint: HashSet::new(),
             hidden_cols_hint: HashSet::new(),
+            freeze_rows_hint: 0,
+            freeze_cols_hint: 0,
             col_count: 2,
         };
         sheet1.hidden_rows_hint.insert(1);
