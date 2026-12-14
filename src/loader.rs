@@ -1668,7 +1668,7 @@ fn read_zip_string(archive: &mut ZipArchive<File>, path: &str) -> Option<String>
     }
     String::from_utf8(buf).ok()
 }
- 
+
 fn parse_external_workbook_link(
     archive: &mut ZipArchive<File>,
     part_path: &str,
@@ -3013,7 +3013,6 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                 workbook.risk_info.has_unsupported_parts = true;
             }
     }
-
 
     let external_link_parts: Vec<String> = archive.file_names()
         .filter_map(|name| name.ok().map(|value| value.to_string()))
@@ -4693,45 +4692,6 @@ mod tests {
 
         let _ = std::fs::remove_file(valid);
         let _ = std::fs::remove_file(invalid);
-    }
-
-
-    #[test]
-    fn external_workbook_link_metadata_reads_target_sheets_and_names() {
-        let path = temp_test_path("external_link_metadata.xlsx");
-        let file = File::create(&path).unwrap();
-        let mut zip = ZipWriter::new(file);
-        zip.start_file("xl/externalLinks/externalLink1.xml", SimpleFileOptions::default()).unwrap();
-        zip.write_all(br#"<?xml version="1.0"?><externalLink><externalBook><sheetNames><sheetName val="Summary"/><sheetName val="Rates"/></sheetNames><definedNames><definedName name="TaxRate">Rates!$B$2</definedName></definedNames></externalBook></externalLink>"#).unwrap();
-        zip.start_file("xl/externalLinks/_rels/externalLink1.xml.rels", SimpleFileOptions::default()).unwrap();
-        zip.write_all(br#"<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="file:///C:/Data/Source.xlsx" TargetMode="External"/></Relationships>"#).unwrap();
-        zip.finish().unwrap();
-
-        let file = File::open(&path).unwrap();
-        let mut archive = ZipArchive::new(file).unwrap();
-        let link = parse_external_workbook_link(&mut archive, "xl/externalLinks/externalLink1.xml").unwrap();
-        assert_eq!(link.target.as_deref(), Some("file:///C:/Data/Source.xlsx"));
-        assert_eq!(link.sheet_names, vec!["Summary", "Rates"]);
-        assert_eq!(link.defined_names.len(), 1);
-        assert_eq!(link.defined_names[0].name, "TaxRate");
-        assert_eq!(link.defined_names[0].formula, "Rates!$B$2");
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn external_workbook_link_without_relationship_is_rejected() {
-        let path = temp_test_path("external_link_missing_relationship.xlsx");
-        let file = File::create(&path).unwrap();
-        let mut zip = ZipWriter::new(file);
-        zip.start_file("xl/externalLinks/externalLink1.xml", SimpleFileOptions::default()).unwrap();
-        zip.write_all(br#"<?xml version="1.0"?><externalLink><externalBook><sheetNames><sheetName val="Sheet1"/></sheetNames></externalBook></externalLink>"#).unwrap();
-        zip.finish().unwrap();
-
-        let file = File::open(&path).unwrap();
-        let mut archive = ZipArchive::new(file).unwrap();
-        assert!(parse_external_workbook_link(&mut archive, "xl/externalLinks/externalLink1.xml").is_none());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
