@@ -1257,19 +1257,21 @@ fn parse_workbook_xml_meta(archive: &mut ZipArchive<File>) -> WorkbookXmlMeta {
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(current) = current_defined_name.as_mut() {
-                        if let Ok(decoded) = e.decode() {
-                            if let Ok(unescaped) = quick_xml::escape::unescape(&decoded) {
-                                current.formula.push_str(&unescaped);
-                            } else {
-                                current.formula.push_str(&decoded);
-                            }
-                        }
+                        current.formula.push_str(e.as_ref());
                     }
                 }
                 Ok(Event::CData(e)) => {
                     if let Some(current) = current_defined_name.as_mut() {
-                        if let Ok(decoded) = e.decode() {
+                        current.formula.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::GeneralRef(e)) => {
+                    if let Some(current) = current_defined_name.as_mut() {
+                        let reference = format!("&{};", e.as_ref());
+                        if let Ok(decoded) = quick_xml::escape::unescape(&reference) {
                             current.formula.push_str(&decoded);
+                        } else {
+                            current.formula.push_str(&reference);
                         }
                     }
                 }
