@@ -66,6 +66,10 @@ pub struct ExternalWorkbookLink {
     pub target: Option<String>,
     pub sheet_names: Vec<String>,
     pub defined_names: Vec<ExternalWorkbookDefinedName>,
+    /// 原始 OOXML externalLink 部件路径与字节；BIFF 来源为空。
+    pub ooxml_part_path: Option<String>,
+    pub ooxml_xml: Option<Vec<u8>>,
+    pub ooxml_rels_xml: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Default, Debug)]
