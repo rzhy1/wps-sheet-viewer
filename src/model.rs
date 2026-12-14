@@ -980,6 +980,7 @@ pub struct SheetSnapshot {
     pub rows: Vec<Vec<CellValue>>,
     pub formulas: HashMap<(usize, usize), String>,
     pub merges: Vec<MergeRange>,
+    pub styles: Vec<CellStyle>,
     pub col_count: usize,
     pub col_widths: Vec<f32>,
     pub row_heights: Vec<f32>,
