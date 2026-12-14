@@ -2926,4 +2926,43 @@ mod tests {
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(&bak_path);
     }
+    #[test]
+    fn defined_names_global_and_local_roundtrip() {
+        let source = temp_test_path("defined_names_source.xlsx");
+        let target = temp_test_path("defined_names_roundtrip.xlsx");
+        let mut source_wb = Workbook::new();
+        source_wb.add_worksheet().set_name("Data").unwrap();
+        source_wb.define_name("TaxRate", "=0.05").unwrap();
+        source_wb
+            .define_name("Data!Sales", "=Data!$A$1:$A$2")
+            .unwrap();
+        source_wb.save(&source).unwrap();
+
+        let loaded = load_spreadsheet(&source).unwrap();
+        assert_eq!(loaded.risk_info.defined_names_count, 2);
+        assert_eq!(loaded.risk_info.defined_names.len(), 2);
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
+        }));
+        assert!(loaded.risk_info.defined_names.iter().any(|name| {
+            name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+
+        let layouts = vec![SheetLayoutState::from_sheet(&loaded.sheets[0])];
+        save_workbook_xlsx_safe(&loaded, &layouts, &target, false).unwrap();
+
+        let mut archive = ZipArchive::new(File::open(&target).unwrap()).unwrap();
+        let meta = parse_workbook_xml_meta(&mut archive);
+        assert_eq!(meta.defined_names_count, 2);
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "TaxRate" && name.local_sheet_id.is_none() && name.formula == "0.05"
+        }));
+        assert!(meta.defined_names.iter().any(|name| {
+            name.name == "Sales" && name.local_sheet_id == Some(0)
+        }));
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&target);
+    }
+
 }
