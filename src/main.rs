@@ -7,7 +7,7 @@ mod ribbon;
 mod theme;
 
 use eframe::egui;
-use formula::recalculate_workbook;
+use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
@@ -58,6 +58,7 @@ pub struct ViewerApp {
     pub current_path: Option<PathBuf>,
     pub recent_files: Vec<PathBuf>,
     pub workbook: Option<WorkbookData>,
+    formula_graph: FormulaDependencyGraph,
     pub active_sheet: usize,
     pub sheet_layouts: Vec<SheetLayoutState>,
     pub is_dirty: bool,
@@ -126,6 +127,7 @@ impl ViewerApp {
             current_path: None,
             recent_files: Vec::new(),
             workbook: None,
+            formula_graph: FormulaDependencyGraph::default(),
             active_sheet: 0,
             sheet_layouts: Vec::new(),
             is_dirty: false,
@@ -217,6 +219,7 @@ impl ViewerApp {
                         self.sheet_layouts =
                             wb.sheets.iter().map(SheetLayoutState::from_sheet).collect();
                         self.workbook = Some(wb);
+                        self.formula_graph = FormulaDependencyGraph::default();
                         self.active_sheet = 0;
                         self.is_dirty = false;
                         self.undo_stack.clear();
@@ -546,7 +549,7 @@ impl ViewerApp {
                 sheet.col_count = snap.col_count;
                 sheet.rebuild_merge_map();
                 drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(snap.sheet_idx) {
@@ -593,7 +596,11 @@ impl ViewerApp {
                             }
                         }
                         drop(sheet);
-                recalculate_workbook(wb);
+                if old_formula == new_formula {
+                            recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
+                        } else {
+                            recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                        }
                     }
                 }
                 self.active_sheet = sheet_idx;
@@ -652,7 +659,11 @@ impl ViewerApp {
                             }
                         }
                         drop(sheet);
-                recalculate_workbook(wb);
+                        if old_formula == new_formula {
+                            recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, r, c);
+                        } else {
+                            recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                        }
                     }
                 }
                 self.active_sheet = sheet_idx;
@@ -717,7 +728,13 @@ impl ViewerApp {
                 edit_info = Some((tr, tc, old_cell, old_formula));
             }
             if let Some((tr, tc, old_cell, old_formula)) = edit_info {
-                recalculate_workbook(wb);
+                let formula_changed = wb.sheets.get(sheet_idx)
+                    .and_then(|sheet| sheet.formulas.get(&(tr, tc))) != old_formula.as_ref();
+                if formula_changed {
+                    recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                } else {
+                    recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, tr, tc);
+                }
                 if let Some(sheet) = wb.sheets.get(sheet_idx) {
                     let new_cell = sheet.rows.get(tr).and_then(|rw| rw.get(tc)).cloned().unwrap_or_default();
                     let new_formula = sheet.formulas.get(&(tr, tc)).cloned();
@@ -765,7 +782,7 @@ impl ViewerApp {
                 }
                 if changed {
                     drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 }
             }
         }
@@ -790,7 +807,7 @@ impl ViewerApp {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_row_at(at);
                 drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -816,7 +833,7 @@ impl ViewerApp {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_row_at(at);
                 drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -842,7 +859,7 @@ impl ViewerApp {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.insert_col_at(at);
                 drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -868,7 +885,7 @@ impl ViewerApp {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
                 sheet.delete_col_at(at);
                 drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
@@ -931,7 +948,7 @@ impl ViewerApp {
             return;
         }
         drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
         let old_heights = layout.row_heights.clone();
         let mut reordered_heights: Vec<f32> = order.iter()
             .map(|&old_row| old_heights.get(old_row).copied().unwrap_or(DEFAULT_ROW_HEIGHT))
@@ -973,7 +990,7 @@ impl ViewerApp {
                 sheet.rebuild_merge_map();
             }
             drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
                 self.push_undo(UndoAction::SheetState { before, after });
             }
@@ -1268,7 +1285,7 @@ impl ViewerApp {
                 }
                 if count > 0 {
                     drop(sheet);
-                recalculate_workbook(wb);
+                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 }
             }
         }
