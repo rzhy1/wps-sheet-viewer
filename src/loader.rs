@@ -4426,6 +4426,12 @@ mod biff8_style_tests {
         assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
         assert_eq!(workbook.sheets[0].row_heights_hint.get(&2), Some(&24.0));
         assert_eq!(workbook.sheets[0].col_widths_hint.get(&2), Some(&86.0));
+        assert_eq!(workbook.sheets[0].freeze_rows_hint, 2);
+        assert_eq!(workbook.sheets[0].freeze_cols_hint, 1);
+        assert_eq!(
+            workbook.sheets[0].auto_filter_range,
+            Some(AutoFilterRange { r0: 2, c0: 0, r1: 10, c1: 3 })
+        );
         assert!(workbook.sheets[0].hidden_rows_hint.contains(&2));
         assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
         assert_eq!(workbook.sheets[0].rows[2][0].style_idx, 1);
