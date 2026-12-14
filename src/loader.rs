@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, HAlign, MergeRange, SheetData,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
