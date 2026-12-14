@@ -44,6 +44,7 @@ pub fn draw_spreadsheet_grid(
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
     dragging_selection: &mut bool,
+    dragging_row_selection: &mut bool,
     pending_scroll_to: &mut Option<(usize, usize, bool)>,
     resizing_col: &mut Option<(usize, f32, f32)>,
     resizing_row: &mut Option<(usize, f32, f32)>,
@@ -619,7 +620,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
-        dragging_selection,
+        dragging_row_selection,
         resizing_row,
         ctx_row,
     ) {
@@ -667,6 +668,7 @@ pub fn draw_spreadsheet_grid(
         *sel_anchor = Some((0, 0));
         *sel_focus = Some((used_rows - 1, used_cols - 1));
         *dragging_selection = false;
+        *dragging_row_selection = false;
     }
 
     (cmd, edit_action)
@@ -950,7 +952,7 @@ fn draw_row_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
-    dragging_selection: &mut bool,
+    dragging_row_selection: &mut bool,
     resizing_row: &mut Option<(usize, f32, f32)>,
     ctx_row: &mut Option<usize>,
 ) -> Option<GridCommand> {
@@ -1134,17 +1136,17 @@ fn draw_row_headers(
                             *sel_anchor = Some((real_r, 0));
                             *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
                         }
-                        *dragging_selection = hdr_resp.drag_started_by(egui::PointerButton::Primary);
+                        *dragging_row_selection = hdr_resp.drag_started_by(egui::PointerButton::Primary);
                     }
                 }
             }
         }
     }
 
-    if *dragging_selection {
+    if *dragging_row_selection {
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                if row_header_rect.contains(pos) {
+                if row_header_rect.contains(pos) || grid_rect.contains(pos) {
                     if let Some(vr) = hit_row_body(pos.y) {
                         let real_r = if filtering {
                             visible_rows.get(vr).copied().unwrap_or(vr)
@@ -1158,7 +1160,7 @@ fn draw_row_headers(
                 }
             }
         } else {
-            *dragging_selection = false;
+            *dragging_row_selection = false;
         }
     }
 
