@@ -1973,3 +1973,40 @@ mod selection_format_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod row_insert_app_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn inserting_from_blank_row_header_clamps_to_used_row_end() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("one".to_string())],
+            vec![CellValue::infer_from_text("two".to_string())],
+        ];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "insert-row-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.insert_row(500);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 3);
+        assert!(sheet.rows[2].is_empty());
+        assert_eq!(
+            app.status_toast.as_deref(),
+            Some("已在第 3 行上方插入空白行")
+        );
+    }
+}
