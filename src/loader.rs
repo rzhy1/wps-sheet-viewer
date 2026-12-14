@@ -3039,6 +3039,102 @@ fn restore_defined_name_hidden_in_workbook_xml(
     Ok(output)
 }
 
+
+/// 将 BIFF/OOXML 的 Excel 保留名称直接恢复到 workbook.xml。
+/// rust_xlsxwriter 会拒绝通过 define_name() 写入 _xlnm.*，但这些名称是
+/// SpreadsheetML 的合法内置名称，必须作为 OOXML 节点写入，而不能改名或丢弃。
+fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
+    let builtins: Vec<_> = defined_names.iter()
+        .filter(|name| name.name.starts_with("_xlnm."))
+        .collect();
+    if builtins.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let rewrite_path = path.with_extension("builtin-names.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path).map_err(|e| format!("创建内置命名区域临时文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut found_workbook = false;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+
+        if !is_dir && name == "xl/workbook.xml" {
+            let mut xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+            let mut current_archive = ZipArchive::new(File::open(path)
+                .map_err(|e| format!("重新解析内置命名区域失败: {e}"))?)
+                .map_err(|e| format!("重新解析内置命名区域 ZIP 失败: {e}"))?;
+            let current = parse_workbook_xml_meta(&mut current_archive).defined_names;
+            let mut nodes = String::new();
+
+            for expected in &builtins {
+                if let Some(actual) = current.iter().find(|actual| {
+                    actual.name == expected.name
+                        && actual.local_sheet_id == expected.local_sheet_id
+                }) {
+                    let expected_formula = expected.formula.strip_prefix('=').unwrap_or(&expected.formula);
+                    let actual_formula = actual.formula.strip_prefix('=').unwrap_or(&actual.formula);
+                    if expected_formula != actual_formula {
+                        return Err(format!(
+                            "恢复内置命名区域 [{}] 失败：自动生成的公式与源文件不一致",
+                            expected.name
+                        ));
+                    }
+                    continue;
+                }
+
+                let name = quick_xml::escape::escape(&expected.name);
+                let formula = quick_xml::escape::escape(
+                    expected.formula.strip_prefix('=').unwrap_or(&expected.formula)
+                );
+                let mut attrs = format!("name=\"{name}\"");
+                if let Some(sheet_id) = expected.local_sheet_id {
+                    attrs.push_str(&format!(" localSheetId=\"{sheet_id}\""));
+                }
+                if expected.hidden {
+                    attrs.push_str(" hidden=\"1\"");
+                }
+                nodes.push_str(&format!("<definedName {attrs}>{formula}</definedName>"));
+            }
+
+            if !nodes.is_empty() {
+                if let Some(position) = xml.find("</definedNames>") {
+                    xml.insert_str(position, &nodes);
+                } else if let Some(position) = xml.find("</workbook>") {
+                    xml.insert_str(position, &format!("<definedNames>{nodes}</definedNames>"));
+                } else {
+                    return Err("workbook.xml 缺少 workbook 结束标签，无法恢复内置命名区域".to_string());
+                }
+            }
+            data = xml.into_bytes();
+            found_workbook = true;
+        }
+
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|e| format!("复制 XLSX 目录失败: {e}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|e| format!("复制 XLSX 部件失败: {e}"))?;
+            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+        }
+    }
+    if !found_workbook {
+        return Err("导出 XLSX 缺少 xl/workbook.xml，无法恢复内置命名区域".to_string());
+    }
+    writer.finish().map_err(|e| format!("完成内置命名区域 ZIP 重写失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 将模型中的命名定义 hidden 属性注回 workbook.xml，避免写入器丢失该 OOXML 属性。
 fn restore_defined_name_hidden_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
     if !defined_names.iter().any(|name| name.hidden) {
@@ -3780,11 +3876,22 @@ fn verify_saved_xlsx(
     let mut archive = ZipArchive::new(file).map_err(|e| format!("保存校验失败：读取命名区域 XML 容器失败: {e}"))?;
     let actual_defined_names = parse_workbook_xml_meta(&mut archive).defined_names;
     let expected_defined_names = &expected.risk_info.defined_names;
-    if actual_defined_names.len() != expected_defined_names.len() {
+    // rust_xlsxwriter 会为每个启用自动筛选的工作表自动生成
+    // _xlnm._FilterDatabase；它不属于输入模型中的显式命名区域。
+    let generated_filter_names = expected.sheets.iter().enumerate().filter(|(sheet_idx, sheet)| {
+        sheet.auto_filter_range.is_some()
+            && !expected_defined_names.iter().any(|name| {
+                name.name == "_xlnm._FilterDatabase"
+                    && name.local_sheet_id == Some(*sheet_idx)
+            })
+    }).count();
+    let expected_count = expected_defined_names.len() + generated_filter_names;
+    if actual_defined_names.len() != expected_count {
         return Err(format!(
-            "保存校验失败：命名区域数量不一致（预期 {}，实际 {}）；已阻止输出可能被 Excel/WPS 修复删除名称的文件",
-            expected_defined_names.len(),
-            actual_defined_names.len()
+            "保存校验失败：命名区域数量不一致（预期 {}，实际 {}，其中自动筛选内置名称 {} 个）；已阻止输出可能被 Excel/WPS 修复删除名称的文件",
+            expected_count,
+            actual_defined_names.len(),
+            generated_filter_names
         ));
     }
     for expected_name in expected_defined_names {
@@ -4227,6 +4334,11 @@ pub fn save_workbook_xlsx_safe(
 
     // 命名区域必须在保存前写入；工作表级名称通过“工作表名!名称”指定作用域。
     for defined_name in &wb.risk_info.defined_names {
+        // Excel 保留名称不能通过 rust_xlsxwriter::define_name() 写入；
+        // 这些名称在工作簿保存后以 OOXML definedName 节点恢复。
+        if defined_name.name.starts_with("_xlnm.") {
+            continue;
+        }
         if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
             return Err(format!(
                 "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
@@ -4261,6 +4373,7 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
+    restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_external_workbook_links(&tmp_path, &wb.risk_info.external_workbook_links)?;
     verify_xlsx_package_integrity(&tmp_path)?;
