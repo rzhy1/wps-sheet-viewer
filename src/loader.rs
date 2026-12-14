@@ -799,7 +799,11 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
 /// 清理 Calamine 对 BIFF 中失效外部引用的占位输出，确保写出的公式仍是合法 OOXML 公式。
 /// 例如 #REF!AW19 和 [PtgNameX] 都不是可安全写入的 Excel 公式文本。
 fn normalize_biff_formula(formula: &str) -> (String, bool) {
-    if formula.starts_with("=Unrecognised formula") || formula.starts_with("Unrecognised formula") {
+    if formula.starts_with("=Unrecognised formula")
+        || formula.starts_with("Unrecognised formula")
+        || formula.starts_with("=Unsupported ptg:")
+        || formula.starts_with("Unsupported ptg:")
+    {
         return ("=#REF!".to_string(), true);
     }
 
@@ -3225,6 +3229,10 @@ mod tests {
         assert_eq!(
             normalize_biff_formula("=#REF!"),
             ("=#REF!".to_string(), false)
+        );
+        assert_eq!(
+            normalize_biff_formula("Unsupported ptg: 1e"),
+            ("=#REF!".to_string(), true)
         );
     }
 
