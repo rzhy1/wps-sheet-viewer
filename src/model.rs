@@ -52,8 +52,17 @@ pub struct ExternalWorkbookDefinedName {
     pub formula: String,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ExternalSheetReference {
+    pub supbook_index: u16,
+    pub first_sheet_index: u16,
+    pub last_sheet_index: u16,
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ExternalWorkbookLink {
+    /// BIFF SUPBOOK table index; None for OOXML externalLink parts.
+    pub supbook_index: Option<u16>,
     pub target: Option<String>,
     pub sheet_names: Vec<String>,
     pub defined_names: Vec<ExternalWorkbookDefinedName>,
@@ -71,6 +80,8 @@ pub struct WorkbookRiskInfo {
     pub has_external_links: bool,
     /// 已解析的外部工作簿链接元数据；写入器尚未完成原始部件回写，风险提示继续保留。
     pub external_workbook_links: Vec<ExternalWorkbookLink>,
+    /// BIFF EXTERNSHEET 的 XTI 索引映射，供外部 3D 公式引用解析使用。
+    pub external_sheet_references: Vec<ExternalSheetReference>,
     /// 元数据扫描不完整时必须禁止覆盖原文件，避免把未知扩展内容当成不存在。
     pub metadata_scan_incomplete: bool,
     /// 当前模型/写入器无法保留的 OOXML 扩展部件或工作表功能。
