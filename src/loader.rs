@@ -3785,6 +3785,12 @@ mod biff8_style_tests {
         xf[18..20].copy_from_slice(&5u16.to_le_bytes()); // yellow fill
         append_record(&mut stream, 0x00E0, &xf);
 
+        // NAME：工作表级且隐藏的名称，localSheetId 在 BIFF 中从 1 开始。
+        let mut defined_name = vec![0; 14];
+        defined_name[0..2].copy_from_slice(&1u16.to_le_bytes());
+        defined_name[8..10].copy_from_slice(&1u16.to_le_bytes());
+        append_record(&mut stream, 0x0018, &defined_name);
+
         let mut boundsheet = vec![0; 8];
         boundsheet[6] = 1; // one character
         boundsheet[7] = 1; // UTF-16LE
@@ -3797,6 +3803,26 @@ mod biff8_style_tests {
             .copy_from_slice(&sheet_offset.to_le_bytes());
 
         append_record(&mut stream, 0x0809, &[0; 16]);
+
+        let mut row_info = vec![0; 16];
+        row_info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        row_info[6..8].copy_from_slice(&360u16.to_le_bytes()); // 18 pt
+        row_info[12..14].copy_from_slice(&0x0020u16.to_le_bytes()); // hidden
+        append_record(&mut stream, 0x0208, &row_info);
+
+        let mut col_info = vec![0; 12];
+        col_info[0..2].copy_from_slice(&2u16.to_le_bytes());
+        col_info[2..4].copy_from_slice(&3u16.to_le_bytes());
+        col_info[4..6].copy_from_slice(&2560u16.to_le_bytes()); // 10 characters
+        col_info[8..10].copy_from_slice(&1u16.to_le_bytes()); // hidden
+        append_record(&mut stream, 0x007D, &col_info);
+
+        let mut rk = vec![0; 10];
+        rk[0..2].copy_from_slice(&0u16.to_le_bytes());
+        rk[2..4].copy_from_slice(&2u16.to_le_bytes());
+        rk[4..6].copy_from_slice(&0u16.to_le_bytes());
+        append_record(&mut stream, 0x027E, &rk);
+
         let mut number = vec![0; 14];
         number[0..2].copy_from_slice(&0u16.to_le_bytes());
         number[2..4].copy_from_slice(&0u16.to_le_bytes());
@@ -3821,6 +3847,12 @@ mod biff8_style_tests {
         let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 1)), Some(&0));
+        assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 2)), Some(&0));
+        assert_eq!(parsed.row_heights_by_sheet["S"].get(&2), Some(&24.0));
+        assert_eq!(parsed.col_widths_by_sheet["S"].get(&2), Some(&86.0));
+        assert!(parsed.hidden_cols_by_sheet["S"].contains(&2));
+        assert!(parsed.hidden_rows_by_sheet["S"].contains(&2));
+        assert_eq!(parsed.defined_name_scopes, vec![(Some(0), true)]);
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
         let style = &parsed.styles[style_idx];
