@@ -28,6 +28,380 @@ enum ContainerKind {
     Unknown,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BiffFontDef {
+    height_twips: u16,
+    bold: bool,
+    italic: bool,
+    color_index: u16,
+}
+
+struct BiffStyleData {
+    styles: Vec<CellStyle>,
+    xf_to_style_idx: Vec<u32>,
+    cells_by_sheet: HashMap<String, HashMap<(usize, usize), u16>>,
+}
+
+fn biff_u16(data: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(data.get(offset..offset + 2)?.try_into().ok()?))
+}
+
+fn biff_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?))
+}
+
+fn decode_biff8_chars(data: &[u8], char_count: usize, flags: u8) -> Option<String> {
+    if flags & 0x01 != 0 {
+        let byte_count = char_count.checked_mul(2)?;
+        let bytes = data.get(..byte_count)?;
+        let units = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<_>>();
+        Some(String::from_utf16_lossy(&units))
+    } else {
+        let bytes = data.get(..char_count)?;
+        Some(encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned())
+    }
+}
+
+fn biff_default_palette() -> Vec<Option<[u8; 3]>> {
+    let mut palette = vec![None; 64];
+    let colors = [
+        [0, 0, 0],
+        [0, 0, 0],
+        [255, 255, 255],
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [255, 255, 0],
+        [255, 0, 255],
+        [0, 255, 255],
+        [128, 0, 0],
+        [0, 128, 0],
+        [0, 0, 128],
+        [128, 128, 0],
+        [128, 0, 128],
+        [0, 128, 128],
+        [192, 192, 192],
+        [128, 128, 128],
+    ];
+    for (idx, color) in colors.into_iter().enumerate() {
+        palette[idx] = Some(color);
+    }
+    palette
+}
+
+fn biff_palette_color(palette: &[Option<[u8; 3]>], index: u16) -> Option<[u8; 3]> {
+    if index == 0 || index == 0x7FFF {
+        return None;
+    }
+    palette.get(index as usize).copied().flatten()
+}
+
+fn biff_border_style(code: u32) -> BorderStyle {
+    match code {
+        1 => BorderStyle::Thin,
+        2 | 10 | 12 => BorderStyle::Medium,
+        3 | 8 | 9 | 11 | 13 => BorderStyle::Dashed,
+        4 => BorderStyle::Dotted,
+        5 => BorderStyle::Thick,
+        6 => BorderStyle::Double,
+        7 => BorderStyle::Dotted,
+        _ => BorderStyle::None,
+    }
+}
+
+fn biff_border_edge(
+    code: u32,
+    color_index: u16,
+    palette: &[Option<[u8; 3]>],
+) -> BorderEdge {
+    let style = biff_border_style(code);
+    BorderEdge {
+        style,
+        color: if style == BorderStyle::None {
+            None
+        } else {
+            biff_palette_color(palette, color_index)
+        },
+    }
+}
+
+fn biff_builtin_num_format(index: u16) -> Option<String> {
+    let value = match index {
+        0 => "General",
+        1 => "0",
+        2 => "0.00",
+        3 => "#,##0",
+        4 => "#,##0.00",
+        9 => "0%",
+        10 => "0.00%",
+        11 => "0.00E+00",
+        12 => "# ?/?",
+        13 => "# ??/??",
+        14 => "m/d/yy",
+        15 => "d-mmm-yy",
+        16 => "d-mmm",
+        17 => "mmm-yy",
+        18 => "h:mm AM/PM",
+        19 => "h:mm:ss AM/PM",
+        20 => "h:mm",
+        21 => "h:mm:ss",
+        22 => "m/d/yy h:mm",
+        37 => "#,##0;(#,##0)",
+        38 => "#,##0;[Red](#,##0)",
+        39 => "#,##0.00;(#,##0.00)",
+        40 => "#,##0.00;[Red](#,##0.00)",
+        45 => "mm:ss",
+        46 => "[h]:mm:ss",
+        47 => "mm:ss.0",
+        48 => "##0.0E+0",
+        49 => "@",
+        _ => return None,
+    };
+    Some(value.to_string())
+}
+
+fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
+    let mut fonts: HashMap<u16, BiffFontDef> = HashMap::new();
+    let mut next_font_index = 0u16;
+    let mut custom_num_formats: HashMap<u16, String> = HashMap::new();
+    let mut palette = biff_default_palette();
+    let mut raw_xfs: Vec<Vec<u8>> = Vec::new();
+    let mut sheet_offsets: Vec<(String, usize)> = Vec::new();
+
+    let mut pos = 0usize;
+    let mut globals_eof = false;
+    while pos.checked_add(4)? <= stream.len() {
+        let record_id = biff_u16(stream, pos)?;
+        let record_len = biff_u16(stream, pos + 2)? as usize;
+        let payload_start = pos + 4;
+        let payload_end = payload_start.checked_add(record_len)?;
+        let payload = stream.get(payload_start..payload_end)?;
+
+        match record_id {
+            0x0031 if payload.len() >= 16 => {
+                if next_font_index == 4 {
+                    next_font_index = 5;
+                }
+                let height_twips = biff_u16(payload, 0)?;
+                let flags = biff_u16(payload, 2)?;
+                let color_index = biff_u16(payload, 4)?;
+                let bold_weight = biff_u16(payload, 6)?;
+                fonts.insert(
+                    next_font_index,
+                    BiffFontDef {
+                        height_twips,
+                        bold: bold_weight >= 700,
+                        italic: flags & 0x0002 != 0,
+                        color_index,
+                    },
+                );
+                next_font_index = next_font_index.saturating_add(1);
+            }
+            0x041E if payload.len() >= 5 => {
+                let format_index = biff_u16(payload, 0)?;
+                let char_count = biff_u16(payload, 2)? as usize;
+                let flags = payload[4];
+                if let Some(value) = decode_biff8_chars(payload.get(5..)?, char_count, flags) {
+                    custom_num_formats.insert(format_index, value);
+                }
+            }
+            0x0092 if payload.len() >= 2 => {
+                let count = biff_u16(payload, 0)? as usize;
+                for i in 0..count.min(56) {
+                    let offset = 2 + i * 4;
+                    if let Some(rgb) = payload.get(offset..offset + 3) {
+                        palette[8 + i] = Some([rgb[0], rgb[1], rgb[2]]);
+                    }
+                }
+            }
+            0x00E0 if payload.len() >= 20 => raw_xfs.push(payload[..20].to_vec()),
+            0x0085 if payload.len() >= 8 => {
+                let sheet_offset = biff_u32(payload, 0)? as usize;
+                let sheet_type = payload[5];
+                let char_count = payload[6] as usize;
+                let flags = payload[7];
+                if sheet_type == 0 {
+                    let name = decode_biff8_chars(payload.get(8..)?, char_count, flags)?;
+                    sheet_offsets.push((name, sheet_offset));
+                }
+            }
+            0x002F => return None, // FILEPASS：加密工作簿，不能安全解析其后记录。
+            0x000A => {
+                globals_eof = true;
+                break;
+            }
+            _ => {}
+        }
+        pos = payload_end;
+    }
+
+    if !globals_eof || raw_xfs.is_empty() || sheet_offsets.is_empty() {
+        return None;
+    }
+
+    let mut styles = vec![CellStyle::default()];
+    let mut xf_to_style_idx = Vec::with_capacity(raw_xfs.len());
+    for xf in &raw_xfs {
+        let font_index = biff_u16(xf, 0)?;
+        let format_index = biff_u16(xf, 2)?;
+        let alignment = xf[6];
+        let border1 = biff_u32(xf, 10)?;
+        let border2 = biff_u32(xf, 14)?;
+        let fill = biff_u16(xf, 18)?;
+
+        let font = fonts.get(&font_index).cloned().unwrap_or_default();
+        let mut style = CellStyle {
+            bold: font.bold,
+            italic: font.italic,
+            font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
+            font_color: biff_palette_color(&palette, font.color_index),
+            h_align: match alignment & 0x07 {
+                1 => HAlign::Left,
+                2 | 6 => HAlign::Center,
+                3 => HAlign::Right,
+                _ => HAlign::General,
+            },
+            v_align: match (alignment >> 4) & 0x07 {
+                0 => VAlign::Top,
+                2 | 3 => VAlign::Bottom,
+                _ => VAlign::Center,
+            },
+            wrap_text: alignment & 0x08 != 0,
+            num_fmt: custom_num_formats
+                .get(&format_index)
+                .cloned()
+                .or_else(|| biff_builtin_num_format(format_index)),
+            ..CellStyle::default()
+        };
+
+        let left_style = border1 & 0x0F;
+        let right_style = (border1 >> 4) & 0x0F;
+        let top_style = (border1 >> 8) & 0x0F;
+        let bottom_style = (border1 >> 12) & 0x0F;
+        let left_color = ((border1 >> 16) & 0x7F) as u16;
+        let right_color = ((border1 >> 23) & 0x7F) as u16;
+        let top_color = (border2 & 0x7F) as u16;
+        let bottom_color = ((border2 >> 7) & 0x7F) as u16;
+
+        style.border_left = biff_border_edge(left_style, left_color, &palette);
+        style.border_right = biff_border_edge(right_style, right_color, &palette);
+        style.border_top = biff_border_edge(top_style, top_color, &palette);
+        style.border_bottom = biff_border_edge(bottom_style, bottom_color, &palette);
+
+        let fill_pattern = (border2 >> 26) & 0x3F;
+        let fill_foreground = fill & 0x7F;
+        if fill_pattern != 0 {
+            style.bg_color = biff_palette_color(&palette, fill_foreground);
+        }
+
+        styles.push(style);
+        xf_to_style_idx.push((styles.len() - 1) as u32);
+    }
+
+    let mut cells_by_sheet = HashMap::new();
+    for (sheet_name, sheet_offset) in sheet_offsets {
+        if sheet_offset >= stream.len() {
+            continue;
+        }
+        let mut cells = HashMap::new();
+        let mut sheet_pos = sheet_offset;
+        while sheet_pos.checked_add(4)? <= stream.len() {
+            let record_id = biff_u16(stream, sheet_pos)?;
+            let record_len = biff_u16(stream, sheet_pos + 2)? as usize;
+            let payload_start = sheet_pos + 4;
+            let payload_end = payload_start.checked_add(record_len)?;
+            let payload = stream.get(payload_start..payload_end)?;
+
+            match record_id {
+                0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x0006 | 0x007E | 0x00D6 | 0x00FD
+                    if payload.len() >= 6 =>
+                {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let col = biff_u16(payload, 2)? as usize;
+                    let xf = biff_u16(payload, 4)?;
+                    cells.insert((row, col), xf);
+                }
+                0x00BD if payload.len() >= 10 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let first_col = biff_u16(payload, 2)? as usize;
+                    let last_col = biff_u16(payload, payload.len() - 2)? as usize;
+                    let entries = payload.get(4..payload.len() - 2)?;
+                    if entries.len() % 6 == 0 {
+                        for (i, entry) in entries.chunks_exact(6).enumerate() {
+                            if first_col + i <= last_col {
+                                cells.insert((row, first_col + i), biff_u16(entry, 0)?);
+                            }
+                        }
+                    }
+                }
+                0x00BE if payload.len() >= 8 => {
+                    let row = biff_u16(payload, 0)? as usize;
+                    let first_col = biff_u16(payload, 2)? as usize;
+                    let last_col = biff_u16(payload, payload.len() - 2)? as usize;
+                    let entries = payload.get(4..payload.len() - 2)?;
+                    if entries.len() % 2 == 0 {
+                        for (i, entry) in entries.chunks_exact(2).enumerate() {
+                            if first_col + i <= last_col {
+                                cells.insert((row, first_col + i), biff_u16(entry, 0)?);
+                            }
+                        }
+                    }
+                }
+                0x000A => break,
+                _ => {}
+            }
+            sheet_pos = payload_end;
+        }
+        cells_by_sheet.insert(sheet_name, cells);
+    }
+
+    Some(BiffStyleData {
+        styles,
+        xf_to_style_idx,
+        cells_by_sheet,
+    })
+}
+
+fn load_ole2_biff_style_data(path: &Path) -> Option<BiffStyleData> {
+    let mut compound = cfb::open(path).ok()?;
+    for stream_name in ["/Workbook", "/Book"] {
+        if !compound.is_stream(stream_name) {
+            continue;
+        }
+        let mut stream = compound.open_stream(stream_name).ok()?;
+        if stream.len() > 512 * 1024 * 1024 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(stream.len() as usize);
+        stream.read_to_end(&mut bytes).ok()?;
+        return parse_biff8_style_data(&bytes);
+    }
+    None
+}
+
+fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
+    let Some(parsed) = load_ole2_biff_style_data(path) else {
+        return false;
+    };
+    for sheet in &mut workbook.sheets {
+        sheet.styles = parsed.styles.clone();
+        if let Some(cell_styles) = parsed.cells_by_sheet.get(&sheet.name) {
+            for (&(row, col), &xf_index) in cell_styles {
+                let Some(style_idx) = parsed.xf_to_style_idx.get(xf_index as usize).copied() else {
+                    continue;
+                };
+                if let Some(cell) = sheet.rows.get_mut(row).and_then(|line| line.get_mut(col)) {
+                    cell.style_idx = style_idx;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn sniff_container(path: &Path) -> std::io::Result<ContainerKind> {
     let mut file = File::open(path)?;
     let mut magic = [0u8; 8];
