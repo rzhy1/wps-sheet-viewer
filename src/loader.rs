@@ -3898,6 +3898,35 @@ mod biff8_style_tests {
         let parsed = load_ole2_biff_style_data(&path).expect("BIFF style stream");
         assert_eq!(parsed.cells_by_sheet["S"].get(&(0, 0)), Some(&0));
         assert!(parsed.styles.len() > 1);
+
+        let mut workbook = WorkbookData {
+            file_name: "synthetic.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo {
+                defined_names_count: 1,
+                defined_names: vec![DefinedName {
+                    name: "LocalName".to_string(),
+                    formula: "S!$A$1".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            sheets: vec![SheetData {
+                name: "S".to_string(),
+                rows: vec![vec![CellValue::default()]],
+                col_count: 4,
+                ..Default::default()
+            }],
+        };
+        assert!(apply_ole2_biff_styles(&path, &mut workbook));
+        assert_eq!(workbook.risk_info.defined_names[0].local_sheet_id, Some(0));
+        assert!(workbook.risk_info.defined_names[0].hidden);
+        assert_eq!(workbook.risk_info.defined_names[0].formula, "$A$1");
+        assert_eq!(workbook.sheets[0].row_heights_hint.get(&2), Some(&24.0));
+        assert_eq!(workbook.sheets[0].col_widths_hint.get(&2), Some(&86.0));
+        assert!(workbook.sheets[0].hidden_rows_hint.contains(&2));
+        assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
+
         let _ = std::fs::remove_file(&path);
     }
 
