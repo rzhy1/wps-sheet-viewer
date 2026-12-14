@@ -4720,6 +4720,21 @@ mod tests {
     }
 
     #[test]
+    fn external_workbook_link_without_relationship_is_rejected() {
+        let path = temp_test_path("external_link_missing_relationship.xlsx");
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("xl/externalLinks/externalLink1.xml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<?xml version="1.0"?><externalLink><externalBook><sheetNames><sheetName val="Sheet1"/></sheetNames></externalBook></externalLink>"#).unwrap();
+        zip.finish().unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        assert!(parse_external_workbook_link(&mut archive, "xl/externalLinks/externalLink1.xml").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn defined_names_global_and_local_roundtrip() {
         let source = temp_test_path("defined_names_source.xlsx");
         let target = temp_test_path("defined_names_roundtrip.xlsx");
