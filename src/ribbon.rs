@@ -269,8 +269,8 @@ impl ViewerApp {
                             const COMMON_PALETTE: [(&str, egui::Color32); 10] = [
                                 ("深红", egui::Color32::from_rgb(156, 0, 6)),
                                 ("红色", egui::Color32::from_rgb(255, 0, 0)),
-                                ("橙色", egui::Color32::from_rgb(237, 125, 49)),
-                                ("黄色", egui::Color32::from_rgb(255, 192, 0)),
+                                ("橙色", egui::Color32::from_rgb(255, 153, 0)),
+                                ("黄色", egui::Color32::from_rgb(255, 255, 0)),
                                 ("浅绿", egui::Color32::from_rgb(169, 208, 142)),
                                 ("绿色", egui::Color32::from_rgb(0, 176, 80)),
                                 ("浅蓝", egui::Color32::from_rgb(155, 194, 230)),
