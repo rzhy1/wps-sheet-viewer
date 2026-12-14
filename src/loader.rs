@@ -1623,7 +1623,9 @@ fn sanitize_unique_sheet_name(raw: &str, idx: usize, used: &mut HashSet<String>)
         .chars()
         .filter(|c| !matches!(c, '[' | ']' | ':' | '*' | '?' | '/' | '\\'))
         .collect();
-    let trimmed = cleaned.trim().trim_matches('\'');
+    // Excel 允许工作表名包含首尾空格；trim() 会破坏 ET 中被公式引用的尾随空格名称。
+    // 仅移除 Excel 明确禁止的首尾单引号，不改写合法空格。
+    let trimmed = cleaned.trim_matches('\'');
     let base: String = if trimmed.is_empty() {
         format!("Sheet{}", idx + 1)
     } else {
@@ -2123,6 +2125,14 @@ pub fn save_delimited_csv_safe(sheet: &SheetData, path: &Path) -> Result<(), Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sheet_name_sanitizer_preserves_leading_and_trailing_spaces() {
+        let mut used = HashSet::new();
+        let name = sanitize_unique_sheet_name("工作表名称 ", 0, &mut used);
+        assert_eq!(name, "工作表名称 ");
+    }
+
+
     use super::*;
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
