@@ -1556,7 +1556,14 @@ fn paint_styled_text(
             VAlign::Center => rect.center().y - galley.rect.height() * 0.5,
             VAlign::Bottom => rect.bottom() - galley.rect.height() - 2.0 * zoom,
         };
-        clipped.galley(egui::pos2(gx, gy), galley, color);
+        clipped.galley(egui::pos2(gx, gy), galley.clone(), color);
+        if st.underline {
+            let y = gy + galley.rect.height() - 1.0 * zoom;
+            clipped.line_segment(
+                [egui::pos2(gx, y), egui::pos2(gx + galley.rect.width(), y)],
+                egui::Stroke::new((1.0 * zoom).max(0.7), color),
+            );
+        }
         return;
     }
 
@@ -1582,7 +1589,14 @@ fn paint_styled_text(
         (HAlign::Right, VAlign::Bottom) => egui::Align2::RIGHT_BOTTOM,
     };
 
-    clipped.text(egui::pos2(x, y), align, text, font, color);
+    let text_rect = clipped.text(egui::pos2(x, y), align, text, font, color);
+    if st.underline {
+        let underline_y = text_rect.bottom() - 1.0 * zoom;
+        clipped.line_segment(
+            [egui::pos2(text_rect.left(), underline_y), egui::pos2(text_rect.right(), underline_y)],
+            egui::Stroke::new((1.0 * zoom).max(0.7), color),
+        );
+    }
 }
 
 fn edge_stroke(edge: BorderEdge) -> Option<(egui::Stroke, BorderStyle)> {
