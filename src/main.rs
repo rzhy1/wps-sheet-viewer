@@ -82,6 +82,8 @@ pub struct ViewerApp {
     pub dragging_selection: bool,
     /// 行标题拖动选择独立于单元格拖动，避免拖入网格后被单元格命中逻辑覆盖。
     pub dragging_row_selection: bool,
+    /// 列标题拖动选择独立于列宽拖动，支持连续多列选区。
+    pub dragging_col_selection: bool,
     pub name_box_text: String,
     pub formula_bar_text: String,
 
@@ -148,6 +150,7 @@ impl ViewerApp {
             sel_focus: None,
             dragging_selection: false,
             dragging_row_selection: false,
+            dragging_col_selection: false,
             name_box_text: "A1".to_string(),
             formula_bar_text: String::new(),
             show_find_bar: false,
@@ -1822,6 +1825,7 @@ impl eframe::App for ViewerApp {
                                 &mut self.sel_focus,
                                 &mut self.dragging_selection,
                                 &mut self.dragging_row_selection,
+                                 &mut self.dragging_col_selection,
                                 &mut self.pending_scroll_to,
                                 &mut self.resizing_col,
                                 &mut self.resizing_row,
