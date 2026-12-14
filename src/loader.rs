@@ -527,7 +527,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                     }
                 }
             }
-            0x0018 if payload.len() >= 14 => {
+            0x0018 if payload.len() >= 15 => {
                 let flags = biff_u16(payload, 0)?;
                 let local_sheet = biff_u16(payload, 8)?;
                 let is_builtin = flags & 0x0020 != 0;
@@ -844,8 +844,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         row_styles_by_sheet,
         unresolvable_formula_cells_by_sheet,
         has_external_supbooks,
+        defined_name_record_count: defined_name_scopes.len(),
         defined_name_scopes,
-        defined_name_record_count: raw_defined_names.len(),
         unresolved_defined_name_count,
         defined_names,
         freeze_panes_by_sheet,
@@ -4495,6 +4495,10 @@ mod biff8_style_tests {
             parsed.defined_name_scopes,
             vec![(Some(0), true, Some("_FilterDatabase".to_string()))]
         );
+        assert_eq!(parsed.defined_name_record_count, 1);
+        assert_eq!(parsed.defined_names.len(), 1);
+        assert_eq!(parsed.defined_names[0].name, "_FilterDatabase");
+        assert_eq!(parsed.defined_names[0].formula, "'S'!$A$3:$D$11");
 
         let style_idx = parsed.xf_to_style_idx[0] as usize;
         let style = &parsed.styles[style_idx];
@@ -4510,6 +4514,20 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff_name_formula_falls_back_to_ref_for_external_workbooks() {
+        let tokens = [
+            0x3B, 0x01, 0x00, // PtgArea3d, XTI 1
+            0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x03, 0x00,
+        ];
+        let external_sheets = [(0u16, 0u16, 0u16), (1u16, 0u16, 0u16)];
+        let sheets = [("S".to_string(), 0usize)];
+        assert_eq!(
+            biff_defined_name_formula(&tokens, Some(0), &external_sheets, &sheets),
+            Some(("#REF!".to_string(), true))
+        );
     }
 
     #[test]
