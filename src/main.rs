@@ -2639,8 +2639,8 @@ mod multi_selection_app_regression_tests {
 mod final_runtime_freeze_pane_tests {
     use super::ViewerApp;
     use crate::model::{
-        SelectionKind, SelectionRange, SheetData, SheetLayoutState, SourceFormat,
-        WorkbookData, WorkbookRiskInfo,
+        NumFormatMode, SelectionKind, SelectionRange, SheetData, SheetLayoutState,
+        SourceFormat, WorkbookData, WorkbookRiskInfo,
     };
 
     #[test]
@@ -2668,11 +2668,17 @@ mod final_runtime_freeze_pane_tests {
         app.delete_row(1);
         assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
 
+        app.sheet_layouts[0].col_formats.insert(2, NumFormatMode::TwoDecimals);
+        app.sheet_layouts[0].col_filters.insert(2, ["保留值".to_string()].into_iter().collect());
         app.insert_col(1);
         assert_eq!(app.sheet_layouts[0].freeze_cols, 3);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&3));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&3));
         app.selection_ranges = vec![SelectionRange::new(0, 1, 4, 1, SelectionKind::Columns)];
         app.delete_col(1);
         assert_eq!(app.sheet_layouts[0].freeze_cols, 2);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&2));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&2));
     }
 }
 
@@ -2709,6 +2715,8 @@ mod final_metadata_undo_tests {
         app.sheet_layouts = vec![SheetLayoutState::from_sheet(
             &app.workbook.as_ref().unwrap().sheets[0],
         )];
+        app.sheet_layouts[0].col_formats.insert(1, crate::model::NumFormatMode::Percent);
+        app.sheet_layouts[0].col_filters.insert(1, ["A".to_string()].into_iter().collect());
 
         app.insert_row(1);
         {
@@ -2732,5 +2740,7 @@ mod final_metadata_undo_tests {
             assert_eq!(sheet.auto_filter_xml.as_deref(), Some(raw_filter));
         }
         assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&1));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&1));
     }
 }
