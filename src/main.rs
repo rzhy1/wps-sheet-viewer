@@ -2289,7 +2289,7 @@ mod row_insert_app_regression_tests {
         assert!(sheet.rows[2].is_empty());
         assert_eq!(
             app.status_toast.as_deref(),
-            Some("已在第 3 行上方插入空白行")
+            Some("已在第 3 行上方插入 1 行")
         );
     }
 }
