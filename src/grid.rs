@@ -164,6 +164,8 @@ pub fn draw_spreadsheet_grid(
         visible_rows.len().max(MIN_DISPLAY_ROWS)
     };
     let display_cols = sheet.col_count.max(MIN_DISPLAY_COLS);
+    // 列选择按工作表真实行坐标覆盖全部数据行；过滤只影响可见绘制，不缩小列选区。
+    let selection_row_count = sheet.rows.len().max(display_rows).max(1);
 
     if layout.col_widths.len() < display_cols {
         layout.col_widths.resize(display_cols, DEFAULT_COL_WIDTH);
@@ -698,7 +700,7 @@ pub fn draw_spreadsheet_grid(
         grid_rect,
         fc,
         frozen_w,
-        display_rows,
+        selection_row_count,
         zoom,
         layout,
         sel_anchor,
