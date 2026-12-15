@@ -5991,41 +5991,26 @@ mod biff8_style_tests {
     fn real_et_defined_names_match_converted_xlsx_and_survive_roundtrip() {
         let source_path = std::env::var_os("WPS_ET_REGRESSION_SOURCE")
             .expect("set WPS_ET_REGRESSION_SOURCE to the original .et file");
-        let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX")
-            .expect("set WPS_ET_REGRESSION_EXPECTED_XLSX to the corresponding converted .xlsx");
+        let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX");
         let source = load_spreadsheet(Path::new(&source_path)).expect("load original ET");
-        let expected = load_spreadsheet(Path::new(&expected_xlsx_path)).expect("load converted XLSX");
 
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
-        let expected_names = defined_name_snapshot(&expected.risk_info.defined_names);
         assert_eq!(
             source.risk_info.defined_names_count,
             source.risk_info.defined_names.len(),
             "original ET contains defined names that the parser did not recover"
         );
-        assert_eq!(
-            expected.risk_info.defined_names_count,
-            expected.risk_info.defined_names.len(),
-            "converted XLSX contains defined names that the parser did not recover"
-        );
 
         let source_keys: Vec<_> = source.risk_info.defined_names.iter()
             .map(|name| (name.name.clone(), name.local_sheet_id))
             .collect();
-        let expected_keys: Vec<_> = expected.risk_info.defined_names.iter()
-            .map(|name| (name.name.clone(), name.local_sheet_id))
-            .collect();
         assert_eq!(source_keys.len(), source_keys.iter().collect::<HashSet<_>>().len(),
             "duplicate defined-name keys in original ET");
-        assert_eq!(expected_keys.len(), expected_keys.iter().collect::<HashSet<_>>().len(),
-            "duplicate defined-name keys in converted XLSX");
 
-        // Always complete the ET -> XLSX -> reopen leg before comparing the
-        // separately converted reference workbook, so a bad reference file
-        // cannot prevent the roundtrip leg from being exercised.
-        let roundtrip_path = std::env::temp_dir().join(format!(
-            "wps_real_et_roundtrip_{}.xlsx", std::process::id()
-        ));
+        // The real ET roundtrip is independently testable. A separately
+        // converted WPS/Excel XLSX is optional because some conversion paths
+        // (including LibreOffice and certain supplied exports) drop definedNames.
+        let roundtrip_path = biff_test_temp_path("real_et_roundtrip.xlsx");
         let layouts: Vec<_> = source.sheets.iter().map(SheetLayoutState::from_sheet).collect();
         save_workbook_xlsx_safe(&source, &layouts, &roundtrip_path, false)
             .expect("save original ET as XLSX");
@@ -6036,11 +6021,26 @@ mod biff8_style_tests {
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
         );
-        assert_eq!(
-            source_names,
-            expected_names,
-            "defined names differ between original ET and separately converted XLSX"
-        );
+        if let Some(expected_xlsx_path) = expected_xlsx_path {
+            let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
+                .expect("load optional WPS/Excel-converted XLSX");
+            let expected_names = defined_name_snapshot(&expected.risk_info.defined_names);
+            assert_eq!(
+                expected.risk_info.defined_names_count,
+                expected.risk_info.defined_names.len(),
+                "converted XLSX contains defined names that the parser did not recover"
+            );
+            let expected_keys: Vec<_> = expected.risk_info.defined_names.iter()
+                .map(|name| (name.name.clone(), name.local_sheet_id))
+                .collect();
+            assert_eq!(expected_keys.len(), expected_keys.iter().collect::<HashSet<_>>().len(),
+                "duplicate defined-name keys in converted XLSX");
+            assert_eq!(
+                source_names,
+                expected_names,
+                "defined names differ between original ET and separately converted XLSX"
+            );
+        }
         let _ = std::fs::remove_file(roundtrip_path);
     }
 
