@@ -300,7 +300,8 @@ pub fn draw_spreadsheet_grid(
                         show_formulas,
                         &query_lower,
                         active_find_cell,
-                        sel_bounds,
+                        selection_ranges,
+                        active_selection,
                         zoom,
                         has_bold_font,
                     );
@@ -329,7 +330,8 @@ pub fn draw_spreadsheet_grid(
             show_formulas,
             &query_lower,
             active_find_cell,
-            sel_bounds,
+            selection_ranges,
+            active_selection,
             zoom,
             has_bold_font,
         );
@@ -668,6 +670,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
+        selection_ranges,
         dragging_col_selection,
         resizing_col,
         ctx_col,
@@ -691,6 +694,7 @@ pub fn draw_spreadsheet_grid(
         layout,
         sel_anchor,
         sel_focus,
+        selection_ranges,
         dragging_row_selection,
         resizing_row,
         ctx_row,
@@ -759,16 +763,13 @@ fn draw_col_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    selection_ranges: &mut Vec<SelectionRange>,
     dragging_col_selection: &mut bool,
     resizing_col: &mut Option<(usize, f32, f32)>,
     ctx_col: &mut Option<usize>,
 ) -> Option<GridCommand> {
     let mut cmd: Option<GridCommand> = None;
     let display_cols = col_x.len().saturating_sub(1);
-    let sel_bounds = sel_anchor.map(|(r0, c0)| {
-        let (r1, c1) = sel_focus.unwrap_or((r0, c0));
-        (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))
-    });
     let header_font = egui::FontId::proportional(12.5 * zoom);
 
     let painter = ui.painter().with_clip_rect(col_header_rect);
@@ -787,7 +788,7 @@ fn draw_col_headers(
                     egui::pos2(x0, col_header_rect.top()),
                     egui::pos2(x1, col_header_rect.bottom()),
                 );
-                let is_sel = sel_bounds.is_some_and(|(_, c0, _, c1)| c >= c0 && c <= c1);
+                let is_sel = selection_ranges.iter().any(|range| c >= range.c0 && c <= range.c1);
                 if is_sel {
                     cp.rect_filled(rect, egui::CornerRadius::ZERO, WPS_GREEN_SOFT);
                 }
@@ -1048,16 +1049,13 @@ fn draw_row_headers(
     layout: &mut SheetLayoutState,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    selection_ranges: &mut Vec<SelectionRange>,
     dragging_row_selection: &mut bool,
     resizing_row: &mut Option<(usize, f32, f32)>,
     ctx_row: &mut Option<usize>,
 ) -> Option<GridCommand> {
     let mut cmd: Option<GridCommand> = None;
     let display_rows = row_y.len().saturating_sub(1);
-    let sel_bounds = sel_anchor.map(|(r0, c0)| {
-        let (r1, c1) = sel_focus.unwrap_or((r0, c0));
-        (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))
-    });
     let header_font = egui::FontId::proportional(12.0 * zoom);
 
     let painter = ui.painter().with_clip_rect(row_header_rect);
@@ -1074,7 +1072,7 @@ fn draw_row_headers(
                     egui::pos2(row_header_rect.left(), y0),
                     egui::pos2(row_header_rect.right(), y1),
                 );
-                let is_sel = sel_bounds.is_some_and(|(r0, _, r1, _)| real_r >= r0 && real_r <= r1);
+                let is_sel = selection_ranges.iter().any(|range| real_r >= range.r0 && real_r <= range.r1);
                 if is_sel {
                     cp.rect_filled(rect, egui::CornerRadius::ZERO, WPS_GREEN_SOFT);
                 }
@@ -1320,7 +1318,8 @@ fn paint_quadrant(
     show_formulas: bool,
     query: &str,
     active_find_cell: Option<(usize, usize)>,
-    sel_bounds: Option<(usize, usize, usize, usize)>,
+    selection_ranges: &[SelectionRange],
+    active_selection: Option<SelectionRange>,
     zoom: f32,
     has_bold_font: bool,
 ) {
