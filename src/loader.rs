@@ -167,19 +167,17 @@ fn biff_defined_name_formula(
         token
     };
     let cell_ref = |row: u16, col_word: u16| -> Option<String> {
-        // BIFF8 将相对/绝对标记放在列字的最高两位；
-        // PtgRef/PtgArea 的行列值仍是坐标，标记决定导出时是否带 $。
-        let col = (col_word & 0x00FF) as usize;
-        if row as usize >= 1_048_576 || col >= 256 {
+        // PtgRef/PtgArea 的相对行列字段存储的是相对偏移，不是绝对坐标。
+        // NAME 记录缺少可安全还原该偏移的公式基准单元格；不能把偏移伪装成 A1 地址。
+        // 对这类名称返回 unresolved，由上层明确标记风险，避免另存时静默改写引用。
+        if col_word & 0xC000 != 0 {
             return None;
         }
-        let col_prefix = if col_word & 0x4000 == 0 { "$" } else { "" };
-        let row_prefix = if col_word & 0x8000 == 0 { "$" } else { "" };
-        Some(format!(
-            "{col_prefix}{}{row_prefix}{}",
-            col_to_excel_name(col),
-            row as usize + 1
-        ))
+        let col = (col_word & 0x00FF) as usize;
+        if row as usize >= 65_536 || col >= 256 {
+            return None;
+        }
+        Some(format!("\u0024\u007b\u007d\u0024\u007b\u007d", col_to_excel_name(col), row as usize + 1))
     };
     let sheet_prefix = |sheet_index: usize| -> Option<String> {
         let name = &sheet_offsets.get(sheet_index)?.0;
@@ -6328,4 +6326,32 @@ mod biff8_style_tests {
         let _ = std::fs::remove_file(roundtrip_path);
     }
 
+}
+
+
+#[cfg(test)]
+mod biff_defined_name_relative_reference_tests {
+    use super::biff_defined_name_formula;
+
+    #[test]
+    fn absolute_biff_name_reference_keeps_its_a1_address() {
+        let tokens = [0x24, 0, 0, 0, 0];
+        assert_eq!(
+            biff_defined_name_formula(&tokens, None, &[], &[], &[]),
+            Some(("$A$1".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn relative_biff_name_references_are_not_misread_as_absolute_coordinates() {
+        // PtgRef: bit 14 marks a relative column; bit 15 marks a relative row.
+        for col_word in [0x4000u16, 0x8000u16, 0xC000u16] {
+            let tokens = [0x24, 0, 0, col_word as u8, (col_word >> 8) as u8];
+            assert_eq!(
+                biff_defined_name_formula(&tokens, None, &[], &[], &[]),
+                Some(("#REF!".to_string(), true)),
+                "relative reference flags {col_word:#06x} must be reported unresolved"
+            );
+        }
+    }
 }
