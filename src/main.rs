@@ -11,7 +11,7 @@ use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph,
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
-    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
+    add_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
     SelectionKind, SelectionRange, SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
     WorkbookData, WorkbookRiskInfo,
 };
@@ -1806,8 +1806,14 @@ impl ViewerApp {
                 self.sel_focus = Some((r, c));
                 let anchor = self.sel_anchor.unwrap_or((r, c));
                 let range = SelectionRange::new(anchor.0, anchor.1, r, c, SelectionKind::Cells);
-                if let Some(active) = self.selection_ranges.last_mut() { *active = range; }
-                else { self.selection_ranges.push(range); }
+                if !self.selection_ranges.is_empty() {
+                    self.selection_ranges.pop();
+                }
+                add_selection_range(&mut self.selection_ranges, range);
+                if let Some(index) = self.selection_ranges.iter().position(|item| item.contains(r, c)) {
+                    let active = self.selection_ranges.remove(index);
+                    self.selection_ranges.push(active);
+                }
                 self.pending_scroll_to = Some((r, c, false));
                 self.update_name_box_for_selection();
             } else {
