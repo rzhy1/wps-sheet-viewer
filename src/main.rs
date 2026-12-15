@@ -2653,3 +2653,62 @@ mod final_runtime_freeze_pane_tests {
         assert_eq!(app.sheet_layouts[0].freeze_cols, 2);
     }
 }
+
+
+#[cfg(test)]
+mod final_metadata_undo_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        AutoFilterRange, SheetData, SheetLayoutState, SourceFormat, WorkbookData,
+        WorkbookRiskInfo,
+    };
+
+    #[test]
+    fn undo_restores_filter_hidden_and_freeze_metadata_after_row_insert() {
+        let raw_filter = r#"<autoFilter ref="A1:C3"><filterColumn colId="1"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#;
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(3, || vec![Default::default(); 3]);
+        sheet.col_count = 3;
+        sheet.hidden_rows_hint.insert(2);
+        sheet.row_heights_hint.insert(2, 36.0);
+        sheet.hidden_cols_hint.insert(1);
+        sheet.auto_filter_range = Some(AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 2 });
+        sheet.auto_filter_xml = Some(raw_filter.to_string());
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "metadata-undo.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.insert_row(1);
+        {
+            let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+            assert_eq!(sheet.freeze_rows_hint, 3);
+            assert_eq!(sheet.auto_filter_range.unwrap().r1, 3);
+            assert!(sheet.hidden_rows_hint.contains(&3));
+            assert_eq!(sheet.row_heights_hint.get(&3), Some(&36.0));
+            assert!(sheet.auto_filter_xml.as_deref().unwrap().contains(r#"ref="A1:C4""#));
+        }
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 3);
+
+        app.perform_undo();
+        {
+            let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+            assert_eq!(sheet.freeze_rows_hint, 2);
+            assert_eq!(sheet.auto_filter_range.unwrap().r1, 2);
+            assert!(sheet.hidden_rows_hint.contains(&2));
+            assert!(!sheet.hidden_rows_hint.contains(&3));
+            assert_eq!(sheet.row_heights_hint.get(&2), Some(&36.0));
+            assert_eq!(sheet.auto_filter_xml.as_deref(), Some(raw_filter));
+        }
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
+    }
+}
