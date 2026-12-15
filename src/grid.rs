@@ -1,5 +1,5 @@
 use crate::model::{
-    format_cell_display, toggle_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
+    add_selection_range, format_cell_display, toggle_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
     SelectionKind, SelectionRange, SheetData, SheetLayoutState, VAlign,
 };
 use crate::theme::{
@@ -17,7 +17,11 @@ fn replace_selection(
     range: SelectionRange,
 ) {
     ranges.clear();
-    ranges.push(range);
+    add_selection_range(ranges, range);
+    if let Some(index) = ranges.iter().position(|item| item.contains(range.r0, range.c0)) {
+        let active = ranges.remove(index);
+        ranges.push(active);
+    }
     *anchor = Some((range.r0, range.c0));
     *focus = Some((range.r1, range.c1));
 }
@@ -43,10 +47,13 @@ fn extend_active_selection(
 ) {
     let start = anchor.unwrap_or((row, col));
     let range = SelectionRange::new(start.0, start.1, row, col, kind);
-    if let Some(active) = ranges.last_mut() {
-        *active = range;
-    } else {
-        ranges.push(range);
+    if !ranges.is_empty() {
+        ranges.pop();
+    }
+    add_selection_range(ranges, range);
+    if let Some(index) = ranges.iter().position(|item| item.contains(row, col)) {
+        let active = ranges.remove(index);
+        ranges.push(active);
     }
     *anchor = Some(start);
     *focus = Some((row, col));
