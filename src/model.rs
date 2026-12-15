@@ -1807,3 +1807,101 @@ mod row_column_metadata_shift_tests {
         assert!(sheet.hidden_cols_hint.contains(&3));
     }
 }
+
+
+#[cfg(test)]
+mod final_metadata_integrity_tests {
+    use super::{AutoFilterRange, CellValue, SheetData};
+
+    #[test]
+    fn row_sort_moves_hidden_row_and_row_height_metadata() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("a".into())],
+            vec![CellValue::infer_from_text("b".into())],
+            vec![CellValue::infer_from_text("c".into())],
+        ];
+        sheet.hidden_rows_hint.insert(1);
+        sheet.row_heights_hint.insert(1, 37.0);
+
+        assert!(sheet.reorder_rows(&[0, 2, 1]));
+
+        assert!(sheet.hidden_rows_hint.contains(&2));
+        assert!(!sheet.hidden_rows_hint.contains(&1));
+        assert_eq!(sheet.row_heights_hint.get(&2), Some(&37.0));
+        assert!(!sheet.row_heights_hint.contains_key(&1));
+    }
+
+    #[test]
+    fn inserting_and_deleting_rows_and_columns_moves_freeze_boundaries() {
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(4, Vec::new);
+        sheet.col_count = 4;
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+
+        sheet.insert_row_at(1);
+        sheet.insert_col_at(1);
+        assert_eq!(sheet.freeze_rows_hint, 3);
+        assert_eq!(sheet.freeze_cols_hint, 3);
+
+        sheet.delete_row_at(0);
+        sheet.delete_col_at(0);
+        assert_eq!(sheet.freeze_rows_hint, 2);
+        assert_eq!(sheet.freeze_cols_hint, 2);
+    }
+
+    #[test]
+    fn row_and_column_edits_keep_filter_range_and_filter_metadata_aligned() {
+        let mut sheet = SheetData {
+            rows: vec![vec![CellValue::default(); 3]; 3],
+            col_count: 3,
+            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 2 }),
+            auto_filter_xml: Some(
+                r#"<autoFilter ref="A1:C3"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn><filterColumn colId="1"><filters><filter val="B"/></filters></filterColumn><filterColumn colId="2"><filters><filter val="C"/></filters></filterColumn><sortState ref="A2:C3"><sortCondition ref="B2:B3" descending="1"/></sortState></autoFilter>"#.to_string()
+            ),
+            ..Default::default()
+        };
+
+        sheet.insert_row_at(1);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 2));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:C4""#));
+        assert!(xml.contains(r#"sortState ref="A3:C4""#));
+        assert!(xml.contains(r#"sortCondition ref="B3:B4""#));
+
+        sheet.insert_col_at(1);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 3));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:D4""#));
+        assert!(xml.contains(r#"filterColumn colId="2""#));
+        assert!(xml.contains(r#"filterColumn colId="3""#));
+        assert!(xml.contains(r#"sortState ref="A3:D4""#));
+        assert!(xml.contains(r#"sortCondition ref="C3:C4""#));
+
+        sheet.delete_col_at(2);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 2));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:C4""#));
+        assert!(xml.contains(r#"filterColumn colId="0""#));
+        assert!(xml.contains(r#"filterColumn colId="2""#));
+        assert!(!xml.contains(r#"filterColumn colId="3""#));
+    }
+
+    #[test]
+    fn deleting_the_entire_filter_range_clears_filter_metadata() {
+        let mut sheet = SheetData {
+            rows: vec![vec![CellValue::default(); 1]],
+            col_count: 1,
+            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 0, c1: 0 }),
+            auto_filter_xml: Some(r#"<autoFilter ref="A1"><filterColumn colId="0"/></autoFilter>"#.to_string()),
+            ..Default::default()
+        };
+        sheet.delete_row_at(0);
+        assert!(sheet.auto_filter_range.is_none());
+        assert!(sheet.auto_filter_xml.is_none());
+    }
+}
