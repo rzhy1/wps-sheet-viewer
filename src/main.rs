@@ -2486,20 +2486,26 @@ mod multi_selection_app_regression_tests {
     }
 
     #[test]
-    fn deleting_multiple_selected_rows_removes_each_row_once() {
+    fn deleting_noncontiguous_selected_rows_removes_only_selected_rows() {
         let mut app = app_with_values();
+        {
+            let sheet = &mut app.workbook.as_mut().unwrap().sheets[0];
+            sheet.rows.push((9..=12).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+            sheet.rows.push((13..=16).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+        }
         app.selection_ranges = vec![
             SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
-            SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows),
+            SelectionRange::new(2, 0, 2, 3, SelectionKind::Rows),
         ];
         app.sel_anchor = Some((0, 0));
-        app.sel_focus = Some((1, 3));
+        app.sel_focus = Some((2, 3));
 
         app.delete_row(0);
 
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
-        assert!(sheet.rows.is_empty());
-        assert_eq!(app.selection_bounds(), Some((0, 0, 0, 0)));
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[0][0].text, "5");
+        assert_eq!(sheet.rows[1][0].text, "13");
     }
 
     #[test]
