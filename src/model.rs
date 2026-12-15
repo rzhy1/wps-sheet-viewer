@@ -1092,9 +1092,20 @@ impl SelectionRange {
         }
 
         let mut parts = Vec::with_capacity(4);
+        let piece_kind = if self.kind == SelectionKind::Rows
+            && cut.kind == SelectionKind::Rows
+            && self.c0 == cut.c0 && self.c1 == cut.c1 {
+            SelectionKind::Rows
+        } else if self.kind == SelectionKind::Columns
+            && cut.kind == SelectionKind::Columns
+            && self.r0 == cut.r0 && self.r1 == cut.r1 {
+            SelectionKind::Columns
+        } else {
+            SelectionKind::Cells
+        };
         let mut push = |r0, c0, r1, c1| {
             if r0 <= r1 && c0 <= c1 {
-                parts.push(Self::new(r0, c0, r1, c1, SelectionKind::Cells));
+                parts.push(Self::new(r0, c0, r1, c1, piece_kind));
             }
         };
         if self.r0 < ir0 {
@@ -1118,6 +1129,16 @@ pub fn add_selection_range(
     ranges: &mut Vec<SelectionRange>,
     target: SelectionRange,
 ) {
+    if target.kind != SelectionKind::Cells {
+        let existing = std::mem::take(ranges);
+        for current in existing {
+            ranges.extend(current.subtract(target));
+        }
+        ranges.push(target);
+        ranges.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
+        return;
+    }
+
     let mut uncovered = vec![target];
     for current in ranges.iter().copied() {
         let mut next = Vec::new();
@@ -1131,6 +1152,29 @@ pub fn add_selection_range(
     }
     ranges.extend(uncovered);
     ranges.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
+}
+
+pub fn toggle_axis_selection_range(
+    ranges: &mut Vec<SelectionRange>,
+    target: SelectionRange,
+) {
+    let covered_index = ranges.iter().position(|current| match target.kind {
+        SelectionKind::Rows => current.kind == SelectionKind::Rows
+            && current.c0 == target.c0 && current.c1 == target.c1
+            && current.r0 <= target.r0 && current.r1 >= target.r1,
+        SelectionKind::Columns => current.kind == SelectionKind::Columns
+            && current.r0 == target.r0 && current.r1 == target.r1
+            && current.c0 <= target.c0 && current.c1 >= target.c1,
+        SelectionKind::Cells => false,
+    });
+
+    if let Some(index) = covered_index {
+        let current = ranges.remove(index);
+        ranges.extend(current.subtract(target));
+        ranges.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
+    } else {
+        add_selection_range(ranges, target);
+    }
 }
 
 /// 对一个新选区执行 Ctrl 式对称差：未选中的部分加入，已选中的交集移除。
