@@ -749,8 +749,10 @@ pub fn draw_spreadsheet_grid(
             .unwrap_or(0)
             .max(sheet.col_count)
             .max(1);
-        *sel_anchor = Some((0, 0));
-        *sel_focus = Some((used_rows - 1, used_cols - 1));
+        replace_selection(
+            selection_ranges, sel_anchor, sel_focus,
+            SelectionRange::new(0, 0, used_rows - 1, used_cols - 1, SelectionKind::Cells),
+        );
         *dragging_selection = false;
         *dragging_row_selection = false;
     }
@@ -1251,9 +1253,9 @@ fn draw_row_headers(
             *resizing_row = None;
         }
     } else {
-        let started = hdr_resp.drag_started_by(egui::PointerButton::Primary)
-            || hdr_resp.clicked_by(egui::PointerButton::Primary);
-        if started {
+        let drag_started = hdr_resp.drag_started_by(egui::PointerButton::Primary);
+        let clicked = hdr_resp.clicked_by(egui::PointerButton::Primary);
+        if drag_started || clicked {
             if let Some(pos) = hdr_resp.interact_pointer_pos() {
                 if find_divider(pos.y).is_none() {
                     if let Some(vr) = hit_row_body(pos.y) {
@@ -1262,15 +1264,40 @@ fn draw_row_headers(
                         } else {
                             vr
                         };
-                        if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                        let target = SelectionRange::new(
+                            real_r, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows,
+                        );
+                        let modifiers = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                        if drag_started {
+                            if modifiers.0 {
+                                append_selection(selection_ranges, sel_anchor, sel_focus, target);
+                            } else if modifiers.1 && sel_anchor.is_some() {
+                                let anchor_row = sel_anchor.map(|(r, _)| r).unwrap_or(real_r);
+                                let range = SelectionRange::new(
+                                    anchor_row, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows,
+                                );
+                                if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                                else { selection_ranges.push(range); }
+                                *sel_anchor = Some((anchor_row, 0));
+                                *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                            } else {
+                                replace_selection(selection_ranges, sel_anchor, sel_focus, target);
+                            }
+                            *dragging_row_selection = true;
+                        } else if modifiers.0 {
+                            toggle_active_selection(selection_ranges, sel_anchor, sel_focus, target);
+                        } else if modifiers.1 && sel_anchor.is_some() {
                             let anchor_row = sel_anchor.map(|(r, _)| r).unwrap_or(real_r);
+                            let range = SelectionRange::new(
+                                anchor_row, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows,
+                            );
+                            if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                            else { selection_ranges.push(range); }
                             *sel_anchor = Some((anchor_row, 0));
                             *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
                         } else {
-                            *sel_anchor = Some((real_r, 0));
-                            *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                            replace_selection(selection_ranges, sel_anchor, sel_focus, target);
                         }
-                        *dragging_row_selection = hdr_resp.drag_started_by(egui::PointerButton::Primary);
                     }
                 }
             }
@@ -1288,6 +1315,11 @@ fn draw_row_headers(
                             vr
                         };
                         let anchor_row = sel_anchor.map(|(r, _)| r).unwrap_or(real_r);
+                        let range = SelectionRange::new(
+                            anchor_row, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows,
+                        );
+                        if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                        else { selection_ranges.push(range); }
                         *sel_anchor = Some((anchor_row, 0));
                         *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
                     }
@@ -1308,9 +1340,13 @@ fn draw_row_headers(
                     vr
                 };
                 *ctx_row = Some(real_r);
-                // 右键行号时同步选中整行，避免上下文菜单作用于旧焦点或旧选区。
-                *sel_anchor = Some((real_r, 0));
-                *sel_focus = Some((real_r, display_cols.saturating_sub(1)));
+                // 右键未选中的行时切换到该行；右键已选中行时保留整个多区域选区。
+                if !selection_ranges.iter().any(|range| real_r >= range.r0 && real_r <= range.r1 && range.c0 == 0 && range.c1 >= display_cols.saturating_sub(1)) {
+                    replace_selection(
+                        selection_ranges, sel_anchor, sel_focus,
+                        SelectionRange::new(real_r, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows),
+                    );
+                }
                 *dragging_row_selection = false;
             }
         }
