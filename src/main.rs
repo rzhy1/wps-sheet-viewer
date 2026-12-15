@@ -1158,13 +1158,15 @@ impl ViewerApp {
             .and_then(|wb| wb.sheets.get(sheet_idx))
             .map(|sheet| sheet.rows.len())
             .unwrap_or(0);
+        let has_row_selection = self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Rows);
         let selected = self.selected_axis_indices(SelectionKind::Rows, at, 1_048_576);
-        let insert_at = selected.first().copied().unwrap_or(at).min(current_rows);
-        let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Rows) {
-            selected.len().max(1)
+        let insert_positions: Vec<usize> = if has_row_selection {
+            selected.iter().map(|row| (*row).min(current_rows)).collect()
         } else {
-            1
+            vec![at.min(current_rows)]
         };
+        let insert_at = insert_positions.first().copied().unwrap_or(at.min(current_rows));
+        let insert_count = insert_positions.len().max(1);
         if current_rows.saturating_add(insert_count) > 1_048_576 {
             self.status_toast = Some("工作表已达到 Excel 最大行数，无法插入所选数量的行".to_string());
             return;
@@ -1172,15 +1174,15 @@ impl ViewerApp {
         let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                for _ in 0..insert_count {
-                    sheet.insert_row_at(insert_at);
+                for &position in insert_positions.iter().rev() {
+                    sheet.insert_row_at(position);
                 }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            for offset in 0..insert_count {
-                let layout_at = insert_at.saturating_add(offset).min(layout.row_heights.len());
+            for &position in insert_positions.iter().rev() {
+                let layout_at = position.min(layout.row_heights.len());
                 layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
             }
         }
@@ -1238,13 +1240,15 @@ impl ViewerApp {
             .and_then(|wb| wb.sheets.get(sheet_idx))
             .map(|sheet| sheet.col_count)
             .unwrap_or(0);
+        let has_column_selection = self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Columns);
         let selected = self.selected_axis_indices(SelectionKind::Columns, at, 16_384);
-        let insert_at = selected.first().copied().unwrap_or(at).min(current_cols);
-        let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Columns) {
-            selected.len().max(1)
+        let insert_positions: Vec<usize> = if has_column_selection {
+            selected.iter().map(|col| (*col).min(current_cols)).collect()
         } else {
-            1
+            vec![at.min(current_cols)]
         };
+        let insert_at = insert_positions.first().copied().unwrap_or(at.min(current_cols));
+        let insert_count = insert_positions.len().max(1);
         if current_cols.saturating_add(insert_count) > 16_384 {
             self.status_toast = Some("工作表已达到 Excel 最大列数，无法插入所选数量的列".to_string());
             return;
@@ -1252,15 +1256,15 @@ impl ViewerApp {
         let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                for _ in 0..insert_count {
-                    sheet.insert_col_at(insert_at);
+                for &position in insert_positions.iter().rev() {
+                    sheet.insert_col_at(position);
                 }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            for offset in 0..insert_count {
-                let layout_at = insert_at.saturating_add(offset).min(layout.col_widths.len());
+            for &position in insert_positions.iter().rev() {
+                let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
             }
         }
