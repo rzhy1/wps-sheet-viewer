@@ -1043,7 +1043,7 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
 #[cfg(test)]
 mod ref_error_tests {
     use super::recalculate_workbook;
-    use crate::model::{CellKind, SheetData, WorkbookData};
+    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
 
     fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
         let mut sheet = SheetData::default();
