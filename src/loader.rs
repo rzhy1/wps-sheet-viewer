@@ -38,6 +38,8 @@ struct BiffFontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikeout: bool,
+    font_name: Option<String>,
     color_index: u16,
 }
 
@@ -626,6 +628,15 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 let flags = biff_u16(payload, 2)?;
                 let color_index = biff_u16(payload, 4)?;
                 let bold_weight = biff_u16(payload, 6)?;
+                let font_name = if payload.len() >= 16 {
+                    decode_biff8_chars(
+                        payload.get(16..)?,
+                        payload[14] as usize,
+                        payload[15],
+                    ).filter(|name| !name.trim().is_empty())
+                } else {
+                    None
+                };
                 fonts.insert(
                     next_font_index,
                     BiffFontDef {
@@ -633,6 +644,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         bold: bold_weight >= 700,
                         italic: flags & 0x0002 != 0,
                         underline: payload[10] != 0,
+                        strikeout: flags & 0x0008 != 0,
+                        font_name,
                         color_index,
                     },
                 );
@@ -750,6 +763,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             bold: font.bold,
             italic: font.italic,
             underline: font.underline,
+            strikeout: font.strikeout,
+            font_name: font.font_name.clone(),
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
             font_color: biff_palette_color(&palette, font.color_index),
             h_align: match alignment & 0x07 {
@@ -2185,6 +2200,8 @@ struct FontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikeout: bool,
+    name: Option<String>,
     size: Option<f32>,
     color: Option<[u8; 3]>,
 }
@@ -2431,6 +2448,27 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     }
                     cur_font.underline = val;
                 }
+                "strike" if in_font => {
+                    let mut val = true;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "val" {
+                            val = a.value.as_ref() != "0" && a.value.as_ref() != "false";
+                        }
+                    }
+                    cur_font.strikeout = val;
+                }
+                "name" if in_font => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "val" {
+                            if let Ok(value) = a.normalized_value(XmlVersion::Implicit1_0) {
+                                let name = value.into_owned();
+                                if !name.trim().is_empty() {
+                                    cur_font.name = Some(name);
+                                }
+                            }
+                        }
+                    }
+                }
                 "sz" if in_font => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
@@ -2573,6 +2611,8 @@ fn parse_xf_attrs(
         st.bold = f.bold;
         st.italic = f.italic;
         st.underline = f.underline;
+        st.strikeout = f.strikeout;
+        st.font_name = f.name.clone();
         st.font_size = f.size;
         st.font_color = f.color;
     }
@@ -2618,6 +2658,9 @@ fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, st: &mut CellSty
             "wrapText" => {
                 st.wrap_text = s == "1" || s == "true";
             }
+            "textRotation" => st.text_rotation = s.parse::<u16>().ok(),
+            "indent" => st.indent = s.parse::<u8>().unwrap_or(0),
+            "shrinkToFit" => st.shrink_to_fit = s == "1" || s == "true",
             _ => {}
         }
     }
@@ -3634,6 +3677,12 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if st.underline {
         fmt = fmt.set_underline(FormatUnderline::Single);
     }
+    if st.strikeout {
+        fmt = fmt.set_font_strikethrough();
+    }
+    if let Some(name) = &st.font_name {
+        fmt = fmt.set_font_name(name);
+    }
     if let Some(sz) = st.font_size {
         fmt = fmt.set_font_size(sz);
     }
@@ -3645,6 +3694,15 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     }
     if st.wrap_text {
         fmt = fmt.set_text_wrap();
+    }
+    if let Some(rotation) = st.text_rotation.filter(|rotation| *rotation <= 180) {
+        fmt = fmt.set_rotation(rotation);
+    }
+    if st.indent > 0 {
+        fmt = fmt.set_indent(st.indent);
+    }
+    if st.shrink_to_fit {
+        fmt = fmt.set_shrink();
     }
     if let Some(nf) = &st.num_fmt {
         fmt = fmt.set_num_format(nf);
