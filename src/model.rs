@@ -1168,23 +1168,8 @@ pub fn toggle_axis_selection_range(
     ranges: &mut Vec<SelectionRange>,
     target: SelectionRange,
 ) {
-    let covered_index = ranges.iter().position(|current| match target.kind {
-        SelectionKind::Rows => current.kind == SelectionKind::Rows
-            && current.c0 == target.c0 && current.c1 == target.c1
-            && current.r0 <= target.r0 && current.r1 >= target.r1,
-        SelectionKind::Columns => current.kind == SelectionKind::Columns
-            && current.r0 == target.r0 && current.r1 == target.r1
-            && current.c0 <= target.c0 && current.c1 >= target.c1,
-        SelectionKind::Cells => false,
-    });
-
-    if let Some(index) = covered_index {
-        let current = ranges.remove(index);
-        ranges.extend(current.subtract(target));
-        ranges.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
-    } else {
-        add_selection_range(ranges, target);
-    }
+    // 行/列选区也使用对称差，保证一次 Ctrl 操作可跨越多个已有片段撤销选择。
+    toggle_selection_range(ranges, target);
 }
 
 /// 对一个新选区执行 Ctrl 式对称差：未选中的部分加入，已选中的交集移除。
@@ -1486,6 +1471,29 @@ mod selection_range_tests {
         toggle_axis_selection_range(&mut ranges, row);
         assert_eq!(ranges.iter().map(|r| r.area()).sum::<usize>(), 30);
         assert!(ranges.iter().all(|r| r.kind == SelectionKind::Rows));
+    }
+
+    #[test]
+    fn ctrl_toggle_axis_range_across_multiple_fragments_removes_and_restores() {
+        let mut rows = vec![
+            SelectionRange::new(2, 0, 2, 9, SelectionKind::Rows),
+            SelectionRange::new(3, 0, 3, 9, SelectionKind::Rows),
+        ];
+        let two_rows = SelectionRange::new(2, 0, 3, 9, SelectionKind::Rows);
+        toggle_axis_selection_range(&mut rows, two_rows);
+        assert!(rows.is_empty());
+        toggle_axis_selection_range(&mut rows, two_rows);
+        assert_eq!(rows, vec![two_rows]);
+
+        let mut cols = vec![
+            SelectionRange::new(0, 4, 20, 4, SelectionKind::Columns),
+            SelectionRange::new(0, 5, 20, 5, SelectionKind::Columns),
+        ];
+        let two_cols = SelectionRange::new(0, 4, 20, 5, SelectionKind::Columns);
+        toggle_axis_selection_range(&mut cols, two_cols);
+        assert!(cols.is_empty());
+        toggle_axis_selection_range(&mut cols, two_cols);
+        assert_eq!(cols, vec![two_cols]);
     }
 
     #[test]
