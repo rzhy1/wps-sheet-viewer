@@ -393,13 +393,18 @@ impl<'a> Evaluator<'a> {
                 "#GETTING_DATA" => "#GETTING_DATA",
                 _ => "#VALUE!",
             }),
-            CellKind::Text | CellKind::Date => {
+            CellKind::Text => {
                 if cell.text.is_empty() {
                     FVal::Empty
                 } else {
                     FVal::Text(cell.text.clone())
                 }
             }
+            CellKind::Date => cell.date_serial
+                .map(FVal::Num)
+                .unwrap_or_else(|| {
+                    if cell.text.is_empty() { FVal::Empty } else { FVal::Text(cell.text.clone()) }
+                }),
         }
     }
 
@@ -795,7 +800,7 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(match (a.as_num(), b.as_num()) {
                     (Ok(_), Ok(0.0)) => FVal::Err("#DIV/0!"),
-                    (Ok(na), Ok(nb)) => FVal::Num(na % nb),
+                    (Ok(na), Ok(nb)) => FVal::Num(na - nb * (na / nb).floor()),
                     (Err(e), _) | (_, Err(e)) => FVal::Err(e),
                 })
             }
@@ -1197,6 +1202,28 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
         assert_eq!(sheet.rows[0][1].text, "#N/A");
         assert_eq!(sheet.rows[0][1].kind, CellKind::Error);
+    }
+
+    #[test]
+    fn date_references_use_serial_values_and_mod_matches_excel_sign_rules() {
+        let mut workbook = WorkbookData::default();
+        let sheet_idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[sheet_idx];
+            let mut date = CellValue::infer_from_text("2026-12-15".to_string());
+            date.kind = CellKind::Date;
+            date.date_serial = Some(46371.0);
+            sheet.rows.resize_with(1, Vec::new);
+            sheet.rows[0].resize_with(3, CellValue::default);
+            sheet.rows[0][0] = date;
+            set_formula(sheet, 0, 1, "A1+1");
+            set_formula(sheet, 0, 2, "MOD(-3,2)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[sheet_idx];
+        assert_eq!(sheet.rows[0][1].text, "46372");
+        assert_eq!(sheet.rows[0][2].text, "1");
     }
 
     #[test]
