@@ -5586,7 +5586,7 @@ mod biff8_style_tests {
         font[4..6].copy_from_slice(&2u16.to_le_bytes()); // red font
         font[6..8].copy_from_slice(&700u16.to_le_bytes()); // bold
         font[14] = 2; // font name character count
-        font[15] = 0; // UTF-16LE
+        font[15] = 1; // UTF-16LE
         font.extend_from_slice(&('宋' as u16).to_le_bytes());
         font.extend_from_slice(&('体' as u16).to_le_bytes());
         append_record(&mut stream, 0x0031, &font);
