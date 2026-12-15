@@ -754,6 +754,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let font_index = biff_u16(xf, 0)?;
         let format_index = biff_u16(xf, 2)?;
         let alignment = xf[6];
+        let rotation = xf[7];
+        let text_properties = xf[8];
         let border1 = biff_u32(xf, 10)?;
         let border2 = biff_u32(xf, 14)?;
         let fill = biff_u16(xf, 18)?;
@@ -767,6 +769,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             font_name: font.font_name.clone(),
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
             font_color: biff_palette_color(&palette, font.color_index),
+            text_rotation: (rotation != 0).then_some(rotation as u16),
+            indent: text_properties & 0x0F,
+            shrink_to_fit: text_properties & 0x10 != 0,
             h_align: match alignment & 0x07 {
                 1 => HAlign::Left,
                 2 | 6 => HAlign::Center,
