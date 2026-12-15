@@ -6080,6 +6080,35 @@ mod biff8_style_tests {
         let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX");
         let source = load_spreadsheet(Path::new(&source_path)).expect("load original ET");
 
+        let structure_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
+                let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
+                let mut row_heights: Vec<_> = sheet.row_heights_hint.keys().copied().collect();
+                let mut col_widths: Vec<_> = sheet.col_widths_hint.keys().copied().collect();
+                hidden_rows.sort_unstable();
+                hidden_cols.sort_unstable();
+                row_heights.sort_unstable();
+                col_widths.sort_unstable();
+                let mut merges: Vec<_> = sheet.merges.iter()
+                    .map(|m| (m.r0, m.c0, m.r1, m.c1)).collect();
+                merges.sort_unstable();
+                let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
+                let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
+                (
+                    sheet.name.clone(), sheet.hidden, nonempty, sheet.formulas.len(),
+                    merges, filter, hidden_rows, hidden_cols,
+                    sheet.freeze_rows_hint, sheet.freeze_cols_hint,
+                    row_heights, col_widths,
+                )
+            }).collect::<Vec<_>>()
+        };
+        let style_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| (sheet.name.clone(), sheet.styles.len())).collect::<Vec<_>>()
+        };
+
+        let source_structure = structure_snapshot(&source);
+        let source_styles = style_snapshot(&source);
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
         assert_eq!(
             source.risk_info.defined_names_count,
@@ -6107,6 +6136,11 @@ mod biff8_style_tests {
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
         );
+        assert_eq!(
+            structure_snapshot(&roundtrip),
+            source_structure,
+            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
+        );
         if let Some(expected_xlsx_path) = expected_xlsx_path {
             let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
                 .expect("load optional WPS/Excel-converted XLSX");
@@ -6125,6 +6159,21 @@ mod biff8_style_tests {
                 source_names,
                 expected_names,
                 "defined names differ between original ET and separately converted XLSX"
+            );
+            assert_eq!(
+                source_structure,
+                structure_snapshot(&expected),
+                "sheet visibility, cell/formula counts, merges, filters, hidden rows/columns, freeze panes, or dimensions differ from converted XLSX"
+            );
+            assert_eq!(
+                source_styles,
+                style_snapshot(&expected),
+                "BIFF style table sizes differ from the independently converted XLSX"
+            );
+            assert_eq!(
+                source.risk_info.external_workbook_links.len(),
+                expected.risk_info.external_workbook_links.len(),
+                "external workbook link counts differ from converted XLSX"
             );
         }
         let _ = std::fs::remove_file(roundtrip_path);
