@@ -7,7 +7,7 @@
 ```powershell
 $env:WPS_ET_REGRESSION_SOURCE = "D:\\Regression\\source.et"
 $env:WPS_ET_REGRESSION_EXPECTED_XLSX = "D:\\Regression\\source_from_wps.xlsx"
-cargo test --all-targets -- --ignored real_et_defined_names_match_converted_xlsx_and_survive_roundtrip --exact
+cargo test --all-targets -- --ignored real_et_defined_names_match_converted_xlsx_and_survive_roundtrip
 ```
 
 测试会：
