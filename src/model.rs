@@ -1113,6 +1113,26 @@ impl SelectionRange {
     }
 }
 
+/// 将新区域并入选区集合，不重复覆盖已选中的单元格。
+pub fn add_selection_range(
+    ranges: &mut Vec<SelectionRange>,
+    target: SelectionRange,
+) {
+    let mut uncovered = vec![target];
+    for current in ranges.iter().copied() {
+        let mut next = Vec::new();
+        for piece in uncovered {
+            next.extend(piece.subtract(current));
+        }
+        uncovered = next;
+        if uncovered.is_empty() {
+            break;
+        }
+    }
+    ranges.extend(uncovered);
+    ranges.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
+}
+
 /// 对一个新选区执行 Ctrl 式对称差：未选中的部分加入，已选中的交集移除。
 /// 输入和输出的矩形互不重叠，因此后续复制、统计和格式操作不会重复处理单元格。
 pub fn toggle_selection_range(
