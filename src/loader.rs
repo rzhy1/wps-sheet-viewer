@@ -3671,6 +3671,16 @@ fn to_xlsx_border(style: BorderStyle) -> FormatBorder {
     }
 }
 
+fn xlsxwriter_rotation(rotation: u16) -> Option<i16> {
+    match rotation {
+        0 => None,
+        1..=90 => Some(rotation as i16),
+        91..=180 => Some(90 - rotation as i16),
+        255 => Some(270),
+        _ => None,
+    }
+}
+
 fn build_xlsx_format(st: &CellStyle) -> Format {
     let mut fmt = Format::new();
     if st.bold {
@@ -3700,7 +3710,7 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if st.wrap_text {
         fmt = fmt.set_text_wrap();
     }
-    if let Some(rotation) = st.text_rotation.filter(|rotation| *rotation <= 180) {
+    if let Some(rotation) = st.text_rotation.and_then(xlsxwriter_rotation) {
         fmt = fmt.set_rotation(rotation);
     }
     if st.indent > 0 {
