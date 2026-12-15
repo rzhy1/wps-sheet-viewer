@@ -1,26 +1,31 @@
-# 真实 WPS ET 命名区域回归
+# 真实 WPS ET 文件完整性回归
 
-该回归至少需要一份原始 OLE2 `.et` 文件。若另有由 WPS/Excel 从同一原文件另存出的 `.xlsx`，可额外设置对照路径；对照文件不是运行 ET 往返测试的前提。测试不将真实业务文件提交到仓库。
+该回归至少需要原始 OLE2 `.et` 文件。可选对照 XLSX 必须由 WPS、Excel 或 LibreOffice **直接从同一份原始 ET 独立转换**，不能使用本程序导出的 XLSX 作为对照。真实业务文件不提交到仓库。
 
-在 Windows PowerShell 中执行：
-
-```powershell
-$env:WPS_ET_REGRESSION_SOURCE = "D:\\Regression\\source.et"
-cargo test --all-targets -- --ignored real_et_defined_names_match_converted_xlsx_and_survive_roundtrip
-```
-
-如需同时比较 WPS/Excel 的独立转换结果，再设置：
+## Windows PowerShell
 
 ```powershell
-$env:WPS_ET_REGRESSION_EXPECTED_XLSX = "D:\\Regression\\source_from_wps.xlsx"
+$env:WPS_ET_REGRESSION_SOURCE = "D:\Regression\source.et"
+$env:WPS_ET_REGRESSION_EXPECTED_XLSX = "D:\Regression\source_reference.xlsx"
+cargo test --all-targets -- --ignored real_et_metadata_and_defined_names_match_converted_xlsx_and_survive_roundtrip
 ```
 
-测试会：
-1. 读取原始 ET，检查解析数量及重复的名称/作用域键；
-2. 将 ET 安全另存为临时 XLSX，再次打开，逐项核对名称、公式、localSheetId 和 hidden；
-3. 仅在提供可用对照 XLSX 时，额外比较两份文件的 definedNames；
-4. 仅删除测试生成的临时 XLSX，不会修改或覆盖原始 ET / 对照 XLSX。
+若没有独立转换的 XLSX，可不设置 `WPS_ET_REGRESSION_EXPECTED_XLSX`；仍会执行 ET 读取、另存、重新打开和往返比对。
 
-注意：对照 XLSX 若由会丢弃 definedNames 的转换工具生成，不能作为完整性基准；这不会再阻断独立的 ET 往返测试。
+## 检查范围
 
-CI 默认运行合成 BIFF8 多工作表回归；真实 ET 回归因依赖用户的真实文件而标记为 ignored，必须显式传入文件路径后运行，不能将其视为已由 CI 执行。
+1. 工作表数量、名称和隐藏状态。
+2. 非空单元格数量、公式数量及公式坐标/内容（保存阶段逐项核对）。
+3. 合并区域、自动筛选范围。
+4. 隐藏行列、冻结窗格、行高和列宽记录。
+5. BIFF 样式表数量。
+6. 命名区域的名称、公式、localSheetId 和 hidden。
+7. 保存后重新打开，再次比对工作表结构及命名区域。
+
+## 真实文件注意事项
+
+此前提供的同名 XLSX 不是完整性基准：它虽然保留了 59 张表、42,706 个非空单元格和 1,598 个合并区域，但没有 definedNames、外部工作簿链接、隐藏工作表、隐藏行列、冻结窗格和自动筛选，样式表也仅有 3 个 XF。不能用它判断原始 ET 的完整性。
+
+可使用独立转换结果作为更完整的参考。对照文件与 ET 必须来自同一原件；如果转换器本身改变了名称公式或其他元数据，测试会明确失败，不能把这种差异误判为本程序已经无损。
+
+CI 默认运行合成 BIFF8 回归；真实 ET 测试因依赖真实业务文件而标记为 ignored。除非明确传入文件路径并实际执行，否则不能将真实 ET 回归描述为已通过。
