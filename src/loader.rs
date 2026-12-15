@@ -6235,6 +6235,7 @@ mod biff8_style_tests {
         let source_structure = structure_snapshot(&source);
         let source_values_and_formulas = cell_value_snapshot(&source);
         let source_cell_styles = cell_style_snapshot(&source);
+        let source_external_links = source.risk_info.external_workbook_links.clone();
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
         assert_eq!(
             source.risk_info.defined_names_count,
@@ -6276,6 +6277,11 @@ mod biff8_style_tests {
             cell_style_snapshot(&roundtrip),
             source_cell_styles,
             "cell font, fill, border, number format, or alignment changed after ET roundtrip"
+        );
+        assert_eq!(
+            roundtrip.risk_info.external_workbook_links,
+            source_external_links,
+            "external workbook link metadata changed or was dropped after ET roundtrip"
         );
         if let Some(expected_xlsx_path) = expected_xlsx_path {
             let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
