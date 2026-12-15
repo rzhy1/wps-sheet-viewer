@@ -1151,7 +1151,7 @@ impl ViewerApp {
             .and_then(|wb| wb.sheets.get(sheet_idx))
             .map(|sheet| sheet.rows.len())
             .unwrap_or(0);
-        let selected = self.selected_axis_indices(SelectionKind::Rows, at, current_rows.max(at.saturating_add(1)));
+        let selected = self.selected_axis_indices(SelectionKind::Rows, at, 1_048_576);
         let insert_at = selected.first().copied().unwrap_or(at).min(current_rows);
         let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Rows) {
             selected.len().max(1)
@@ -1231,7 +1231,7 @@ impl ViewerApp {
             .and_then(|wb| wb.sheets.get(sheet_idx))
             .map(|sheet| sheet.col_count)
             .unwrap_or(0);
-        let selected = self.selected_axis_indices(SelectionKind::Columns, at, current_cols.max(at.saturating_add(1)));
+        let selected = self.selected_axis_indices(SelectionKind::Columns, at, 16_384);
         let insert_at = selected.first().copied().unwrap_or(at).min(current_cols);
         let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Columns) {
             selected.len().max(1)
