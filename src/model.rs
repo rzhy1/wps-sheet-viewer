@@ -1428,7 +1428,7 @@ mod format_specific_risk_warning_tests {
 
 #[cfg(test)]
 mod selection_range_tests {
-    use super::{toggle_selection_range, SelectionKind, SelectionRange};
+    use super::{toggle_axis_selection_range, toggle_selection_range, SelectionKind, SelectionRange};
 
     #[test]
     fn ctrl_toggle_cell_splits_and_restores_a_selected_row() {
