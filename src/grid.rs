@@ -1,6 +1,6 @@
 use crate::model::{
-    format_cell_display, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
-    SheetData, SheetLayoutState, VAlign,
+    format_cell_display, toggle_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
+    SelectionKind, SelectionRange, SheetData, SheetLayoutState, VAlign,
 };
 use crate::theme::{
     col_to_excel_name, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT, MAX_COL_WIDTH, MAX_ROW_HEIGHT,
@@ -9,6 +9,64 @@ use crate::theme::{
     WPS_SEARCH_ACTIVE, WPS_SEARCH_HIT, WPS_TEXT, WPS_TEXT_MUTED,
 };
 use eframe::egui;
+
+fn replace_selection(
+    ranges: &mut Vec<SelectionRange>,
+    anchor: &mut Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
+    range: SelectionRange,
+) {
+    ranges.clear();
+    ranges.push(range);
+    *anchor = Some((range.r0, range.c0));
+    *focus = Some((range.r1, range.c1));
+}
+
+fn append_selection(
+    ranges: &mut Vec<SelectionRange>,
+    anchor: &mut Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
+    range: SelectionRange,
+) {
+    ranges.push(range);
+    *anchor = Some((range.r0, range.c0));
+    *focus = Some((range.r1, range.c1));
+}
+
+fn extend_active_selection(
+    ranges: &mut Vec<SelectionRange>,
+    anchor: &mut Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
+    row: usize,
+    col: usize,
+    kind: SelectionKind,
+) {
+    let start = anchor.unwrap_or((row, col));
+    let range = SelectionRange::new(start.0, start.1, row, col, kind);
+    if let Some(active) = ranges.last_mut() {
+        *active = range;
+    } else {
+        ranges.push(range);
+    }
+    *anchor = Some(start);
+    *focus = Some((row, col));
+}
+
+fn toggle_active_selection(
+    ranges: &mut Vec<SelectionRange>,
+    anchor: &mut Option<(usize, usize)>,
+    focus: &mut Option<(usize, usize)>,
+    range: SelectionRange,
+) {
+    toggle_selection_range(ranges, range);
+    if let Some(active) = ranges.last().copied() {
+        *anchor = Some((active.r0, active.c0));
+        *focus = Some((active.r1, active.c1));
+    } else {
+        *anchor = None;
+        *focus = None;
+    }
+}
 
 pub enum GridCommand {
     CopySelection,
@@ -43,6 +101,7 @@ pub fn draw_spreadsheet_grid(
     active_find_cell: Option<(usize, usize)>,
     sel_anchor: &mut Option<(usize, usize)>,
     sel_focus: &mut Option<(usize, usize)>,
+    selection_ranges: &mut Vec<SelectionRange>,
     dragging_selection: &mut bool,
     dragging_row_selection: &mut bool,
     dragging_col_selection: &mut bool,
@@ -61,6 +120,13 @@ pub fn draw_spreadsheet_grid(
     // 返回 (菜单/操作命令, 就地编辑器状态: Some(true)=提交下移, Some(false)=取消)
     let mut cmd: Option<GridCommand> = None;
     let mut edit_action: Option<bool> = None;
+
+    if selection_ranges.is_empty() {
+        if let Some((r0, c0)) = *sel_anchor {
+            let (r1, c1) = sel_focus.unwrap_or((r0, c0));
+            selection_ranges.push(SelectionRange::new(r0, c0, r1, c1, SelectionKind::Cells));
+        }
+    }
 
     let display_rows = if filtering {
         visible_rows.len()
@@ -159,10 +225,13 @@ pub fn draw_spreadsheet_grid(
     let mut unfrozen_ox = body_rect.left();
     let mut unfrozen_oy = body_rect.top();
     let pending_scroll = pending_scroll_to.take();
-    let sel_bounds = sel_anchor.map(|(r0, c0)| {
-        let (r1, c1) = sel_focus.unwrap_or((r0, c0));
-        (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))
+    let sel_bounds = selection_ranges.last().map(|range| range.bounds()).or_else(|| {
+        sel_anchor.map(|(r0, c0)| {
+            let (r1, c1) = sel_focus.unwrap_or((r0, c0));
+            (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))
+        })
     });
+    let active_selection = selection_ranges.last().copied();
     let query_lower = search_query.trim().to_lowercase();
     let _ = filter_only_matching;
 
