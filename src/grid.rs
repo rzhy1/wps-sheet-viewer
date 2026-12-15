@@ -354,7 +354,8 @@ pub fn draw_spreadsheet_grid(
             show_formulas,
             &query_lower,
             active_find_cell,
-            sel_bounds,
+            selection_ranges,
+            active_selection,
             zoom,
             has_bold_font,
         );
@@ -524,8 +525,7 @@ pub fn draw_spreadsheet_grid(
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             if let Some((r, c)) = hit_test_cell(pos) {
                 *ctx_cell = Some((r, c));
-                let in_sel = sel_bounds
-                    .is_some_and(|(r0, c0, r1, c1)| r >= r0 && r <= r1 && c >= c0 && c <= c1);
+                let in_sel = selection_ranges.iter().any(|range| range.contains(r, c));
                 if !in_sel {
                     *sel_anchor = Some((r, c));
                     *sel_focus = Some((r, c));
@@ -1527,25 +1527,25 @@ fn paint_quadrant(
         }
     }
 
-    // 4. 选区高亮与 WPS 翠绿框
-    if let Some((sr0, sc0, sr1, sc1)) = sel_bounds {
+    // 4. 绘制全部连续选区；最后一个区域为活动选区并显示填充柄。
+    for range in selection_ranges {
         let vis_r0 = if filtering {
-            visible_rows.iter().position(|&r| r >= sr0)
+            visible_rows.iter().position(|&r| r >= range.r0 && r <= range.r1)
         } else {
-            Some(sr0)
+            Some(range.r0)
         };
         let vis_r1 = if filtering {
-            visible_rows.iter().rposition(|&r| r <= sr1)
+            visible_rows.iter().rposition(|&r| r >= range.r0 && r <= range.r1)
         } else {
-            Some(sr1)
+            Some(range.r1)
         };
 
         if let (Some(vr0), Some(vr1)) = (vis_r0, vis_r1) {
             if vr0 <= vr1 {
                 let mut r_a = vr0;
                 let mut r_b = vr1;
-                let mut c_a = sc0;
-                let mut c_b = sc1;
+                let mut c_a = range.c0;
+                let mut c_b = range.c1;
                 if !filtering && r_a == r_b && c_a == c_b {
                     if let Some(&m_idx) = sheet.merge_map.get(&(r_a, c_a)) {
                         let m = &sheet.merges[m_idx];
@@ -1556,40 +1556,45 @@ fn paint_quadrant(
                     }
                 }
 
-                let c_max = col_x.len() - 1;
-                let r_max = row_y.len() - 1;
+                let c_max = col_x.len().saturating_sub(1);
+                let r_max = row_y.len().saturating_sub(1);
                 let sel_rect = egui::Rect::from_min_max(
                     egui::pos2(
                         origin_x + col_x[c_a.min(c_max)],
                         origin_y + row_y[r_a.min(r_max)],
                     ),
                     egui::pos2(
-                        origin_x + col_x[(c_b + 1).min(c_max)],
-                        origin_y + row_y[(r_b + 1).min(r_max)],
+                        origin_x + col_x[c_b.saturating_add(1).min(c_max)],
+                        origin_y + row_y[r_b.saturating_add(1).min(r_max)],
                     ),
                 );
 
                 if sel_rect.intersects(clip_rect) {
+                    let is_active = active_selection == Some(*range);
                     painter.rect_filled(
                         sel_rect,
                         egui::CornerRadius::ZERO,
-                        egui::Color32::from_rgba_unmultiplied(33, 163, 102, 24),
+                        egui::Color32::from_rgba_unmultiplied(33, 163, 102, if is_active { 24 } else { 16 }),
                     );
                     painter.rect_stroke(
                         sel_rect,
                         egui::CornerRadius::ZERO,
-                        egui::Stroke::new(2.0, WPS_GREEN),
+                        egui::Stroke::new(if is_active { 2.0 } else { 1.5 }, WPS_GREEN),
                         egui::StrokeKind::Inside,
                     );
-                    let handle =
-                        egui::Rect::from_center_size(sel_rect.right_bottom(), egui::vec2(6.0, 6.0));
-                    painter.rect_filled(handle, egui::CornerRadius::ZERO, WPS_GREEN);
-                    painter.rect_stroke(
-                        handle,
-                        egui::CornerRadius::ZERO,
-                        egui::Stroke::new(1.0, egui::Color32::WHITE),
-                        egui::StrokeKind::Outside,
-                    );
+                    if is_active {
+                        let handle = egui::Rect::from_center_size(
+                            sel_rect.right_bottom(),
+                            egui::vec2(6.0, 6.0),
+                        );
+                        painter.rect_filled(handle, egui::CornerRadius::ZERO, WPS_GREEN);
+                        painter.rect_stroke(
+                            handle,
+                            egui::CornerRadius::ZERO,
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
                 }
             }
         }
