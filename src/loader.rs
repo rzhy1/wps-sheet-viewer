@@ -6074,7 +6074,7 @@ mod biff8_style_tests {
 
     #[test]
     #[ignore = "requires the original WPS ET and its WPS/Excel-converted XLSX fixture"]
-    fn real_et_defined_names_match_converted_xlsx_and_survive_roundtrip() {
+    fn real_et_metadata_and_defined_names_match_converted_xlsx_and_survive_roundtrip() {
         let source_path = std::env::var_os("WPS_ET_REGRESSION_SOURCE")
             .expect("set WPS_ET_REGRESSION_SOURCE to the original .et file");
         let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX");
