@@ -5788,4 +5788,260 @@ mod biff8_style_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+
+    fn biff_test_temp_path(name: &str) -> PathBuf {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "wps_biff_builtin_{}_{}_{}",
+            std::process::id(),
+            ts,
+            name
+        ))
+    }
+
+    fn append_builtin_name_record(stream: &mut Vec<u8>, code: u8, local_sheet: u16, hidden: bool) {
+        let mut payload = vec![0u8; 15];
+        let flags = 0x0020u16 | if hidden { 0x0001 } else { 0 };
+        payload[0..2].copy_from_slice(&flags.to_le_bytes());
+        payload[3] = 1; // built-in names use one-byte name codes
+        payload[4..6].copy_from_slice(&11u16.to_le_bytes());
+        payload[8..10].copy_from_slice(&local_sheet.to_le_bytes());
+        payload[14] = 0; // built-in name code is not a Unicode string
+        payload.push(code);
+        // PtgArea3d: XTI 0, rows 2..10, columns A..D.
+        payload.extend_from_slice(&[0x3B, 0, 0, 2, 0, 10, 0, 0, 0, 3, 0]);
+        append_record(stream, 0x0018, &payload);
+    }
+
+    fn synthetic_biff8_stream_with_builtin_names() -> Vec<u8> {
+        let mut stream = synthetic_biff8_stream();
+
+        let mut global_eof = None;
+        let mut original_sheet_offset = None;
+        let mut pos = 0usize;
+        while pos + 4 <= stream.len() {
+            let record_id = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let record_len = u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
+            if record_id == 0x0085 && original_sheet_offset.is_none() {
+                original_sheet_offset = Some(u32::from_le_bytes(
+                    stream[pos + 4..pos + 8].try_into().unwrap(),
+                ) as usize);
+            }
+            if record_id == 0x000A {
+                global_eof = Some(pos);
+                break;
+            }
+            pos += 4 + record_len;
+        }
+        let insertion = global_eof.expect("BIFF globals EOF");
+        let old_sheet_offset = original_sheet_offset.expect("first BOUNDSHEET");
+        let original_sheet_len = stream.len() - old_sheet_offset;
+
+        let mut inserted = Vec::new();
+        append_builtin_name_record(&mut inserted, 0x06, 1, false); // Print_Area, sheet S
+        append_builtin_name_record(&mut inserted, 0x07, 1, true);  // Print_Titles, hidden, sheet S
+        append_builtin_name_record(&mut inserted, 0x06, 2, true);  // Print_Area, hidden, sheet T
+
+        let second_sheet_offset = old_sheet_offset + inserted.len() + 14 + original_sheet_len;
+        let mut second_boundsheet = Vec::new();
+        second_boundsheet.extend_from_slice(&(second_sheet_offset as u32).to_le_bytes());
+        second_boundsheet.extend_from_slice(&[0, 0, 1, 1]); // visible worksheet named T
+        second_boundsheet.extend_from_slice(&(b'T' as u16).to_le_bytes());
+        append_record(&mut inserted, 0x0085, &second_boundsheet);
+
+        stream.splice(insertion..insertion, inserted.iter().copied());
+
+        // The original BOUNDSHEET now points past the inserted global records.
+        let mut pos = 0usize;
+        let mut boundsheet_index = 0usize;
+        while pos + 4 <= stream.len() {
+            let record_id = u16::from_le_bytes([stream[pos], stream[pos + 1]]);
+            let record_len = u16::from_le_bytes([stream[pos + 2], stream[pos + 3]]) as usize;
+            if record_id == 0x0085 {
+                let offset = if boundsheet_index == 0 {
+                    old_sheet_offset + inserted.len()
+                } else {
+                    second_sheet_offset
+                };
+                stream[pos + 4..pos + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+                boundsheet_index += 1;
+            }
+            if record_id == 0x000A {
+                break;
+            }
+            pos += 4 + record_len;
+        }
+
+        // A minimal second worksheet stream (BOF + EOF).
+        append_record(&mut stream, 0x0809, &[0; 16]);
+        append_record(&mut stream, 0x000A, &[]);
+        stream
+    }
+
+    fn defined_name_snapshot(names: &[DefinedName]) -> Vec<(String, String, Option<usize>, bool)> {
+        let mut snapshot: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let mut formula = name.formula.trim_start_matches('=').to_string();
+                // Excel permits both S!A1 and 'S'!A1 for a simple sheet name.
+                // rust_xlsxwriter may normalize the generated filter name by
+                // removing unnecessary quotes, which does not change meaning.
+                if name.name == "_xlnm._FilterDatabase" && formula.starts_with('\'') {
+                    if let Some(separator) = formula.find("'!") {
+                        let sheet = &formula[1..separator];
+                        if !sheet.is_empty()
+                            && sheet.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        {
+                            formula = format!("{}{}", sheet, &formula[separator + 1..]);
+                        }
+                    }
+                }
+                (
+                    name.name.clone(),
+                    formula,
+                    name.local_sheet_id,
+                    name.hidden,
+                )
+            })
+            .collect();
+        snapshot.sort();
+        snapshot
+    }
+
+    #[test]
+    fn biff8_print_area_titles_filter_hidden_and_sheet_scopes_survive_xlsx_roundtrip() {
+        let path = biff_test_temp_path("builtin_names_multi_sheet.et");
+        let output = biff_test_temp_path("builtin_names_multi_sheet_roundtrip.xlsx");
+        let _ = std::fs::remove_file(&path);
+        let stream = synthetic_biff8_stream_with_builtin_names();
+        {
+            let mut compound = cfb::create(&path).unwrap();
+            let mut workbook_stream = compound.create_stream("/Workbook").unwrap();
+            workbook_stream.write_all(&stream).unwrap();
+        }
+
+        let mut workbook = WorkbookData {
+            file_name: "builtin_names_multi_sheet.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![
+                SheetData {
+                    name: "S".to_string(),
+                    rows: vec![vec![CellValue::infer_from_text("header".to_string())]],
+                    col_count: 4,
+                    ..Default::default()
+                },
+                SheetData {
+                    name: "T".to_string(),
+                    rows: vec![vec![CellValue::infer_from_text("header".to_string())]],
+                    col_count: 4,
+                    ..Default::default()
+                },
+            ],
+        };
+        assert!(apply_ole2_biff_styles(&path, &mut workbook));
+        let names = &workbook.risk_info.defined_names;
+        assert_eq!(names.len(), 4, "one filter name plus three print names");
+        for (name, scope, hidden) in [
+            ("_xlnm._FilterDatabase", Some(0), true),
+            ("_xlnm.Print_Area", Some(0), false),
+            ("_xlnm.Print_Titles", Some(0), true),
+            ("_xlnm.Print_Area", Some(1), true),
+        ] {
+            assert_eq!(
+                names.iter().filter(|item| {
+                    item.name == name && item.local_sheet_id == scope && item.hidden == hidden
+                }).count(),
+                1,
+                "expected exactly one {name} for scope {scope:?} (hidden={hidden})"
+            );
+        }
+
+        let before = defined_name_snapshot(names);
+        let layouts: Vec<_> = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect();
+        save_workbook_xlsx_safe(&workbook, &layouts, &output, false).unwrap();
+        let reopened = load_spreadsheet(&output).unwrap();
+        let after = defined_name_snapshot(&reopened.risk_info.defined_names);
+        assert_eq!(after, before, "BIFF built-in names changed during XLSX save/reopen");
+
+        for key in [
+            ("_xlnm._FilterDatabase", Some(0), true),
+            ("_xlnm.Print_Area", Some(0), false),
+            ("_xlnm.Print_Titles", Some(0), true),
+            ("_xlnm.Print_Area", Some(1), true),
+        ] {
+            assert_eq!(
+                reopened.risk_info.defined_names.iter().filter(|item| {
+                    item.name == key.0 && item.local_sheet_id == key.1 && item.hidden == key.2
+                }).count(),
+                1,
+                "duplicate or missing built-in name after reopen: {key:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&output);
+    }
+
+    #[test]
+    #[ignore = "requires the original WPS ET and its WPS/Excel-converted XLSX fixture"]
+    fn real_et_defined_names_match_converted_xlsx_and_survive_roundtrip() {
+        let source_path = std::env::var_os("WPS_ET_REGRESSION_SOURCE")
+            .expect("set WPS_ET_REGRESSION_SOURCE to the original .et file");
+        let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX");
+        let source = load_spreadsheet(Path::new(&source_path)).expect("load original ET");
+
+        let source_names = defined_name_snapshot(&source.risk_info.defined_names);
+        assert_eq!(
+            source.risk_info.defined_names_count,
+            source.risk_info.defined_names.len(),
+            "original ET contains defined names that the parser did not recover"
+        );
+
+        let source_keys: Vec<_> = source.risk_info.defined_names.iter()
+            .map(|name| (name.name.clone(), name.local_sheet_id))
+            .collect();
+        assert_eq!(source_keys.len(), source_keys.iter().collect::<HashSet<_>>().len(),
+            "duplicate defined-name keys in original ET");
+
+        // The real ET roundtrip is independently testable. A separately
+        // converted WPS/Excel XLSX is optional because some conversion paths
+        // (including LibreOffice and certain supplied exports) drop definedNames.
+        let roundtrip_path = biff_test_temp_path("real_et_roundtrip.xlsx");
+        let layouts: Vec<_> = source.sheets.iter().map(SheetLayoutState::from_sheet).collect();
+        save_workbook_xlsx_safe(&source, &layouts, &roundtrip_path, false)
+            .expect("save original ET as XLSX");
+        let roundtrip = load_spreadsheet(&roundtrip_path).expect("reopen roundtrip XLSX");
+        let roundtrip_names = defined_name_snapshot(&roundtrip.risk_info.defined_names);
+        assert_eq!(
+            roundtrip_names,
+            source_names,
+            "defined names changed after ET -> XLSX -> reopen"
+        );
+        if let Some(expected_xlsx_path) = expected_xlsx_path {
+            let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
+                .expect("load optional WPS/Excel-converted XLSX");
+            let expected_names = defined_name_snapshot(&expected.risk_info.defined_names);
+            assert_eq!(
+                expected.risk_info.defined_names_count,
+                expected.risk_info.defined_names.len(),
+                "converted XLSX contains defined names that the parser did not recover"
+            );
+            let expected_keys: Vec<_> = expected.risk_info.defined_names.iter()
+                .map(|name| (name.name.clone(), name.local_sheet_id))
+                .collect();
+            assert_eq!(expected_keys.len(), expected_keys.iter().collect::<HashSet<_>>().len(),
+                "duplicate defined-name keys in converted XLSX");
+            assert_eq!(
+                source_names,
+                expected_names,
+                "defined names differ between original ET and separately converted XLSX"
+            );
+        }
+        let _ = std::fs::remove_file(roundtrip_path);
+    }
+
 }
