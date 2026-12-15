@@ -485,6 +485,7 @@ pub fn draw_spreadsheet_grid(
     };
 
     let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let shift_down = ui.input(|i| i.modifiers.shift);
     let double_clicked = body_resp.double_clicked()
         || frozen_top_resp.as_ref().is_some_and(|r| r.double_clicked())
         || frozen_left_resp.as_ref().is_some_and(|r| r.double_clicked());
