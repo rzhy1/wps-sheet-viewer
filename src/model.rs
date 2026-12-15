@@ -1035,6 +1035,108 @@ pub struct FilterModalState {
     pub keep_header: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    Cells,
+    Rows,
+    Columns,
+}
+
+/// 一个连续选区。多个实例组成工作表的非连续选区集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionRange {
+    pub r0: usize,
+    pub c0: usize,
+    pub r1: usize,
+    pub c1: usize,
+    pub kind: SelectionKind,
+}
+
+impl SelectionRange {
+    pub fn new(
+        r0: usize,
+        c0: usize,
+        r1: usize,
+        c1: usize,
+        kind: SelectionKind,
+    ) -> Self {
+        Self {
+            r0: r0.min(r1),
+            c0: c0.min(c1),
+            r1: r0.max(r1),
+            c1: c0.max(c1),
+            kind,
+        }
+    }
+
+    pub fn bounds(self) -> (usize, usize, usize, usize) {
+        (self.r0, self.c0, self.r1, self.c1)
+    }
+
+    pub fn area(self) -> usize {
+        self.r1.saturating_sub(self.r0).saturating_add(1)
+            .saturating_mul(self.c1.saturating_sub(self.c0).saturating_add(1))
+    }
+
+    pub fn contains(self, row: usize, col: usize) -> bool {
+        row >= self.r0 && row <= self.r1 && col >= self.c0 && col <= self.c1
+    }
+
+    fn subtract(self, cut: Self) -> Vec<Self> {
+        let ir0 = self.r0.max(cut.r0);
+        let ic0 = self.c0.max(cut.c0);
+        let ir1 = self.r1.min(cut.r1);
+        let ic1 = self.c1.min(cut.c1);
+        if ir0 > ir1 || ic0 > ic1 {
+            return vec![self];
+        }
+
+        let mut parts = Vec::with_capacity(4);
+        let mut push = |r0, c0, r1, c1| {
+            if r0 <= r1 && c0 <= c1 {
+                parts.push(Self::new(r0, c0, r1, c1, SelectionKind::Cells));
+            }
+        };
+        if self.r0 < ir0 {
+            push(self.r0, self.c0, ir0 - 1, self.c1);
+        }
+        if ir1 < self.r1 {
+            push(ir1 + 1, self.c0, self.r1, self.c1);
+        }
+        if self.c0 < ic0 {
+            push(ir0, self.c0, ir1, ic0 - 1);
+        }
+        if ic1 < self.c1 {
+            push(ir0, ic1 + 1, ir1, self.c1);
+        }
+        parts
+    }
+}
+
+/// 对一个新选区执行 Ctrl 式对称差：未选中的部分加入，已选中的交集移除。
+/// 输入和输出的矩形互不重叠，因此后续复制、统计和格式操作不会重复处理单元格。
+pub fn toggle_selection_range(
+    ranges: &mut Vec<SelectionRange>,
+    target: SelectionRange,
+) {
+    let existing = std::mem::take(ranges);
+    let mut uncovered = vec![target];
+    let mut result = Vec::new();
+
+    for current in existing {
+        result.extend(current.subtract(target));
+        let mut next_uncovered = Vec::new();
+        for piece in uncovered {
+            next_uncovered.extend(piece.subtract(current));
+        }
+        uncovered = next_uncovered;
+    }
+
+    result.extend(uncovered);
+    result.sort_by_key(|r| (r.r0, r.c0, r.r1, r.c1));
+    *ranges = result;
+}
+
 pub struct SelectionStats {
     pub count: usize,
     pub numeric_count: usize,
@@ -1257,5 +1359,54 @@ mod format_specific_risk_warning_tests {
         let warnings = risk.loss_warnings(SourceFormat::EtOle2);
         assert!(warnings.iter().any(|warning| warning.contains("ET/BIFF")));
         assert!(!warnings.iter().any(|warning| warning.contains("OOXML 扩展部件")));
+    }
+}
+
+#[cfg(test)]
+mod selection_range_tests {
+    use super::{toggle_selection_range, SelectionKind, SelectionRange};
+
+    #[test]
+    fn ctrl_toggle_cell_splits_and_restores_a_selected_row() {
+        let row = SelectionRange::new(4, 0, 4, 5, SelectionKind::Rows);
+        let cell = SelectionRange::new(4, 2, 4, 2, SelectionKind::Cells);
+        let mut ranges = vec![row];
+
+        toggle_selection_range(&mut ranges, cell);
+        assert_eq!(ranges.iter().map(|r| r.area()).sum::<usize>(), 5);
+        assert!(!ranges.iter().any(|r| r.contains(4, 2)));
+        assert!(ranges.iter().all(|r| r.kind == SelectionKind::Cells));
+
+        toggle_selection_range(&mut ranges, cell);
+        assert_eq!(ranges.iter().map(|r| r.area()).sum::<usize>(), 6);
+        assert!(ranges.iter().any(|r| r.contains(4, 2)));
+    }
+
+    #[test]
+    fn ctrl_toggle_overlapping_rectangles_keeps_disjoint_regions() {
+        let mut ranges = vec![SelectionRange::new(0, 0, 2, 2, SelectionKind::Cells)];
+        toggle_selection_range(
+            &mut ranges,
+            SelectionRange::new(1, 1, 3, 3, SelectionKind::Cells),
+        );
+        let total = ranges.iter().map(|r| r.area()).sum::<usize>();
+        assert_eq!(total, 10);
+        for i in 0..ranges.len() {
+            for j in i + 1..ranges.len() {
+                let a = ranges[i];
+                let b = ranges[j];
+                assert!(a.r1 < b.r0 || b.r1 < a.r0 || a.c1 < b.c0 || b.c1 < a.c0);
+            }
+        }
+    }
+
+    #[test]
+    fn toggling_same_column_twice_restores_it() {
+        let column = SelectionRange::new(0, 7, 9, 7, SelectionKind::Columns);
+        let mut ranges = Vec::new();
+        toggle_selection_range(&mut ranges, column);
+        assert_eq!(ranges, vec![column]);
+        toggle_selection_range(&mut ranges, column);
+        assert!(ranges.is_empty());
     }
 }
