@@ -1952,7 +1952,7 @@ fn remove_sort_conditions_for_column(xml: &str, target_column: usize) -> String 
         let reference = tag.find("ref=").and_then(|pos| {
             let value_start = pos + "ref=".len();
             let quote = tag.as_bytes().get(value_start).copied()?;
-            if quote != b'"' && quote != b'\\'' { return None; }
+            if quote != b'"' && quote != b'\'' { return None; }
             let content_start = value_start + 1;
             let value_end = content_start + tag[content_start..].find(quote as char)?;
             Some(tag[content_start..value_end].to_string())
