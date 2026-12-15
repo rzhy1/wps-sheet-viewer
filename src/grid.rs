@@ -926,8 +926,24 @@ fn draw_col_headers(
                     *resizing_col = Some((c, pos.x, w));
                 }
             } else if let Some(c) = hit_col_body(pos.x) {
-                *sel_anchor = Some((0, c));
-                *sel_focus = Some((display_rows.saturating_sub(1), c));
+                let target = SelectionRange::new(
+                    0, c, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                );
+                let modifiers = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                if modifiers.0 {
+                    append_selection(selection_ranges, sel_anchor, sel_focus, target);
+                } else if modifiers.1 && sel_anchor.is_some() {
+                    let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                    let range = SelectionRange::new(
+                        0, anchor_col, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                    );
+                    if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                    else { selection_ranges.push(range); }
+                    *sel_anchor = Some((0, anchor_col));
+                    *sel_focus = Some((display_rows.saturating_sub(1), c));
+                } else {
+                    replace_selection(selection_ranges, sel_anchor, sel_focus, target);
+                }
                 *dragging_col_selection = true;
             }
         }
@@ -965,6 +981,11 @@ fn draw_col_headers(
                 if col_header_rect.contains(pos) || grid_rect.contains(pos) {
                     if let Some(c) = hit_col_body(pos.x) {
                         let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        let range = SelectionRange::new(
+                            0, anchor_col, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                        );
+                        if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                        else { selection_ranges.push(range); }
                         *sel_anchor = Some((0, anchor_col));
                         *sel_focus = Some((display_rows.saturating_sub(1), c));
                     }
@@ -977,13 +998,23 @@ fn draw_col_headers(
         if let Some(pos) = hdr_resp.interact_pointer_pos() {
             if find_divider(pos.x).is_none() {
                 if let Some(c) = hit_col_body(pos.x) {
-                    if ui.input(|i| i.modifiers.shift) && sel_anchor.is_some() {
+                    let target = SelectionRange::new(
+                        0, c, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                    );
+                    let modifiers = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                    if modifiers.0 {
+                        toggle_active_selection(selection_ranges, sel_anchor, sel_focus, target);
+                    } else if modifiers.1 && sel_anchor.is_some() {
                         let anchor_col = sel_anchor.map(|(_, col)| col).unwrap_or(c);
+                        let range = SelectionRange::new(
+                            0, anchor_col, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                        );
+                        if let Some(active) = selection_ranges.last_mut() { *active = range; }
+                        else { selection_ranges.push(range); }
                         *sel_anchor = Some((0, anchor_col));
                         *sel_focus = Some((display_rows.saturating_sub(1), c));
                     } else {
-                        *sel_anchor = Some((0, c));
-                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                        replace_selection(selection_ranges, sel_anchor, sel_focus, target);
                     }
                 }
             }
