@@ -2424,6 +2424,48 @@ mod multi_selection_app_regression_tests {
     }
 
     #[test]
+    fn inserting_multiple_selected_rows_preserves_existing_row_order() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
+            SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows),
+        ];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 3));
+
+        app.insert_row(0);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 4);
+        assert_eq!(sheet.rows[0].len(), 0);
+        assert_eq!(sheet.rows[1].len(), 0);
+        assert_eq!(sheet.rows[2][0].text, "1");
+        assert_eq!(sheet.rows[3][0].text, "5");
+    }
+
+    #[test]
+    fn inserting_multiple_selected_columns_preserves_existing_column_order() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns),
+            SelectionRange::new(0, 3, 1, 3, SelectionKind::Columns),
+        ];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 3));
+
+        app.insert_col(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.col_count, 6);
+        assert_eq!(sheet.rows[0][0].text, "1");
+        assert_eq!(sheet.rows[0][1].text, "");
+        assert_eq!(sheet.rows[0][2].text, "");
+        assert_eq!(sheet.rows[0][3].text, "2");
+        assert_eq!(sheet.rows[0][4].text, "3");
+        assert_eq!(sheet.rows[0][5].text, "4");
+    }
+
+    #[test]
     fn deleting_multiple_selected_rows_removes_each_row_once() {
         let mut app = app_with_values();
         app.selection_ranges = vec![
