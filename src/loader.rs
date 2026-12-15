@@ -5884,12 +5884,28 @@ mod biff8_style_tests {
     fn defined_name_snapshot(names: &[DefinedName]) -> Vec<(String, String, Option<usize>, bool)> {
         let mut snapshot: Vec<_> = names
             .iter()
-            .map(|name| (
-                name.name.clone(),
-                name.formula.trim_start_matches('=').to_string(),
-                name.local_sheet_id,
-                name.hidden,
-            ))
+            .map(|name| {
+                let mut formula = name.formula.trim_start_matches('=').to_string();
+                // Excel permits both S!A1 and 'S'!A1 for a simple sheet name.
+                // rust_xlsxwriter may normalize the generated filter name by
+                // removing unnecessary quotes, which does not change meaning.
+                if name.name == "_xlnm._FilterDatabase" && formula.starts_with('\'') {
+                    if let Some(separator) = formula.find("'!") {
+                        let sheet = &formula[1..separator];
+                        if !sheet.is_empty()
+                            && sheet.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        {
+                            formula = format!("{}{}", sheet, &formula[separator + 1..]);
+                        }
+                    }
+                }
+                (
+                    name.name.clone(),
+                    formula,
+                    name.local_sheet_id,
+                    name.hidden,
+                )
+            })
             .collect();
         snapshot.sort();
         snapshot
