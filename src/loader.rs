@@ -317,12 +317,40 @@ fn biff_builtin_filter_range(
     let sheet_name = sheet_offsets.get(*first_sheet as usize)?.0.clone();
     let r0 = biff_u16(tokens, 3)? as usize;
     let r1 = biff_u16(tokens, 5)? as usize;
-    let c0 = (biff_u16(tokens, 7)? & 0x3FFF) as usize;
-    let c1 = (biff_u16(tokens, 9)? & 0x3FFF) as usize;
-    if r0 > r1 || c0 > c1 || r1 >= 1_048_576 || c1 >= 16_384 {
+    let c0_word = biff_u16(tokens, 7)?;
+    let c1_word = biff_u16(tokens, 9)?;
+    // _FilterDatabase 必须指向绝对区域；BIFF8 的列号仅占低 8 位。
+    if c0_word & 0xC000 != 0 || c1_word & 0xC000 != 0 {
+        return None;
+    }
+    let c0 = (c0_word & 0x00FF) as usize;
+    let c1 = (c1_word & 0x00FF) as usize;
+    if r0 > r1 || c0 > c1 || r1 >= 65_536 || c1 >= 256 {
         return None;
     }
     Some((sheet_name, AutoFilterRange { r0, c0, r1, c1 }))
+}
+
+#[cfg(test)]
+mod biff_filter_reference_tests {
+    use super::{biff_builtin_filter_range, AutoFilterRange};
+
+    #[test]
+    fn filter_database_uses_only_absolute_biff8_column_coordinates() {
+        let extern_sheets = [(0u16, 0u16, 0u16)];
+        let sheets = [("S".to_string(), 0usize)];
+        let absolute = [0x3B, 0, 0, 0, 0, 10, 0, 0, 0, 3, 0];
+        assert_eq!(
+            biff_builtin_filter_range(&absolute, &extern_sheets, &sheets),
+            Some(("S".to_string(), AutoFilterRange { r0: 0, c0: 0, r1: 10, c1: 3 }))
+        );
+
+        let relative_column = [0x3B, 0, 0, 0, 0, 10, 0, 3, 0x40, 3, 0];
+        assert_eq!(
+            biff_builtin_filter_range(&relative_column, &extern_sheets, &sheets),
+            None
+        );
+    }
 }
 
 /// BIFF8 stores built-in names as compact numeric IDs. OOXML requires the
