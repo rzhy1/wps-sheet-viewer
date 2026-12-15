@@ -2701,6 +2701,68 @@ mod final_metadata_undo_tests {
     };
 
     #[test]
+    fn restoring_original_sort_order_restores_hidden_row_identity() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![crate::model::CellValue::infer_from_text("C".to_string())],
+            vec![crate::model::CellValue::infer_from_text("A".to_string())],
+            vec![crate::model::CellValue::infer_from_text("B".to_string())],
+        ];
+        sheet.col_count = 1;
+        sheet.hidden_rows_hint.insert(1);
+
+        let mut app = ViewerApp::new(false);
+        app.sort_has_header = false;
+        app.workbook = Some(WorkbookData {
+            file_name: "sort-hidden-row.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.sort_by_column(0, true);
+        assert!(app.workbook.as_ref().unwrap().sheets[0].hidden_rows_hint.contains(&0));
+        app.restore_original_order();
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "C");
+        assert_eq!(sheet.rows[1][0].text, "A");
+        assert!(sheet.hidden_rows_hint.contains(&1));
+        assert!(!sheet.hidden_rows_hint.contains(&0));
+    }
+
+    #[test]
+    fn structural_edits_invalidate_stale_sort_restore_backup() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![crate::model::CellValue::infer_from_text("C".to_string())],
+            vec![crate::model::CellValue::infer_from_text("A".to_string())],
+        ];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.sort_has_header = false;
+        app.workbook = Some(WorkbookData {
+            file_name: "sort-edit-backup.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.sort_by_column(0, true);
+        assert!(app.sheet_layouts[0].original_rows_backup.is_some());
+        app.insert_row(1);
+        assert!(app.sheet_layouts[0].original_rows_backup.is_none());
+        app.restore_original_order();
+        assert_eq!(app.workbook.as_ref().unwrap().sheets[0].rows.len(), 3);
+    }
+
+    #[test]
     fn undo_restores_filter_hidden_and_freeze_metadata_after_row_insert() {
         let raw_filter = r#"<autoFilter ref="A1:C3"><filterColumn colId="1"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#;
         let mut sheet = SheetData::default();
