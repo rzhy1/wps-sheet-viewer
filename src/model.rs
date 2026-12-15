@@ -380,6 +380,36 @@ impl Default for SheetData {
     }
 }
 
+fn shift_index_map_on_insert<T>(map: &mut HashMap<usize, T>, at: usize) {
+    let old = std::mem::take(map);
+    for (index, value) in old {
+        map.insert(if index >= at { index.saturating_add(1) } else { index }, value);
+    }
+}
+
+fn shift_index_set_on_insert(set: &mut HashSet<usize>, at: usize) {
+    let old = std::mem::take(set);
+    set.extend(old.into_iter().map(|index| {
+        if index >= at { index.saturating_add(1) } else { index }
+    }));
+}
+
+fn shift_index_map_on_delete<T>(map: &mut HashMap<usize, T>, at: usize) {
+    let old = std::mem::take(map);
+    for (index, value) in old {
+        if index != at {
+            map.insert(if index > at { index - 1 } else { index }, value);
+        }
+    }
+}
+
+fn shift_index_set_on_delete(set: &mut HashSet<usize>, at: usize) {
+    let old = std::mem::take(set);
+    set.extend(old.into_iter().filter_map(|index| {
+        if index == at { None } else if index > at { Some(index - 1) } else { Some(index) }
+    }));
+}
+
 impl SheetData {
     pub fn rebuild_merge_map(&mut self) {
         self.merge_map.clear();
@@ -416,6 +446,8 @@ impl SheetData {
         // 行标题允许点击当前已用区域之外的空白行；模型层统一将其安全折算为末尾插入。
         // 公式与合并区域必须使用实际插入位置，不能再用越界的原始 at。
         let at = at.min(self.rows.len());
+        shift_index_map_on_insert(&mut self.row_heights_hint, at);
+        shift_index_set_on_insert(&mut self.hidden_rows_hint, at);
         self.rows.insert(at, Vec::new());
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
@@ -437,6 +469,8 @@ impl SheetData {
     pub fn delete_row_at(&mut self, at: usize) {
         if at < self.rows.len() {
             self.rows.remove(at);
+            shift_index_map_on_delete(&mut self.row_heights_hint, at);
+            shift_index_set_on_delete(&mut self.hidden_rows_hint, at);
         }
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
@@ -463,6 +497,8 @@ impl SheetData {
     }
 
     pub fn insert_col_at(&mut self, at: usize) {
+        shift_index_map_on_insert(&mut self.col_widths_hint, at);
+        shift_index_set_on_insert(&mut self.hidden_cols_hint, at);
         for row in &mut self.rows {
             if at <= row.len() {
                 row.insert(at, CellValue::default());
@@ -545,6 +581,10 @@ impl SheetData {
     }
 
     pub fn delete_col_at(&mut self, at: usize) {
+        if at < self.col_count {
+            shift_index_map_on_delete(&mut self.col_widths_hint, at);
+            shift_index_set_on_delete(&mut self.hidden_cols_hint, at);
+        }
         for row in &mut self.rows {
             if at < row.len() {
                 row.remove(at);
@@ -1504,5 +1544,54 @@ mod selection_range_tests {
         assert_eq!(ranges, vec![column]);
         toggle_selection_range(&mut ranges, column);
         assert!(ranges.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod row_column_metadata_shift_tests {
+    use super::SheetData;
+
+    #[test]
+    fn inserting_and_deleting_rows_shifts_height_and_hidden_metadata() {
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(5, Vec::new);
+        sheet.row_heights_hint.insert(1, 31.0);
+        sheet.row_heights_hint.insert(3, 42.0);
+        sheet.hidden_rows_hint.extend([1, 3]);
+
+        sheet.insert_row_at(1);
+        assert_eq!(sheet.row_heights_hint.get(&2), Some(&31.0));
+        assert_eq!(sheet.row_heights_hint.get(&4), Some(&42.0));
+        assert!(sheet.hidden_rows_hint.contains(&2));
+        assert!(sheet.hidden_rows_hint.contains(&4));
+        assert!(!sheet.hidden_rows_hint.contains(&1));
+
+        sheet.delete_row_at(2);
+        assert!(!sheet.row_heights_hint.contains_key(&2));
+        assert_eq!(sheet.row_heights_hint.get(&3), Some(&42.0));
+        assert!(!sheet.hidden_rows_hint.contains(&2));
+        assert!(sheet.hidden_rows_hint.contains(&3));
+    }
+
+    #[test]
+    fn inserting_and_deleting_columns_shifts_width_and_hidden_metadata() {
+        let mut sheet = SheetData::default();
+        sheet.col_count = 5;
+        sheet.col_widths_hint.insert(1, 91.0);
+        sheet.col_widths_hint.insert(3, 123.0);
+        sheet.hidden_cols_hint.extend([1, 3]);
+
+        sheet.insert_col_at(1);
+        assert_eq!(sheet.col_widths_hint.get(&2), Some(&91.0));
+        assert_eq!(sheet.col_widths_hint.get(&4), Some(&123.0));
+        assert!(sheet.hidden_cols_hint.contains(&2));
+        assert!(sheet.hidden_cols_hint.contains(&4));
+        assert!(!sheet.hidden_cols_hint.contains(&1));
+
+        sheet.delete_col_at(2);
+        assert!(!sheet.col_widths_hint.contains_key(&2));
+        assert_eq!(sheet.col_widths_hint.get(&3), Some(&123.0));
+        assert!(!sheet.hidden_cols_hint.contains(&2));
+        assert!(sheet.hidden_cols_hint.contains(&3));
     }
 }

@@ -1264,6 +1264,11 @@ impl ViewerApp {
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
             for &position in insert_positions.iter().rev() {
+                let old_hidden = std::mem::take(&mut layout.hidden_cols);
+                layout.hidden_cols = old_hidden
+                    .into_iter()
+                    .map(|col| if col >= position { col.saturating_add(1) } else { col })
+                    .collect();
                 let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
             }
@@ -1298,6 +1303,19 @@ impl ViewerApp {
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
             for &col in cols.iter().rev() {
+                let old_hidden = std::mem::take(&mut layout.hidden_cols);
+                layout.hidden_cols = old_hidden
+                    .into_iter()
+                    .filter_map(|hidden| {
+                        if hidden == col {
+                            None
+                        } else if hidden > col {
+                            Some(hidden - 1)
+                        } else {
+                            Some(hidden)
+                        }
+                    })
+                    .collect();
                 if col < layout.col_widths.len() {
                     layout.col_widths.remove(col);
                 }
@@ -2544,4 +2562,26 @@ mod multi_selection_app_regression_tests {
         assert_eq!(sheet.rows[0][2].text, "3");
         assert_eq!(sheet.rows[1][0].text, "5");
     }
+
+    #[test]
+    fn inserting_and_deleting_columns_shifts_runtime_hidden_column_state() {
+        let mut app = app_with_values();
+        app.sheet_layouts[0].hidden_cols.insert(2);
+        app.workbook.as_mut().unwrap().sheets[0].hidden_cols_hint.insert(2);
+        app.selection_ranges = vec![SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns)];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 1));
+
+        app.insert_col(1);
+        assert!(app.sheet_layouts[0].hidden_cols.contains(&3));
+        assert!(app.workbook.as_ref().unwrap().sheets[0].hidden_cols_hint.contains(&3));
+
+        app.selection_ranges = vec![SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns)];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 1));
+        app.delete_col(1);
+        assert!(app.sheet_layouts[0].hidden_cols.contains(&2));
+        assert!(app.workbook.as_ref().unwrap().sheets[0].hidden_cols_hint.contains(&2));
+    }
+
 }
