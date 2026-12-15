@@ -505,6 +505,33 @@ impl ViewerApp {
             .unwrap_or_default()
     }
 
+    fn selected_axis_indices(
+        &self,
+        kind: SelectionKind,
+        fallback: usize,
+        max_exclusive: usize,
+    ) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for range in self.selected_ranges().into_iter().filter(|range| range.kind == kind) {
+            let (start, end) = match kind {
+                SelectionKind::Rows => (range.r0, range.r1),
+                SelectionKind::Columns => (range.c0, range.c1),
+                SelectionKind::Cells => continue,
+            };
+            if start < max_exclusive {
+                indices.extend(start..=end.min(max_exclusive.saturating_sub(1)));
+            }
+        }
+        if indices.is_empty() {
+            if fallback < max_exclusive {
+                indices.push(fallback);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
     pub fn focus_cell(&self) -> Option<(usize, usize)> {
         self.sel_focus.or(self.sel_anchor)
     }
@@ -1120,58 +1147,69 @@ impl ViewerApp {
 
     pub fn insert_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(insert_at) = self
-            .workbook
-            .as_ref()
+        let current_rows = self.workbook.as_ref()
             .and_then(|wb| wb.sheets.get(sheet_idx))
-            .map(|sheet| at.min(sheet.rows.len()))
-        else {
-            return;
+            .map(|sheet| sheet.rows.len())
+            .unwrap_or(0);
+        let selected = self.selected_axis_indices(SelectionKind::Rows, at, current_rows.max(at.saturating_add(1)));
+        let insert_at = selected.first().copied().unwrap_or(at).min(current_rows);
+        let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Rows) {
+            selected.len().max(1)
+        } else {
+            1
         };
-        if self.workbook.as_ref().and_then(|wb| wb.sheets.get(sheet_idx))
-            .is_some_and(|sheet| sheet.rows.len() >= 1_048_576)
-        {
-            self.status_toast = Some("工作表已达到 Excel 最大行数，无法继续插入".to_string());
+        if current_rows.saturating_add(insert_count) > 1_048_576 {
+            self.status_toast = Some("工作表已达到 Excel 最大行数，无法插入所选数量的行".to_string());
             return;
         }
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
-        };
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_row_at(insert_at);
+                for _ in 0..insert_count {
+                    sheet.insert_row_at(insert_at);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            let layout_at = insert_at.min(layout.row_heights.len());
-            layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+            for offset in 0..insert_count {
+                let layout_at = insert_at.saturating_add(offset).min(layout.row_heights.len());
+                layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+            }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        // 插入后将焦点收敛到新行首格，避免保留整行选区的极大列坐标，
-        // 也让后续格式、公式栏和键盘操作明确落在新插入的行上。
         self.select_single_cell(Some((insert_at, 0)), false);
-        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", insert_at + 1));
+        self.status_toast = Some(format!("已在第 {} 行上方插入 {} 行", insert_at + 1, insert_count));
     }
 
     pub fn delete_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
+        let row_count = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.rows.len())
+            .unwrap_or(0);
+        let rows = self.selected_axis_indices(SelectionKind::Rows, at, row_count);
+        if rows.is_empty() {
             return;
-        };
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.delete_row_at(at);
+                for &row in rows.iter().rev() {
+                    sheet.delete_row_at(row);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at < layout.row_heights.len() {
-                layout.row_heights.remove(at);
+            for &row in rows.iter().rev() {
+                if row < layout.row_heights.len() {
+                    layout.row_heights.remove(row);
+                }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1179,24 +1217,44 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已删除第 {} 行", at + 1));
+        let focus_row = rows[0].min(self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.rows.len().saturating_sub(1))
+            .unwrap_or(0));
+        self.select_single_cell(Some((focus_row, 0)), false);
+        self.status_toast = Some(format!("已删除 {} 行", rows.len()));
     }
 
     pub fn insert_col(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
+        let current_cols = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count)
+            .unwrap_or(0);
+        let selected = self.selected_axis_indices(SelectionKind::Columns, at, current_cols.max(at.saturating_add(1)));
+        let insert_at = selected.first().copied().unwrap_or(at).min(current_cols);
+        let insert_count = if self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Columns) {
+            selected.len().max(1)
+        } else {
+            1
         };
+        if current_cols.saturating_add(insert_count) > 16_384 {
+            self.status_toast = Some("工作表已达到 Excel 最大列数，无法插入所选数量的列".to_string());
+            return;
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_col_at(at);
+                for _ in 0..insert_count {
+                    sheet.insert_col_at(insert_at);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at <= layout.col_widths.len() {
-                layout.col_widths.insert(at, DEFAULT_COL_WIDTH);
+            for offset in 0..insert_count {
+                let layout_at = insert_at.saturating_add(offset).min(layout.col_widths.len());
+                layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1204,24 +1262,34 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已在 {} 列左侧插入空白列", col_to_excel_name(at)));
+        self.select_single_cell(Some((0, insert_at)), false);
+        self.status_toast = Some(format!("已在 {} 列左侧插入 {} 列", col_to_excel_name(insert_at), insert_count));
     }
 
     pub fn delete_col(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
+        let col_count = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count)
+            .unwrap_or(0);
+        let cols = self.selected_axis_indices(SelectionKind::Columns, at, col_count);
+        if cols.is_empty() {
             return;
-        };
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.delete_col_at(at);
+                for &col in cols.iter().rev() {
+                    sheet.delete_col_at(col);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at < layout.col_widths.len() {
-                layout.col_widths.remove(at);
+            for &col in cols.iter().rev() {
+                if col < layout.col_widths.len() {
+                    layout.col_widths.remove(col);
+                }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1229,8 +1297,12 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已删除 {} 列", col_to_excel_name(at)));
+        let focus_col = cols[0].min(self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count.saturating_sub(1))
+            .unwrap_or(0));
+        self.select_single_cell(Some((0, focus_col)), false);
+        self.status_toast = Some(format!("已删除 {} 列", cols.len()));
     }
 
     pub fn sort_by_column(&mut self, col: usize, ascending: bool) {
