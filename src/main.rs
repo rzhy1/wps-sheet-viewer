@@ -2589,3 +2589,45 @@ mod multi_selection_app_regression_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod final_runtime_freeze_pane_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        SelectionKind, SelectionRange, SheetData, SheetLayoutState, SourceFormat,
+        WorkbookData, WorkbookRiskInfo,
+    };
+
+    #[test]
+    fn row_and_column_insert_delete_keep_runtime_freeze_panes_aligned() {
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(4, Vec::new);
+        sheet.col_count = 4;
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "freeze-pane-edit.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.insert_row(1);
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 3);
+        app.selection_ranges = vec![SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows)];
+        app.delete_row(1);
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
+
+        app.insert_col(1);
+        assert_eq!(app.sheet_layouts[0].freeze_cols, 3);
+        app.selection_ranges = vec![SelectionRange::new(0, 1, 4, 1, SelectionKind::Columns)];
+        app.delete_col(1);
+        assert_eq!(app.sheet_layouts[0].freeze_cols, 2);
+    }
+}
