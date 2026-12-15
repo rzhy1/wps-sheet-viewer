@@ -6209,9 +6209,21 @@ mod biff8_style_tests {
         let style_snapshot = |workbook: &WorkbookData| {
             workbook.sheets.iter().map(|sheet| (sheet.name.clone(), sheet.styles.len())).collect::<Vec<_>>()
         };
+        let cell_style_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
+                    row.iter().enumerate().filter_map(move |(c, cell)| {
+                        (cell.style_idx != 0 || !cell.text.is_empty())
+                            .then(|| (r, c, sheet.style_of(cell.style_idx).clone()))
+                    })
+                }).collect::<Vec<_>>();
+                (sheet.name.clone(), cells)
+            }).collect::<Vec<_>>()
+        };
 
         let source_structure = structure_snapshot(&source);
         let source_styles = style_snapshot(&source);
+        let source_cell_styles = cell_style_snapshot(&source);
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
         assert_eq!(
             source.risk_info.defined_names_count,
@@ -6244,6 +6256,11 @@ mod biff8_style_tests {
             source_structure,
             "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
         );
+        assert_eq!(
+            cell_style_snapshot(&roundtrip),
+            source_cell_styles,
+            "cell font, fill, border, number format, or alignment changed after ET roundtrip"
+        );
         if let Some(expected_xlsx_path) = expected_xlsx_path {
             let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
                 .expect("load optional WPS/Excel-converted XLSX");
@@ -6272,6 +6289,11 @@ mod biff8_style_tests {
                 source_styles,
                 style_snapshot(&expected),
                 "BIFF style table sizes differ from the independently converted XLSX"
+            );
+            assert_eq!(
+                source_cell_styles,
+                cell_style_snapshot(&expected),
+                "cell-level font, fill, border, number format, or alignment differs from the independently converted XLSX"
             );
             assert_eq!(
                 source.risk_info.external_workbook_links.len(),
