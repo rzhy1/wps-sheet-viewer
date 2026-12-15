@@ -6187,23 +6187,37 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
                 let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
-                let mut row_heights: Vec<_> = sheet.row_heights_hint.keys().copied().collect();
-                let mut col_widths: Vec<_> = sheet.col_widths_hint.keys().copied().collect();
+                let mut row_heights: Vec<_> = sheet.row_heights_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
+                let mut col_widths: Vec<_> = sheet.col_widths_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
                 hidden_rows.sort_unstable();
                 hidden_cols.sort_unstable();
-                row_heights.sort_unstable();
-                col_widths.sort_unstable();
+                row_heights.sort_by_key(|(idx, _)| *idx);
+                col_widths.sort_by_key(|(idx, _)| *idx);
                 let mut merges: Vec<_> = sheet.merges.iter()
                     .map(|m| (m.r0, m.c0, m.r1, m.c1)).collect();
                 merges.sort_unstable();
                 let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
                 let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
                 (
-                    sheet.name.clone(), sheet.hidden, nonempty, sheet.formulas.len(),
-                    merges, filter, hidden_rows, hidden_cols,
+                    sheet.name.clone(), sheet.hidden, sheet.rows.len(), sheet.col_count,
+                    nonempty, sheet.formulas.len(), merges, filter, hidden_rows, hidden_cols,
                     sheet.freeze_rows_hint, sheet.freeze_cols_hint,
                     row_heights, col_widths,
                 )
+            }).collect::<Vec<_>>()
+        };
+        let cell_value_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
+                    row.iter().enumerate().filter_map(move |(c, cell)| {
+                        (cell.style_idx != 0 || !cell.text.is_empty() || sheet.formulas.contains_key(&(r, c)))
+                            .then(|| (r, c, cell.text.clone(), cell.kind, cell.date_serial))
+                    })
+                }).collect::<Vec<_>>();
+                let mut formulas: Vec<_> = sheet.formulas.iter()
+                    .map(|((r, c), formula)| (*r, *c, formula.clone())).collect();
+                formulas.sort_by_key(|(r, c, _)| (*r, *c));
+                (sheet.name.clone(), cells, formulas)
             }).collect::<Vec<_>>()
         };
         let style_snapshot = |workbook: &WorkbookData| {
@@ -6222,6 +6236,7 @@ mod biff8_style_tests {
         };
 
         let source_structure = structure_snapshot(&source);
+        let source_values_and_formulas = cell_value_snapshot(&source);
         let source_styles = style_snapshot(&source);
         let source_cell_styles = cell_style_snapshot(&source);
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
@@ -6257,6 +6272,11 @@ mod biff8_style_tests {
             "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
         );
         assert_eq!(
+            cell_value_snapshot(&roundtrip),
+            source_values_and_formulas,
+            "individual cell values, types, date serials, or formula coordinates/text changed after ET roundtrip"
+        );
+        assert_eq!(
             cell_style_snapshot(&roundtrip),
             source_cell_styles,
             "cell font, fill, border, number format, or alignment changed after ET roundtrip"
@@ -6284,6 +6304,11 @@ mod biff8_style_tests {
                 source_structure,
                 structure_snapshot(&expected),
                 "sheet visibility, cell/formula counts, merges, filters, hidden rows/columns, freeze panes, or dimensions differ from converted XLSX"
+            );
+            assert_eq!(
+                source_values_and_formulas,
+                cell_value_snapshot(&expected),
+                "individual cell values, types, date serials, or formula coordinates/text differ from converted XLSX"
             );
             assert_eq!(
                 source_styles,
