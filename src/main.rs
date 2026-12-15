@@ -11,8 +11,8 @@ use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph,
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
-    BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
-    SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
+    add_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
+    SelectionKind, SelectionRange, SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
     WorkbookData, WorkbookRiskInfo,
 };
 use std::collections::{BTreeSet, HashSet};
@@ -122,6 +122,8 @@ pub struct ViewerApp {
     // 选区与公式栏
     pub sel_anchor: Option<(usize, usize)>,
     pub sel_focus: Option<(usize, usize)>,
+    /// 所有连续选区；多个矩形可组成 Ctrl 非连续选择，且彼此不重叠。
+    pub selection_ranges: Vec<SelectionRange>,
     pub dragging_selection: bool,
     /// 行标题拖动选择独立于单元格拖动，避免拖入网格后被单元格命中逻辑覆盖。
     pub dragging_row_selection: bool,
@@ -191,6 +193,7 @@ impl ViewerApp {
             zoom: 1.0,
             sel_anchor: None,
             sel_focus: None,
+            selection_ranges: Vec::new(),
             dragging_selection: false,
             dragging_row_selection: false,
             dragging_col_selection: false,
@@ -468,6 +471,9 @@ impl ViewerApp {
     pub fn select_single_cell(&mut self, cell: Option<(usize, usize)>, scroll_center: bool) {
         self.sel_anchor = cell;
         self.sel_focus = cell;
+        self.selection_ranges = cell
+            .map(|(r, c)| vec![SelectionRange::new(r, c, r, c, SelectionKind::Cells)])
+            .unwrap_or_default();
         if let Some((r, c)) = cell {
             self.pending_scroll_to = Some((r, c, scroll_center));
         }
@@ -475,9 +481,55 @@ impl ViewerApp {
     }
 
     pub fn selection_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        if let Some(range) = self.selection_ranges.last() {
+            return Some(range.bounds());
+        }
         let (r0, c0) = self.sel_anchor?;
         let (r1, c1) = self.sel_focus.unwrap_or((r0, c0));
-        Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+        Some((
+            r0.min(r1),
+            c0.min(c1),
+            r0.max(r1),
+            c0.max(c1),
+        ))
+    }
+
+    fn selected_ranges(&self) -> Vec<SelectionRange> {
+        if !self.selection_ranges.is_empty() {
+            return self.selection_ranges.clone();
+        }
+        self.selection_bounds()
+            .map(|(r0, c0, r1, c1)| {
+                vec![SelectionRange::new(r0, c0, r1, c1, SelectionKind::Cells)]
+            })
+            .unwrap_or_default()
+    }
+
+    fn selected_axis_indices(
+        &self,
+        kind: SelectionKind,
+        fallback: usize,
+        max_exclusive: usize,
+    ) -> Vec<usize> {
+        let mut indices = Vec::new();
+        for range in self.selected_ranges().into_iter().filter(|range| range.kind == kind) {
+            let (start, end) = match kind {
+                SelectionKind::Rows => (range.r0, range.r1),
+                SelectionKind::Columns => (range.c0, range.c1),
+                SelectionKind::Cells => continue,
+            };
+            if start < max_exclusive {
+                indices.extend(start..=end.min(max_exclusive.saturating_sub(1)));
+            }
+        }
+        if indices.is_empty() {
+            if fallback < max_exclusive {
+                indices.push(fallback);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
     }
 
     pub fn focus_cell(&self) -> Option<(usize, usize)> {
@@ -537,19 +589,13 @@ impl ViewerApp {
     }
 
     pub fn compute_selection_stats(&self) -> Option<SelectionStats> {
-        let (r0, c0, r1, c1) = self.selection_bounds()?;
-        if r0 == r1 && c0 == c1 {
+        let ranges = self.selected_ranges();
+        let selected_area = ranges.iter().map(|range| range.area()).sum::<usize>();
+        if selected_area <= 1 || selected_area > 150_000 {
             return None;
         }
         let wb = self.workbook.as_ref()?;
         let sheet = wb.sheets.get(self.active_sheet)?;
-        let selected_rows = r1.saturating_sub(r0).saturating_add(1);
-        let selected_cols = c1.saturating_sub(c0).saturating_add(1);
-        // 全选或超大矩形选区不做逐格统计，避免稀疏大表因扫描大量空行而卡死。
-        if selected_rows.saturating_mul(selected_cols) > 150_000 {
-            return None;
-        }
-        let r_end = r1.min(sheet.rows.len().saturating_sub(1));
 
         let mut count = 0usize;
         let mut numeric_count = 0usize;
@@ -558,89 +604,109 @@ impl ViewerApp {
         let mut max = f64::NEG_INFINITY;
         let mut scanned = 0usize;
 
-        for r in r0..=r_end {
-            let Some(row) = sheet.rows.get(r) else {
+        for range in ranges {
+            if range.r0 >= sheet.rows.len() {
                 continue;
-            };
-            let c_end = c1.min(row.len().saturating_sub(1));
-            for c in c0..=c_end {
-                scanned += 1;
-                if scanned > 150_000 {
-                    break;
+            }
+            let r_end = range.r1.min(sheet.rows.len().saturating_sub(1));
+            for r in range.r0..=r_end {
+                let Some(row) = sheet.rows.get(r) else { continue };
+                if range.c0 >= row.len() {
+                    continue;
                 }
-                let cell = &row[c];
-                if !cell.text.is_empty() {
-                    count += 1;
-                    if cell.kind == CellKind::Number {
-                        if let Ok(v) = cell.text.parse::<f64>() {
-                            numeric_count += 1;
-                            sum += v;
-                            min = min.min(v);
-                            max = max.max(v);
+                let c_end = range.c1.min(row.len().saturating_sub(1));
+                for c in range.c0..=c_end {
+                    scanned += 1;
+                    if scanned > 150_000 {
+                        return None;
+                    }
+                    let cell = &row[c];
+                    if !cell.text.is_empty() {
+                        count += 1;
+                        if cell.kind == CellKind::Number {
+                            if let Ok(value) = cell.text.parse::<f64>() {
+                                numeric_count += 1;
+                                sum += value;
+                                min = min.min(value);
+                                max = max.max(value);
+                            }
                         }
                     }
                 }
-            }
-            if scanned > 150_000 {
-                break;
             }
         }
 
         if count == 0 {
             return None;
         }
-        let avg = if numeric_count > 0 {
-            sum / numeric_count as f64
-        } else {
-            0.0
-        };
         Some(SelectionStats {
             count,
             numeric_count,
             sum,
-            avg,
+            avg: if numeric_count > 0 { sum / numeric_count as f64 } else { 0.0 },
             min: if numeric_count > 0 { min } else { 0.0 },
             max: if numeric_count > 0 { max } else { 0.0 },
         })
     }
 
     pub fn copy_selection_to_clipboard(&mut self, ctx: &egui::Context) {
-        let Some((r0, c0, r1, c1)) = self.selection_bounds() else {
+        let ranges = self.selected_ranges();
+        if ranges.is_empty() {
             return;
-        };
+        }
+        let selected_area = ranges.iter().fold(0usize, |total, range| {
+            total.saturating_add(range.area())
+        });
+        if selected_area > 1_000_000 {
+            self.status_toast = Some("当前多区域选区超过 100 万个单元格，已取消复制".to_string());
+            return;
+        }
         let Some(wb) = &self.workbook else { return };
-        let Some(sheet) = wb.sheets.get(self.active_sheet) else {
-            return;
-        };
+        let Some(sheet) = wb.sheets.get(self.active_sheet) else { return };
 
-        let max_r = r1.min(sheet.rows.len().saturating_sub(1));
-        let max_c = c1.min(sheet.col_count.saturating_sub(1));
-        if r0 > max_r || c0 > max_c {
+        let max_used_col = sheet.rows.iter().map(Vec::len).max().unwrap_or(0)
+            .max(sheet.col_count).saturating_sub(1);
+        let mut blocks = Vec::new();
+        let mut copied_cells = 0usize;
+        for range in ranges {
+            if range.r0 >= sheet.rows.len() || range.c0 > max_used_col {
+                continue;
+            }
+            let max_r = range.r1.min(sheet.rows.len().saturating_sub(1));
+            let max_c = range.c1.min(max_used_col);
+            if range.r0 > max_r || range.c0 > max_c {
+                continue;
+            }
+            let mut block = String::new();
+            for r in range.r0..=max_r {
+                if r > range.r0 {
+                    block.push('\n');
+                }
+                let row = sheet.rows.get(r);
+                for c in range.c0..=max_c {
+                    if c > range.c0 {
+                        block.push('\t');
+                    }
+                    if let Some(cell) = row.and_then(|values| values.get(c)) {
+                        block.push_str(&cell.text);
+                    }
+                }
+            }
+            copied_cells = copied_cells.saturating_add(
+                (max_r - range.r0 + 1).saturating_mul(max_c - range.c0 + 1)
+            );
+            blocks.push(block);
+        }
+        if blocks.is_empty() {
             ctx.copy_text(String::new());
             return;
         }
-
-        let mut out = String::new();
-        for r in r0..=max_r {
-            if r > r0 {
-                out.push('\n');
-            }
-            let row = sheet.rows.get(r);
-            for c in c0..=max_c {
-                if c > c0 {
-                    out.push('\t');
-                }
-                if let Some(cell) = row.and_then(|rw| rw.get(c)) {
-                    out.push_str(&cell.text);
-                }
-            }
-        }
-        ctx.copy_text(out);
-        let total = (max_r - r0 + 1) * (max_c - c0 + 1);
-        self.status_toast = Some(if total == 1 {
+        // 多个不连续区域以空行分隔，保持每个区域内部的 TSV 行列结构。
+        ctx.copy_text(blocks.join("\n\n"));
+        self.status_toast = Some(if copied_cells == 1 {
             "已复制单元格内容".to_string()
         } else {
-            format!("已复制 {total} 个单元格")
+            format!("已复制 {copied_cells} 个单元格（{} 个区域）", blocks.len())
         });
     }
 
@@ -649,35 +715,42 @@ impl ViewerApp {
     where
         F: FnMut(&mut CellStyle, usize, usize, (usize, usize, usize, usize)),
     {
-        let Some(bounds) = self.selection_bounds() else { return };
-        let Some(before) = self.capture_sheet_snapshot(self.active_sheet) else { return };
-        let (r0, c0, r1, c1) = bounds;
-        let cell_count = (r1.saturating_sub(r0) + 1)
-            .saturating_mul(c1.saturating_sub(c0) + 1);
-        if cell_count > 250_000 {
-            self.status_toast = Some("当前选区超过 25 万个单元格，请缩小选区后再设置格式".to_string());
+        let ranges = self.selected_ranges();
+        if ranges.is_empty() {
             return;
         }
+        let cell_count = ranges.iter().fold(0usize, |total, range| {
+            total.saturating_add(range.area())
+        });
+        if cell_count > 250_000 {
+            self.status_toast = Some("当前多区域选区超过 25 万个单元格，请缩小选区后再设置格式".to_string());
+            return;
+        }
+        let Some(before) = self.capture_sheet_snapshot(self.active_sheet) else { return };
         let Some(wb) = self.workbook.as_mut() else { return };
         let Some(sheet) = wb.sheets.get_mut(self.active_sheet) else { return };
-        for r in r0..=r1.min(1_048_575) {
-            for c in c0..=c1.min(16_383) {
-                if sheet.rows.len() <= r {
-                    sheet.rows.resize_with(r + 1, Vec::new);
+
+        for range in &ranges {
+            let bounds = range.bounds();
+            for r in range.r0..=range.r1.min(1_048_575) {
+                for c in range.c0..=range.c1.min(16_383) {
+                    if sheet.rows.len() <= r {
+                        sheet.rows.resize_with(r + 1, Vec::new);
+                    }
+                    if sheet.rows[r].len() <= c {
+                        sheet.rows[r].resize_with(c + 1, CellValue::default);
+                    }
+                    let old_idx = sheet.rows[r][c].style_idx;
+                    let mut style = sheet.style_of(old_idx).clone();
+                    update(&mut style, r, c, bounds);
+                    let style_idx = if let Some(idx) = sheet.styles.iter().position(|item| item == &style) {
+                        idx as u32
+                    } else {
+                        sheet.styles.push(style);
+                        (sheet.styles.len() - 1) as u32
+                    };
+                    sheet.rows[r][c].style_idx = style_idx;
                 }
-                if sheet.rows[r].len() <= c {
-                    sheet.rows[r].resize_with(c + 1, CellValue::default);
-                }
-                let old_idx = sheet.rows[r][c].style_idx;
-                let mut style = sheet.style_of(old_idx).clone();
-                update(&mut style, r, c, bounds);
-                let style_idx = if let Some(idx) = sheet.styles.iter().position(|item| item == &style) {
-                    idx as u32
-                } else {
-                    sheet.styles.push(style);
-                    (sheet.styles.len() - 1) as u32
-                };
-                sheet.rows[r][c].style_idx = style_idx;
             }
         }
         let after = self.capture_sheet_snapshot(self.active_sheet);
@@ -685,10 +758,8 @@ impl ViewerApp {
             self.push_undo(UndoAction::SheetState { before, after });
             self.is_dirty = true;
             self.status_toast = Some(format!(
-                "已将{}应用到 {} 行 × {} 列选区",
-                label,
-                r1.saturating_sub(r0) + 1,
-                c1.saturating_sub(c0) + 1
+                "已将{label}应用到 {} 个区域（共 {cell_count} 个单元格）",
+                ranges.len()
             ));
         }
     }
@@ -1026,32 +1097,46 @@ impl ViewerApp {
     }
 
     pub fn clear_selection_content(&mut self) {
-        let Some((r0, c0, r1, c1)) = self.selection_bounds() else {
+        let ranges = self.selected_ranges();
+        if ranges.is_empty() {
             return;
-        };
+        }
+        let selected_area = ranges.iter().fold(0usize, |total, range| {
+            total.saturating_add(range.area())
+        });
+        if selected_area > 1_000_000 {
+            self.status_toast = Some("当前选区超过 100 万个单元格，请缩小选区后再清空".to_string());
+            return;
+        }
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
-        };
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
 
         let mut changed = false;
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                let max_r = r1.min(sheet.rows.len().saturating_sub(1));
-                for r in r0..=max_r {
-                    let row = &mut sheet.rows[r];
-                    let max_c = c1.min(row.len().saturating_sub(1));
-                    for c in c0..=max_c {
-                        if !row[c].text.is_empty() || sheet.formulas.contains_key(&(r, c)) {
-                            row[c].text.clear();
-                            row[c].kind = CellKind::Empty;
-                            sheet.formulas.remove(&(r, c));
-                            changed = true;
+                for range in &ranges {
+                    let max_r = range.r1.min(sheet.rows.len().saturating_sub(1));
+                    if range.r0 > max_r {
+                        continue;
+                    }
+                    for r in range.r0..=max_r {
+                        let Some(row) = sheet.rows.get_mut(r) else { continue };
+                        let max_c = range.c1.min(row.len().saturating_sub(1));
+                        if range.c0 > max_c {
+                            continue;
+                        }
+                        for c in range.c0..=max_c {
+                            if !row[c].text.is_empty() || sheet.formulas.contains_key(&(r, c)) {
+                                row[c].text.clear();
+                                row[c].kind = CellKind::Empty;
+                                sheet.formulas.remove(&(r, c));
+                                changed = true;
+                            }
                         }
                     }
                 }
                 if changed {
-                recalculate_workbook_with_graph(wb, &mut self.formula_graph);
+                    recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 }
             }
         }
@@ -1063,64 +1148,77 @@ impl ViewerApp {
             self.is_dirty = true;
             self.last_find_signature.clear();
             self.sync_formula_bar_from_focus();
-            self.status_toast = Some("已清空选区内容".to_string());
+            self.status_toast = Some(format!("已清空 {} 个选区的内容", ranges.len()));
         }
     }
 
     pub fn insert_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(insert_at) = self
-            .workbook
-            .as_ref()
+        let current_rows = self.workbook.as_ref()
             .and_then(|wb| wb.sheets.get(sheet_idx))
-            .map(|sheet| at.min(sheet.rows.len()))
-        else {
-            return;
+            .map(|sheet| sheet.rows.len())
+            .unwrap_or(0);
+        let has_row_selection = self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Rows);
+        let selected = self.selected_axis_indices(SelectionKind::Rows, at, 1_048_576);
+        let insert_positions: Vec<usize> = if has_row_selection {
+            selected.iter().map(|row| (*row).min(current_rows)).collect()
+        } else {
+            vec![at.min(current_rows)]
         };
-        if self.workbook.as_ref().and_then(|wb| wb.sheets.get(sheet_idx))
-            .is_some_and(|sheet| sheet.rows.len() >= 1_048_576)
-        {
-            self.status_toast = Some("工作表已达到 Excel 最大行数，无法继续插入".to_string());
+        let insert_at = insert_positions.first().copied().unwrap_or(at.min(current_rows));
+        let insert_count = insert_positions.len().max(1);
+        if current_rows.saturating_add(insert_count) > 1_048_576 {
+            self.status_toast = Some("工作表已达到 Excel 最大行数，无法插入所选数量的行".to_string());
             return;
         }
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
-        };
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_row_at(insert_at);
+                for &position in insert_positions.iter().rev() {
+                    sheet.insert_row_at(position);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            let layout_at = insert_at.min(layout.row_heights.len());
-            layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+            for &position in insert_positions.iter().rev() {
+                let layout_at = position.min(layout.row_heights.len());
+                layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+            }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        // 插入后将焦点收敛到新行首格，避免保留整行选区的极大列坐标，
-        // 也让后续格式、公式栏和键盘操作明确落在新插入的行上。
         self.select_single_cell(Some((insert_at, 0)), false);
-        self.status_toast = Some(format!("已在第 {} 行上方插入空白行", insert_at + 1));
+        self.status_toast = Some(format!("已在第 {} 行上方插入 {} 行", insert_at + 1, insert_count));
     }
 
     pub fn delete_row(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
+        let row_count = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.rows.len())
+            .unwrap_or(0);
+        let rows = self.selected_axis_indices(SelectionKind::Rows, at, row_count);
+        if rows.is_empty() {
             return;
-        };
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.delete_row_at(at);
+                for &row in rows.iter().rev() {
+                    sheet.delete_row_at(row);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at < layout.row_heights.len() {
-                layout.row_heights.remove(at);
+            for &row in rows.iter().rev() {
+                if row < layout.row_heights.len() {
+                    layout.row_heights.remove(row);
+                }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1128,24 +1226,46 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已删除第 {} 行", at + 1));
+        let focus_row = rows[0].min(self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.rows.len().saturating_sub(1))
+            .unwrap_or(0));
+        self.select_single_cell(Some((focus_row, 0)), false);
+        self.status_toast = Some(format!("已删除 {} 行", rows.len()));
     }
 
     pub fn insert_col(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
-            return;
+        let current_cols = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count)
+            .unwrap_or(0);
+        let has_column_selection = self.selected_ranges().iter().any(|range| range.kind == SelectionKind::Columns);
+        let selected = self.selected_axis_indices(SelectionKind::Columns, at, 16_384);
+        let insert_positions: Vec<usize> = if has_column_selection {
+            selected.iter().map(|col| (*col).min(current_cols)).collect()
+        } else {
+            vec![at.min(current_cols)]
         };
+        let insert_at = insert_positions.first().copied().unwrap_or(at.min(current_cols));
+        let insert_count = insert_positions.len().max(1);
+        if current_cols.saturating_add(insert_count) > 16_384 {
+            self.status_toast = Some("工作表已达到 Excel 最大列数，无法插入所选数量的列".to_string());
+            return;
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.insert_col_at(at);
+                for &position in insert_positions.iter().rev() {
+                    sheet.insert_col_at(position);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at <= layout.col_widths.len() {
-                layout.col_widths.insert(at, DEFAULT_COL_WIDTH);
+            for &position in insert_positions.iter().rev() {
+                let layout_at = position.min(layout.col_widths.len());
+                layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1153,24 +1273,34 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已在 {} 列左侧插入空白列", col_to_excel_name(at)));
+        self.select_single_cell(Some((0, insert_at)), false);
+        self.status_toast = Some(format!("已在 {} 列左侧插入 {} 列", col_to_excel_name(insert_at), insert_count));
     }
 
     pub fn delete_col(&mut self, at: usize) {
         let sheet_idx = self.active_sheet;
-        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
+        let col_count = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count)
+            .unwrap_or(0);
+        let cols = self.selected_axis_indices(SelectionKind::Columns, at, col_count);
+        if cols.is_empty() {
             return;
-        };
+        }
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else { return };
         if let Some(wb) = &mut self.workbook {
             if let Some(sheet) = wb.sheets.get_mut(sheet_idx) {
-                sheet.delete_col_at(at);
+                for &col in cols.iter().rev() {
+                    sheet.delete_col_at(col);
+                }
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
         }
         if let Some(layout) = self.sheet_layouts.get_mut(sheet_idx) {
-            if at < layout.col_widths.len() {
-                layout.col_widths.remove(at);
+            for &col in cols.iter().rev() {
+                if col < layout.col_widths.len() {
+                    layout.col_widths.remove(col);
+                }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1178,8 +1308,12 @@ impl ViewerApp {
         }
         self.is_dirty = true;
         self.last_find_signature.clear();
-        self.sync_formula_bar_from_focus();
-        self.status_toast = Some(format!("已删除 {} 列", col_to_excel_name(at)));
+        let focus_col = cols[0].min(self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(sheet_idx))
+            .map(|sheet| sheet.col_count.saturating_sub(1))
+            .unwrap_or(0));
+        self.select_single_cell(Some((0, focus_col)), false);
+        self.status_toast = Some(format!("已删除 {} 列", cols.len()));
     }
 
     pub fn sort_by_column(&mut self, col: usize, ascending: bool) {
@@ -1681,6 +1815,16 @@ impl ViewerApp {
                     self.sel_anchor = Some((0, 0));
                 }
                 self.sel_focus = Some((r, c));
+                let anchor = self.sel_anchor.unwrap_or((r, c));
+                let range = SelectionRange::new(anchor.0, anchor.1, r, c, SelectionKind::Cells);
+                if !self.selection_ranges.is_empty() {
+                    self.selection_ranges.pop();
+                }
+                add_selection_range(&mut self.selection_ranges, range);
+                if let Some(index) = self.selection_ranges.iter().position(|item| item.contains(r, c)) {
+                    let active = self.selection_ranges.remove(index);
+                    self.selection_ranges.push(active);
+                }
                 self.pending_scroll_to = Some((r, c, false));
                 self.update_name_box_for_selection();
             } else {
@@ -1847,7 +1991,7 @@ impl eframe::App for ViewerApp {
                         None
                     };
 
-                    let prev_sel = (self.sel_anchor, self.sel_focus);
+                    let prev_sel = (self.sel_anchor, self.sel_focus, self.selection_ranges.clone());
                     let mut grid_cmd: Option<GridCommand> = None;
                     let mut edit_action: Option<bool> = None;
 
@@ -1877,6 +2021,7 @@ impl eframe::App for ViewerApp {
                                 active_find_cell,
                                 &mut self.sel_anchor,
                                 &mut self.sel_focus,
+                                &mut self.selection_ranges,
                                 &mut self.dragging_selection,
                                 &mut self.dragging_row_selection,
                                  &mut self.dragging_col_selection,
@@ -1897,7 +2042,7 @@ impl eframe::App for ViewerApp {
                         }
                     }
 
-                    if (self.sel_anchor, self.sel_focus) != prev_sel {
+                    if (self.sel_anchor, self.sel_focus, self.selection_ranges.clone()) != prev_sel {
                         self.update_name_box_for_selection();
                     }
                     if let Some(commit) = edit_action {
@@ -2148,7 +2293,7 @@ mod row_insert_app_regression_tests {
         assert!(sheet.rows[2].is_empty());
         assert_eq!(
             app.status_toast.as_deref(),
-            Some("已在第 3 行上方插入空白行")
+            Some("已在第 3 行上方插入 1 行")
         );
     }
 }
@@ -2222,5 +2367,181 @@ mod selection_number_format_regression_tests {
         app.perform_undo();
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
         assert!(sheet.rows.iter().flatten().all(|cell| sheet.style_of(cell.style_idx).num_fmt.is_none()));
+    }
+}
+
+
+#[cfg(test)]
+mod multi_selection_app_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        CellValue, SelectionKind, SelectionRange, SheetData, SheetLayoutState,
+        SourceFormat, WorkbookData, WorkbookRiskInfo,
+    };
+
+    fn app_with_values() -> ViewerApp {
+        let mut sheet = SheetData::default();
+        sheet.name = "多区域选区测试".to_string();
+        sheet.col_count = 4;
+        sheet.rows = vec![
+            vec![
+                CellValue::infer_from_text("1".into()),
+                CellValue::infer_from_text("2".into()),
+                CellValue::infer_from_text("3".into()),
+                CellValue::infer_from_text("4".into()),
+            ],
+            vec![
+                CellValue::infer_from_text("5".into()),
+                CellValue::infer_from_text("6".into()),
+                CellValue::infer_from_text("7".into()),
+                CellValue::infer_from_text("8".into()),
+            ],
+        ];
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "multi-selection-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 0, SelectionKind::Cells),
+            SelectionRange::new(1, 2, 1, 3, SelectionKind::Cells),
+        ];
+        app.sel_anchor = Some((1, 2));
+        app.sel_focus = Some((1, 3));
+        app
+    }
+
+    #[test]
+    fn format_applies_to_all_disjoint_ranges_and_undo_restores_them() {
+        let mut app = app_with_values();
+        app.apply_selection_colors(Some([10, 20, 30]), None);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for (r, c) in [(0, 0), (1, 2), (1, 3)] {
+            assert_eq!(sheet.style_of(sheet.rows[r][c].style_idx).font_color, Some([10, 20, 30]));
+        }
+        for (r, c) in [(0, 1), (0, 2), (1, 0), (1, 1)] {
+            assert_eq!(sheet.rows[r][c].style_idx, 0);
+        }
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows.iter().flatten().all(|cell| cell.style_idx == 0));
+    }
+
+    #[test]
+    fn inserting_noncontiguous_selected_rows_inserts_at_each_original_position() {
+        let mut app = app_with_values();
+        {
+            let sheet = &mut app.workbook.as_mut().unwrap().sheets[0];
+            sheet.rows.push((9..=12).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+            sheet.rows.push((13..=16).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+        }
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
+            SelectionRange::new(2, 0, 2, 3, SelectionKind::Rows),
+        ];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((2, 3));
+
+        app.insert_row(0);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 6);
+        assert!(sheet.rows[0].is_empty());
+        assert_eq!(sheet.rows[1][0].text, "1");
+        assert_eq!(sheet.rows[2][0].text, "5");
+        assert!(sheet.rows[3].is_empty());
+        assert_eq!(sheet.rows[4][0].text, "9");
+        assert_eq!(sheet.rows[5][0].text, "13");
+    }
+
+    #[test]
+    fn inserting_multiple_selected_columns_preserves_existing_column_order() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns),
+            SelectionRange::new(0, 3, 1, 3, SelectionKind::Columns),
+        ];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 3));
+
+        app.insert_col(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.col_count, 6);
+        assert_eq!(
+            sheet.rows[0].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(),
+            vec!["1", "", "2", "3", "", "4"]
+        );
+        assert_eq!(
+            sheet.rows[1].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(),
+            vec!["5", "", "6", "7", "", "8"]
+        );
+    }
+
+    #[test]
+    fn deleting_noncontiguous_selected_rows_removes_only_selected_rows() {
+        let mut app = app_with_values();
+        {
+            let sheet = &mut app.workbook.as_mut().unwrap().sheets[0];
+            sheet.rows.push((9..=12).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+            sheet.rows.push((13..=16).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+        }
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
+            SelectionRange::new(2, 0, 2, 3, SelectionKind::Rows),
+        ];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((2, 3));
+
+        app.delete_row(0);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[0][0].text, "5");
+        assert_eq!(sheet.rows[1][0].text, "13");
+    }
+
+    #[test]
+    fn deleting_multiple_selected_columns_keeps_unselected_columns_in_order() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns),
+            SelectionRange::new(0, 3, 1, 3, SelectionKind::Columns),
+        ];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 3));
+
+        app.delete_col(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.col_count, 2);
+        assert_eq!(sheet.rows[0].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(), vec!["1", "3"]);
+        assert_eq!(sheet.rows[1].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(), vec!["5", "7"]);
+    }
+
+    #[test]
+    fn clear_and_statistics_cover_all_disjoint_ranges_without_touching_gaps() {
+        let mut app = app_with_values();
+        let stats = app.compute_selection_stats().expect("two selected values");
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.numeric_count, 3);
+        assert_eq!(stats.sum, 16.0);
+        assert!((stats.avg - (16.0 / 3.0)).abs() < 1e-9);
+
+        app.clear_selection_content();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows[0][0].text.is_empty());
+        assert!(sheet.rows[1][2].text.is_empty());
+        assert!(sheet.rows[1][3].text.is_empty());
+        assert_eq!(sheet.rows[0][1].text, "2");
+        assert_eq!(sheet.rows[0][2].text, "3");
+        assert_eq!(sheet.rows[1][0].text, "5");
     }
 }

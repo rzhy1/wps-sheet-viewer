@@ -38,6 +38,8 @@ struct BiffFontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikeout: bool,
+    font_name: Option<String>,
     color_index: u16,
 }
 
@@ -165,14 +167,19 @@ fn biff_defined_name_formula(
         token
     };
     let cell_ref = |row: u16, col_word: u16| -> Option<String> {
-        if col_word & 0xC000 != 0 {
+        // BIFF8 将相对/绝对标记放在列字的最高两位；
+        // 此处保留名称公式中的 A1 显示坐标与 $ 标记，不能将其当作非法坐标。
+        let col = (col_word & 0x00FF) as usize;
+        if row as usize >= 65_536 || col >= 256 {
             return None;
         }
-        let col = (col_word & 0x3FFF) as usize;
-        if row as usize >= 1_048_576 || col >= 16_384 {
-            return None;
-        }
-        Some(format!("${}${}", col_to_excel_name(col), row as usize + 1))
+        let col_prefix = if col_word & 0x4000 == 0 { "$" } else { "" };
+        let row_prefix = if col_word & 0x8000 == 0 { "$" } else { "" };
+        Some(format!(
+            "{col_prefix}{}{row_prefix}{}",
+            col_to_excel_name(col),
+            row as usize + 1
+        ))
     };
     let sheet_prefix = |sheet_index: usize| -> Option<String> {
         let name = &sheet_offsets.get(sheet_index)?.0;
@@ -312,12 +319,48 @@ fn biff_builtin_filter_range(
     let sheet_name = sheet_offsets.get(*first_sheet as usize)?.0.clone();
     let r0 = biff_u16(tokens, 3)? as usize;
     let r1 = biff_u16(tokens, 5)? as usize;
-    let c0 = (biff_u16(tokens, 7)? & 0x3FFF) as usize;
-    let c1 = (biff_u16(tokens, 9)? & 0x3FFF) as usize;
-    if r0 > r1 || c0 > c1 || r1 >= 1_048_576 || c1 >= 16_384 {
+    let c0_word = biff_u16(tokens, 7)?;
+    let c1_word = biff_u16(tokens, 9)?;
+    // _FilterDatabase 必须指向绝对区域；BIFF8 的列号仅占低 8 位。
+    if c0_word & 0xC000 != 0 || c1_word & 0xC000 != 0 {
+        return None;
+    }
+    let c0 = (c0_word & 0x00FF) as usize;
+    let c1 = (c1_word & 0x00FF) as usize;
+    if r0 > r1 || c0 > c1 || r1 >= 65_536 || c1 >= 256 {
         return None;
     }
     Some((sheet_name, AutoFilterRange { r0, c0, r1, c1 }))
+}
+
+#[cfg(test)]
+mod biff_filter_reference_tests {
+    use super::{biff_builtin_filter_range, AutoFilterRange};
+
+    #[test]
+    fn filter_database_uses_only_absolute_biff8_column_coordinates() {
+        let extern_sheets = [(0u16, 0u16, 0u16)];
+        let sheets = [("S".to_string(), 0usize)];
+        let absolute = [0x3B, 0, 0, 0, 0, 10, 0, 0, 0, 3, 0];
+        assert_eq!(
+            biff_builtin_filter_range(&absolute, &extern_sheets, &sheets),
+            Some(("S".to_string(), AutoFilterRange { r0: 0, c0: 0, r1: 10, c1: 3 }))
+        );
+        for class_variant in [0x5B, 0x7B] {
+            let mut variant = absolute;
+            variant[0] = class_variant;
+            assert_eq!(
+                biff_builtin_filter_range(&variant, &extern_sheets, &sheets),
+                Some(("S".to_string(), AutoFilterRange { r0: 0, c0: 0, r1: 10, c1: 3 }))
+            );
+        }
+
+        let relative_column = [0x3B, 0, 0, 0, 0, 10, 0, 3, 0x40, 3, 0];
+        assert_eq!(
+            biff_builtin_filter_range(&relative_column, &extern_sheets, &sheets),
+            None
+        );
+    }
 }
 
 /// BIFF8 stores built-in names as compact numeric IDs. OOXML requires the
@@ -585,6 +628,15 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                 let flags = biff_u16(payload, 2)?;
                 let color_index = biff_u16(payload, 4)?;
                 let bold_weight = biff_u16(payload, 6)?;
+                let font_name = if payload.len() >= 16 {
+                    decode_biff8_chars(
+                        payload.get(16..)?,
+                        payload[14] as usize,
+                        payload[15],
+                    ).filter(|name| !name.trim().is_empty())
+                } else {
+                    None
+                };
                 fonts.insert(
                     next_font_index,
                     BiffFontDef {
@@ -592,6 +644,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         bold: bold_weight >= 700,
                         italic: flags & 0x0002 != 0,
                         underline: payload[10] != 0,
+                        strikeout: flags & 0x0008 != 0,
+                        font_name,
                         color_index,
                     },
                 );
@@ -700,6 +754,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let font_index = biff_u16(xf, 0)?;
         let format_index = biff_u16(xf, 2)?;
         let alignment = xf[6];
+        let rotation = xf[7];
+        let text_properties = xf[8];
         let border1 = biff_u32(xf, 10)?;
         let border2 = biff_u32(xf, 14)?;
         let fill = biff_u16(xf, 18)?;
@@ -709,8 +765,13 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             bold: font.bold,
             italic: font.italic,
             underline: font.underline,
+            strikeout: font.strikeout,
+            font_name: font.font_name.clone(),
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
             font_color: biff_palette_color(&palette, font.color_index),
+            text_rotation: (rotation != 0).then_some(rotation as u16),
+            indent: text_properties & 0x0F,
+            shrink_to_fit: text_properties & 0x10 != 0,
             h_align: match alignment & 0x07 {
                 1 => HAlign::Left,
                 2 | 6 => HAlign::Center,
@@ -1335,6 +1396,12 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
 
 /// 清理 Calamine 对 BIFF 中失效外部引用的占位输出，确保写出的公式仍是合法 OOXML 公式。
 /// 例如 #REF!AW19 和 [PtgNameX] 都不是可安全写入的 Excel 公式文本。
+fn is_unsupported_biff_formula(formula: &str) -> bool {
+    let formula = formula.trim().trim_start_matches('=').trim_start();
+    formula.starts_with("Unrecognised formula")
+        || formula.starts_with("Unsupported ptg:")
+}
+
 fn normalize_biff_formula(formula: &str) -> (String, bool) {
     if formula.starts_with("=Unrecognised formula")
         || formula.starts_with("Unrecognised formula")
@@ -1429,6 +1496,7 @@ where
         .map(|meta| (meta.name.clone(), meta.visible))
         .collect();
     let mut unresolved_biff_formula_count = 0usize;
+    let mut unsupported_biff_formula_count = 0usize;
     let defined_names: Vec<DefinedName> = wb
         .defined_names()
         .iter()
@@ -1486,6 +1554,14 @@ where
                 for (c_idx, f_str) in f_row.iter().enumerate() {
                     if !f_str.is_empty() {
                         let raw_formula = format!("={f_str}");
+                        if matches!(source_format, SourceFormat::EtOle2 | SourceFormat::Xls)
+                            && is_unsupported_biff_formula(&raw_formula)
+                        {
+                            // Calamine 无法解码该 BIFF 公式时，保留单元格的缓存结果，
+                            // 不把未知公式伪造成 #REF! 写回并覆盖原有显示值。
+                            unsupported_biff_formula_count += 1;
+                            continue;
+                        }
                         let (formula, unresolved) = if matches!(
                             source_format,
                             SourceFormat::EtOle2 | SourceFormat::Xls
@@ -1558,7 +1634,13 @@ where
         risk_info.has_external_links = true;
         risk_info.has_unsupported_parts = true;
         risk_info.notes.push(format!(
-            "有 {unresolved_biff_formula_count} 个公式包含无法解析的工作表引用或外部名称，已规范为 #REF! 错误值，避免生成 Excel 无法解析的公式记录。"
+            "有 {unresolved_biff_formula_count} 个 BIFF 公式或名称引用无法解析，已按 #REF! 标记；相关引用语义无法保证。"
+        ));
+    }
+    if unsupported_biff_formula_count > 0 {
+        risk_info.has_unsupported_parts = true;
+        risk_info.notes.push(format!(
+            "有 {unsupported_biff_formula_count} 个 BIFF 公式无法解码；已保留原单元格缓存结果并跳过公式重写，避免将未知公式错误替换为 #REF!。这些公式不会随输入变化自动重算。"
         ));
     }
 
@@ -2123,6 +2205,8 @@ struct FontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikeout: bool,
+    name: Option<String>,
     size: Option<f32>,
     color: Option<[u8; 3]>,
 }
@@ -2369,6 +2453,27 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     }
                     cur_font.underline = val;
                 }
+                "strike" if in_font => {
+                    let mut val = true;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "val" {
+                            val = a.value.as_ref() != "0" && a.value.as_ref() != "false";
+                        }
+                    }
+                    cur_font.strikeout = val;
+                }
+                "name" if in_font => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "val" {
+                            if let Ok(value) = a.normalized_value(XmlVersion::Implicit1_0) {
+                                let name = value.into_owned();
+                                if !name.trim().is_empty() {
+                                    cur_font.name = Some(name);
+                                }
+                            }
+                        }
+                    }
+                }
                 "sz" if in_font => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
@@ -2511,6 +2616,8 @@ fn parse_xf_attrs(
         st.bold = f.bold;
         st.italic = f.italic;
         st.underline = f.underline;
+        st.strikeout = f.strikeout;
+        st.font_name = f.name.clone();
         st.font_size = f.size;
         st.font_color = f.color;
     }
@@ -2556,6 +2663,9 @@ fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, st: &mut CellSty
             "wrapText" => {
                 st.wrap_text = s == "1" || s == "true";
             }
+            "textRotation" => st.text_rotation = s.parse::<u16>().ok(),
+            "indent" => st.indent = s.parse::<u8>().unwrap_or(0),
+            "shrinkToFit" => st.shrink_to_fit = s == "1" || s == "true",
             _ => {}
         }
     }
@@ -3561,6 +3671,16 @@ fn to_xlsx_border(style: BorderStyle) -> FormatBorder {
     }
 }
 
+fn xlsxwriter_rotation(rotation: u16) -> Option<i16> {
+    match rotation {
+        0 => None,
+        1..=90 => Some(rotation as i16),
+        91..=180 => Some(90 - rotation as i16),
+        255 => Some(270),
+        _ => None,
+    }
+}
+
 fn build_xlsx_format(st: &CellStyle) -> Format {
     let mut fmt = Format::new();
     if st.bold {
@@ -3571,6 +3691,12 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     }
     if st.underline {
         fmt = fmt.set_underline(FormatUnderline::Single);
+    }
+    if st.strikeout {
+        fmt = fmt.set_font_strikethrough();
+    }
+    if let Some(name) = &st.font_name {
+        fmt = fmt.set_font_name(name);
     }
     if let Some(sz) = st.font_size {
         fmt = fmt.set_font_size(sz);
@@ -3583,6 +3709,15 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     }
     if st.wrap_text {
         fmt = fmt.set_text_wrap();
+    }
+    if let Some(rotation) = st.text_rotation.and_then(xlsxwriter_rotation) {
+        fmt = fmt.set_rotation(rotation);
+    }
+    if st.indent > 0 {
+        fmt = fmt.set_indent(st.indent);
+    }
+    if st.shrink_to_fit {
+        fmt = fmt.set_shrink();
     }
     if let Some(nf) = &st.num_fmt {
         fmt = fmt.set_num_format(nf);
@@ -4488,6 +4623,10 @@ mod tests {
             normalize_biff_formula("Unsupported ptg: 1e"),
             ("=#REF!".to_string(), true)
         );
+        assert!(is_unsupported_biff_formula("=Unrecognised formula: token 0x1e"));
+        assert!(is_unsupported_biff_formula("Unsupported ptg: 1e"));
+        assert!(!is_unsupported_biff_formula("=SUM(A1:A3)"));
+        assert!(!is_unsupported_biff_formula("=#REF!"));
     }
 
     fn temp_test_path(name: &str) -> PathBuf {
@@ -4656,20 +4795,26 @@ mod tests {
     fn xlsx_font_underline_is_parsed_and_preserved_in_cell_style() {
         let xml = r#"<styleSheet>
             <fonts count="2">
-                <font><sz val="11"/><u/></font>
-                <font><sz val="11"/><u val="none"/></font>
+                <font><name val="宋体"/><sz val="11"/><u/><strike/></font>
+                <font><name val="Arial"/><sz val="11"/><u val="none"/></font>
             </fonts>
             <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
             <borders count="1"><border/></borders>
             <cellXfs count="2">
-                <xf fontId="0" fillId="0" borderId="0" numFmtId="0"/>
+                <xf fontId="0" fillId="0" borderId="0" numFmtId="0"><alignment textRotation="45" indent="2" shrinkToFit="1"/></xf>
                 <xf fontId="1" fillId="0" borderId="0" numFmtId="0"/>
             </cellXfs>
         </styleSheet>"#;
         let styles = parse_styles_xml(xml, &[]);
         assert_eq!(styles.len(), 2);
         assert!(styles[0].underline, "single underline must be retained");
+        assert!(styles[0].strikeout, "strike-through must be retained");
+        assert_eq!(styles[0].font_name.as_deref(), Some("宋体"));
+        assert_eq!(styles[0].text_rotation, Some(45));
+        assert_eq!(styles[0].indent, 2);
+        assert!(styles[0].shrink_to_fit);
         assert!(!styles[1].underline, "explicit underline=none must remain disabled");
+        assert_eq!(styles[1].font_name.as_deref(), Some("Arial"));
         let format = build_xlsx_format(&styles[0]);
         let path = temp_test_path("font_underline_roundtrip.xlsx");
         let mut workbook = Workbook::new();
@@ -4689,8 +4834,15 @@ mod tests {
             .unwrap();
         let exported_styles = parse_styles_xml(&exported_xml, &[]);
         assert!(
-            exported_styles.iter().any(|style| style.underline),
-            "XLSX writer must emit underline formatting"
+            exported_styles.iter().any(|style| {
+                style.underline
+                    && style.strikeout
+                    && style.font_name.as_deref() == Some("宋体")
+                    && style.text_rotation == Some(45)
+                    && style.indent == 2
+                    && style.shrink_to_fit
+            }),
+            "XLSX writer must emit font name, underline, strike-through and alignment formatting"
         );
         let _ = std::fs::remove_file(path);
     }
@@ -5430,17 +5582,21 @@ mod biff8_style_tests {
 
         let mut font = vec![0; 16];
         font[0..2].copy_from_slice(&220u16.to_le_bytes());
-        font[2..4].copy_from_slice(&2u16.to_le_bytes()); // italic
+        font[2..4].copy_from_slice(&0x000Au16.to_le_bytes()); // italic + strikeout
         font[4..6].copy_from_slice(&2u16.to_le_bytes()); // red font
         font[6..8].copy_from_slice(&700u16.to_le_bytes()); // bold
-        font[14] = 0; // empty font name
-        font[15] = 1; // compressed Unicode string
+        font[14] = 2; // font name character count
+        font[15] = 1; // UTF-16LE
+        font.extend_from_slice(&('宋' as u16).to_le_bytes());
+        font.extend_from_slice(&('体' as u16).to_le_bytes());
         append_record(&mut stream, 0x0031, &font);
 
         let mut xf = vec![0; 20];
         xf[0..2].copy_from_slice(&0u16.to_le_bytes()); // font index
         xf[2..4].copy_from_slice(&14u16.to_le_bytes()); // date format
         xf[6] = 0x1A; // centered, wrapped, vertically centered
+        xf[7] = 45; // text rotation
+        xf[8] = 0x15; // indent 5 + shrink-to-fit
         let border1 = 1u32 | (1 << 8) | (1 << 12) | (3 << 16);
         xf[10..14].copy_from_slice(&border1.to_le_bytes());
         let border2 = 3u32 | (3 << 7) | (1 << 26); // top/bottom red, solid fill
@@ -5595,6 +5751,11 @@ mod biff8_style_tests {
         let style = &parsed.styles[style_idx];
         assert!(style.bold);
         assert!(style.italic);
+        assert!(style.strikeout);
+        assert_eq!(style.font_name.as_deref(), Some("宋体"));
+        assert_eq!(style.text_rotation, Some(45));
+        assert_eq!(style.indent, 5);
+        assert!(style.shrink_to_fit);
         assert_eq!(style.font_size, Some(11.0));
         assert_eq!(style.font_color, Some([255, 0, 0]));
         assert_eq!(style.bg_color, Some([255, 255, 0]));
@@ -5605,6 +5766,34 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff_defined_names_preserve_relative_and_absolute_reference_flags() {
+        let sheets = [("Sheet1".to_string(), 0usize)];
+        let external_sheets = [(0u16, 0u16, 0u16)];
+        let supbooks = vec![None];
+
+        // B$6：列相对、行绝对。
+        let relative_column = [0x24, 5, 0, 0x01, 0x40];
+        assert_eq!(
+            biff_defined_name_formula(&relative_column, None, &external_sheets, &supbooks, &sheets),
+            Some(("B$6".to_string(), false))
+        );
+
+        // $B6：列绝对、行相对。
+        let relative_row = [0x24, 5, 0, 0x01, 0x80];
+        assert_eq!(
+            biff_defined_name_formula(&relative_row, None, &external_sheets, &supbooks, &sheets),
+            Some(("$B6".to_string(), false))
+        );
+
+        // B6：行列均相对。
+        let both_relative = [0x24, 5, 0, 0x01, 0xC0];
+        assert_eq!(
+            biff_defined_name_formula(&both_relative, None, &external_sheets, &supbooks, &sheets),
+            Some(("B6".to_string(), false))
+        );
     }
 
     #[test]
@@ -5988,12 +6177,67 @@ mod biff8_style_tests {
 
     #[test]
     #[ignore = "requires the original WPS ET and its WPS/Excel-converted XLSX fixture"]
-    fn real_et_defined_names_match_converted_xlsx_and_survive_roundtrip() {
+    fn real_et_metadata_and_defined_names_match_converted_xlsx_and_survive_roundtrip() {
         let source_path = std::env::var_os("WPS_ET_REGRESSION_SOURCE")
             .expect("set WPS_ET_REGRESSION_SOURCE to the original .et file");
         let expected_xlsx_path = std::env::var_os("WPS_ET_REGRESSION_EXPECTED_XLSX");
         let source = load_spreadsheet(Path::new(&source_path)).expect("load original ET");
 
+        let structure_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
+                let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
+                let mut row_heights: Vec<_> = sheet.row_heights_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
+                let mut col_widths: Vec<_> = sheet.col_widths_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
+                hidden_rows.sort_unstable();
+                hidden_cols.sort_unstable();
+                row_heights.sort_by_key(|(idx, _)| *idx);
+                col_widths.sort_by_key(|(idx, _)| *idx);
+                let mut merges: Vec<_> = sheet.merges.iter()
+                    .map(|m| (m.r0, m.c0, m.r1, m.c1)).collect();
+                merges.sort_unstable();
+                let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
+                let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
+                (
+                    sheet.name.clone(),
+                    sheet.hidden,
+                    (sheet.rows.len(), sheet.col_count, nonempty, sheet.formulas.len()),
+                    (merges, filter, sheet.auto_filter_xml.clone()),
+                    (hidden_rows, hidden_cols),
+                    (sheet.freeze_rows_hint, sheet.freeze_cols_hint, row_heights, col_widths),
+                )
+            }).collect::<Vec<_>>()
+        };
+        let cell_value_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
+                    row.iter().enumerate().filter_map(move |(c, cell)| {
+                        (cell.style_idx != 0 || !cell.text.is_empty() || sheet.formulas.contains_key(&(r, c)))
+                            .then(|| (r, c, cell.text.clone(), cell.kind, cell.date_serial))
+                    })
+                }).collect::<Vec<_>>();
+                let mut formulas: Vec<_> = sheet.formulas.iter()
+                    .map(|((r, c), formula)| (*r, *c, formula.clone())).collect();
+                formulas.sort_by_key(|(r, c, _)| (*r, *c));
+                (sheet.name.clone(), cells, formulas)
+            }).collect::<Vec<_>>()
+        };
+        let cell_style_snapshot = |workbook: &WorkbookData| {
+            workbook.sheets.iter().map(|sheet| {
+                let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
+                    row.iter().enumerate().filter_map(move |(c, cell)| {
+                        (cell.style_idx != 0 || !cell.text.is_empty())
+                            .then(|| (r, c, sheet.style_of(cell.style_idx).clone()))
+                    })
+                }).collect::<Vec<_>>();
+                (sheet.name.clone(), cells)
+            }).collect::<Vec<_>>()
+        };
+
+        let source_structure = structure_snapshot(&source);
+        let source_values_and_formulas = cell_value_snapshot(&source);
+        let source_cell_styles = cell_style_snapshot(&source);
+        let source_external_links = source.risk_info.external_workbook_links.clone();
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
         assert_eq!(
             source.risk_info.defined_names_count,
@@ -6021,6 +6265,26 @@ mod biff8_style_tests {
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
         );
+        assert_eq!(
+            structure_snapshot(&roundtrip),
+            source_structure,
+            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
+        );
+        assert_eq!(
+            cell_value_snapshot(&roundtrip),
+            source_values_and_formulas,
+            "individual cell values, types, date serials, or formula coordinates/text changed after ET roundtrip"
+        );
+        assert_eq!(
+            cell_style_snapshot(&roundtrip),
+            source_cell_styles,
+            "cell font, fill, border, number format, or alignment changed after ET roundtrip"
+        );
+        assert_eq!(
+            roundtrip.risk_info.external_workbook_links,
+            source_external_links,
+            "external workbook link metadata changed or was dropped after ET roundtrip"
+        );
         if let Some(expected_xlsx_path) = expected_xlsx_path {
             let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
                 .expect("load optional WPS/Excel-converted XLSX");
@@ -6040,8 +6304,30 @@ mod biff8_style_tests {
                 expected_names,
                 "defined names differ between original ET and separately converted XLSX"
             );
+            assert_eq!(
+                source_structure,
+                structure_snapshot(&expected),
+                "sheet visibility, cell/formula counts, merges, filters, hidden rows/columns, freeze panes, or dimensions differ from converted XLSX"
+            );
+            assert_eq!(
+                source_values_and_formulas,
+                cell_value_snapshot(&expected),
+                "individual cell values, types, date serials, or formula coordinates/text differ from converted XLSX"
+            );
+            assert_eq!(
+                source_cell_styles,
+                cell_style_snapshot(&expected),
+                "cell-level font, fill, border, number format, or alignment differs from the independently converted XLSX"
+            );
+            assert_eq!(
+                source.risk_info.external_workbook_links.len(),
+                expected.risk_info.external_workbook_links.len(),
+                "external workbook link counts differ from converted XLSX"
+            );
         }
         let _ = std::fs::remove_file(roundtrip_path);
     }
 
 }
+
+
