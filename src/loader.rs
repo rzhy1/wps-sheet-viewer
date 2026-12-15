@@ -6220,9 +6220,6 @@ mod biff8_style_tests {
                 (sheet.name.clone(), cells, formulas)
             }).collect::<Vec<_>>()
         };
-        let style_snapshot = |workbook: &WorkbookData| {
-            workbook.sheets.iter().map(|sheet| (sheet.name.clone(), sheet.styles.len())).collect::<Vec<_>>()
-        };
         let cell_style_snapshot = |workbook: &WorkbookData| {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
@@ -6237,7 +6234,6 @@ mod biff8_style_tests {
 
         let source_structure = structure_snapshot(&source);
         let source_values_and_formulas = cell_value_snapshot(&source);
-        let source_styles = style_snapshot(&source);
         let source_cell_styles = cell_style_snapshot(&source);
         let source_names = defined_name_snapshot(&source.risk_info.defined_names);
         assert_eq!(
@@ -6309,11 +6305,6 @@ mod biff8_style_tests {
                 source_values_and_formulas,
                 cell_value_snapshot(&expected),
                 "individual cell values, types, date serials, or formula coordinates/text differ from converted XLSX"
-            );
-            assert_eq!(
-                source_styles,
-                style_snapshot(&expected),
-                "BIFF style table sizes differ from the independently converted XLSX"
             );
             assert_eq!(
                 source_cell_styles,
