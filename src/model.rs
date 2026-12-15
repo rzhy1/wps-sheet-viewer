@@ -1467,6 +1467,17 @@ pub struct SheetSnapshot {
     pub col_count: usize,
     pub col_widths: Vec<f32>,
     pub row_heights: Vec<f32>,
+    pub row_heights_hint: HashMap<usize, f32>,
+    pub col_widths_hint: HashMap<usize, f32>,
+    pub hidden_rows_hint: HashSet<usize>,
+    pub hidden_cols_hint: HashSet<usize>,
+    pub auto_filter_range: Option<AutoFilterRange>,
+    pub auto_filter_xml: Option<String>,
+    pub freeze_rows_hint: usize,
+    pub freeze_cols_hint: usize,
+    pub layout_hidden_cols: HashSet<usize>,
+    pub layout_freeze_rows: usize,
+    pub layout_freeze_cols: usize,
     pub focus: Option<(usize, usize)>,
 }
 
