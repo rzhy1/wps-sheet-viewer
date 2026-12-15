@@ -879,6 +879,20 @@ impl ViewerApp {
             col_count: sheet.col_count,
             col_widths: layout.col_widths.clone(),
             row_heights: layout.row_heights.clone(),
+            row_heights_hint: sheet.row_heights_hint.clone(),
+            col_widths_hint: sheet.col_widths_hint.clone(),
+            hidden_rows_hint: sheet.hidden_rows_hint.clone(),
+            hidden_cols_hint: sheet.hidden_cols_hint.clone(),
+            auto_filter_range: sheet.auto_filter_range,
+            auto_filter_xml: sheet.auto_filter_xml.clone(),
+            freeze_rows_hint: sheet.freeze_rows_hint,
+            freeze_cols_hint: sheet.freeze_cols_hint,
+            layout_hidden_cols: layout.hidden_cols.clone(),
+            layout_freeze_rows: layout.freeze_rows,
+            layout_freeze_cols: layout.freeze_cols,
+            layout_col_formats: layout.col_formats.clone(),
+            layout_col_filters: layout.col_filters.clone(),
+            layout_filter_keep_header: layout.filter_keep_header,
             focus: self.focus_cell(),
         })
     }
@@ -891,6 +905,14 @@ impl ViewerApp {
                 sheet.merges = snap.merges;
                 sheet.styles = snap.styles;
                 sheet.col_count = snap.col_count;
+                sheet.row_heights_hint = snap.row_heights_hint;
+                sheet.col_widths_hint = snap.col_widths_hint;
+                sheet.hidden_rows_hint = snap.hidden_rows_hint;
+                sheet.hidden_cols_hint = snap.hidden_cols_hint;
+                sheet.auto_filter_range = snap.auto_filter_range;
+                sheet.auto_filter_xml = snap.auto_filter_xml;
+                sheet.freeze_rows_hint = snap.freeze_rows_hint;
+                sheet.freeze_cols_hint = snap.freeze_cols_hint;
                 sheet.rebuild_merge_map();
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
@@ -898,6 +920,12 @@ impl ViewerApp {
         if let Some(layout) = self.sheet_layouts.get_mut(snap.sheet_idx) {
             layout.col_widths = snap.col_widths;
             layout.row_heights = snap.row_heights;
+            layout.hidden_cols = snap.layout_hidden_cols;
+            layout.freeze_rows = snap.layout_freeze_rows;
+            layout.freeze_cols = snap.layout_freeze_cols;
+            layout.col_formats = snap.layout_col_formats;
+            layout.col_filters = snap.layout_col_filters;
+            layout.filter_keep_header = snap.layout_filter_keep_header;
         }
         self.active_sheet = snap.sheet_idx;
         if let Some(pos) = snap.focus {
@@ -1184,7 +1212,9 @@ impl ViewerApp {
             for &position in insert_positions.iter().rev() {
                 let layout_at = position.min(layout.row_heights.len());
                 layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+                if position < layout.freeze_rows { layout.freeze_rows += 1; }
             }
+            layout.clear_sort_backup();
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1219,7 +1249,9 @@ impl ViewerApp {
                 if row < layout.row_heights.len() {
                     layout.row_heights.remove(row);
                 }
+                if row < layout.freeze_rows { layout.freeze_rows = layout.freeze_rows.saturating_sub(1); }
             }
+            layout.clear_sort_backup();
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1269,8 +1301,18 @@ impl ViewerApp {
                     .into_iter()
                     .map(|col| if col >= position { col.saturating_add(1) } else { col })
                     .collect();
+                let old_formats = std::mem::take(&mut layout.col_formats);
+                layout.col_formats = old_formats.into_iter().map(|(col, value)| {
+                    (if col >= position { col.saturating_add(1) } else { col }, value)
+                }).collect();
+                let old_filters = std::mem::take(&mut layout.col_filters);
+                layout.col_filters = old_filters.into_iter().map(|(col, value)| {
+                    (if col >= position { col.saturating_add(1) } else { col }, value)
+                }).collect();
                 let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
+                if position < layout.freeze_cols { layout.freeze_cols += 1; }
+                layout.clear_sort_backup();
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1316,9 +1358,19 @@ impl ViewerApp {
                         }
                     })
                     .collect();
+                let old_formats = std::mem::take(&mut layout.col_formats);
+                layout.col_formats = old_formats.into_iter().filter_map(|(index, value)| {
+                    if index == col { None } else { Some((if index > col { index - 1 } else { index }, value)) }
+                }).collect();
+                let old_filters = std::mem::take(&mut layout.col_filters);
+                layout.col_filters = old_filters.into_iter().filter_map(|(index, value)| {
+                    if index == col { None } else { Some((if index > col { index - 1 } else { index }, value)) }
+                }).collect();
                 if col < layout.col_widths.len() {
                     layout.col_widths.remove(col);
                 }
+                if col < layout.freeze_cols { layout.freeze_cols = layout.freeze_cols.saturating_sub(1); }
+                layout.clear_sort_backup();
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1348,6 +1400,7 @@ impl ViewerApp {
             layout.original_formulas_backup = Some(sheet.formulas.clone());
             layout.original_row_heights_backup = Some(layout.row_heights.clone());
             layout.original_row_heights_hint_backup = Some(sheet.row_heights_hint.clone());
+            layout.original_hidden_rows_backup = Some(sheet.hidden_rows_hint.clone());
             layout.original_merges_backup = Some(sheet.merges.clone());
         }
         let start = if self.sort_has_header && sheet.rows.len() > 1 { 1 } else { 0 };
@@ -1374,6 +1427,7 @@ impl ViewerApp {
                 layout.original_formulas_backup = None;
                 layout.original_row_heights_backup = None;
                 layout.original_row_heights_hint_backup = None;
+                layout.original_hidden_rows_backup = None;
                 layout.original_merges_backup = None;
             }
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
@@ -1415,6 +1469,9 @@ impl ViewerApp {
             }
             if let Some(heights_hint) = layout.original_row_heights_hint_backup.take() {
                 sheet.row_heights_hint = heights_hint;
+            }
+            if let Some(hidden_rows) = layout.original_hidden_rows_backup.take() {
+                sheet.hidden_rows_hint = hidden_rows;
             }
             if let Some(merges) = layout.original_merges_backup.take() {
                 sheet.merges = merges;
@@ -2584,4 +2641,177 @@ mod multi_selection_app_regression_tests {
         assert!(app.workbook.as_ref().unwrap().sheets[0].hidden_cols_hint.contains(&2));
     }
 
+}
+
+
+#[cfg(test)]
+mod final_runtime_freeze_pane_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        NumFormatMode, SelectionKind, SelectionRange, SheetData, SheetLayoutState,
+        SourceFormat, WorkbookData, WorkbookRiskInfo,
+    };
+
+    #[test]
+    fn row_and_column_insert_delete_keep_runtime_freeze_panes_aligned() {
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(4, Vec::new);
+        sheet.col_count = 4;
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "freeze-pane-edit.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.insert_row(1);
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 3);
+        app.selection_ranges = vec![SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows)];
+        app.delete_row(1);
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
+
+        app.sheet_layouts[0].col_formats.insert(2, NumFormatMode::TwoDecimals);
+        app.sheet_layouts[0].col_filters.insert(2, ["保留值".to_string()].into_iter().collect());
+        app.insert_col(1);
+        assert_eq!(app.sheet_layouts[0].freeze_cols, 3);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&3));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&3));
+        app.selection_ranges = vec![SelectionRange::new(0, 1, 4, 1, SelectionKind::Columns)];
+        app.delete_col(1);
+        assert_eq!(app.sheet_layouts[0].freeze_cols, 2);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&2));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&2));
+    }
+}
+
+
+#[cfg(test)]
+mod final_metadata_undo_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        AutoFilterRange, SheetData, SheetLayoutState, SourceFormat, WorkbookData,
+        WorkbookRiskInfo,
+    };
+
+    #[test]
+    fn restoring_original_sort_order_restores_hidden_row_identity() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![crate::model::CellValue::infer_from_text("C".to_string())],
+            vec![crate::model::CellValue::infer_from_text("A".to_string())],
+            vec![crate::model::CellValue::infer_from_text("B".to_string())],
+        ];
+        sheet.col_count = 1;
+        sheet.hidden_rows_hint.insert(1);
+
+        let mut app = ViewerApp::new(false);
+        app.sort_has_header = false;
+        app.workbook = Some(WorkbookData {
+            file_name: "sort-hidden-row.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.sort_by_column(0, true);
+        assert!(app.workbook.as_ref().unwrap().sheets[0].hidden_rows_hint.contains(&0));
+        app.restore_original_order();
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "C");
+        assert_eq!(sheet.rows[1][0].text, "A");
+        assert!(sheet.hidden_rows_hint.contains(&1));
+        assert!(!sheet.hidden_rows_hint.contains(&0));
+    }
+
+    #[test]
+    fn structural_edits_invalidate_stale_sort_restore_backup() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![crate::model::CellValue::infer_from_text("C".to_string())],
+            vec![crate::model::CellValue::infer_from_text("A".to_string())],
+        ];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.sort_has_header = false;
+        app.workbook = Some(WorkbookData {
+            file_name: "sort-edit-backup.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.sort_by_column(0, true);
+        assert!(app.sheet_layouts[0].original_rows_backup.is_some());
+        app.insert_row(1);
+        assert!(app.sheet_layouts[0].original_rows_backup.is_none());
+        app.restore_original_order();
+        assert_eq!(app.workbook.as_ref().unwrap().sheets[0].rows.len(), 3);
+    }
+
+    #[test]
+    fn undo_restores_filter_hidden_and_freeze_metadata_after_row_insert() {
+        let raw_filter = r#"<autoFilter ref="A1:C3"><filterColumn colId="1"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#;
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(3, || vec![Default::default(); 3]);
+        sheet.col_count = 3;
+        sheet.hidden_rows_hint.insert(2);
+        sheet.row_heights_hint.insert(2, 36.0);
+        sheet.hidden_cols_hint.insert(1);
+        sheet.auto_filter_range = Some(AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 2 });
+        sheet.auto_filter_xml = Some(raw_filter.to_string());
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "metadata-undo.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sheet_layouts[0].col_formats.insert(1, crate::model::NumFormatMode::Percent);
+        app.sheet_layouts[0].col_filters.insert(1, ["A".to_string()].into_iter().collect());
+
+        app.insert_row(1);
+        {
+            let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+            assert_eq!(sheet.freeze_rows_hint, 3);
+            assert_eq!(sheet.auto_filter_range.unwrap().r1, 3);
+            assert!(sheet.hidden_rows_hint.contains(&3));
+            assert_eq!(sheet.row_heights_hint.get(&3), Some(&36.0));
+            assert!(sheet.auto_filter_xml.as_deref().unwrap().contains(r#"ref="A1:C4""#));
+        }
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 3);
+
+        app.perform_undo();
+        {
+            let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+            assert_eq!(sheet.freeze_rows_hint, 2);
+            assert_eq!(sheet.auto_filter_range.unwrap().r1, 2);
+            assert!(sheet.hidden_rows_hint.contains(&2));
+            assert!(!sheet.hidden_rows_hint.contains(&3));
+            assert_eq!(sheet.row_heights_hint.get(&2), Some(&36.0));
+            assert_eq!(sheet.auto_filter_xml.as_deref(), Some(raw_filter));
+        }
+        assert_eq!(app.sheet_layouts[0].freeze_rows, 2);
+        assert!(app.sheet_layouts[0].col_formats.contains_key(&1));
+        assert!(app.sheet_layouts[0].col_filters.contains_key(&1));
+    }
 }

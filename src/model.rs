@@ -410,7 +410,231 @@ fn shift_index_set_on_delete(set: &mut HashSet<usize>, at: usize) {
     }));
 }
 
+fn shift_filter_axis(start: usize, end: usize, at: usize, delta: isize) -> Option<(usize, usize)> {
+    if delta > 0 {
+        let amount = delta as usize;
+        if at <= start {
+            Some((start.saturating_add(amount), end.saturating_add(amount)))
+        } else if at <= end {
+            Some((start, end.saturating_add(amount)))
+        } else {
+            Some((start, end))
+        }
+    } else if delta < 0 {
+        let amount = (-delta) as usize;
+        if at < start {
+            Some((start.saturating_sub(amount), end.saturating_sub(amount)))
+        } else if at <= end {
+            if start == end { None } else { Some((start, end.saturating_sub(amount))) }
+        } else {
+            Some((start, end))
+        }
+    } else {
+        Some((start, end))
+    }
+}
+
+fn map_xml_tag_attribute(
+    xml: &str,
+    tag_name: &str,
+    attribute: &str,
+    mut map_value: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut output = String::with_capacity(xml.len() + 16);
+    let mut cursor = 0;
+    let open = format!("<{tag_name}");
+    let needle = format!("{attribute}=");
+    while let Some(relative) = xml[cursor..].find('<') {
+        let tag_start = cursor + relative;
+        output.push_str(&xml[cursor..tag_start]);
+        if !xml[tag_start..].starts_with(&open) {
+            output.push('<');
+            cursor = tag_start + 1;
+            continue;
+        }
+        let name_end = tag_start + open.len();
+        if xml.as_bytes().get(name_end).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'>' && *b != b'/') {
+            output.push('<');
+            cursor = tag_start + 1;
+            continue;
+        }
+        let Some(relative_end) = xml[tag_start..].find('>') else {
+            output.push_str(&xml[tag_start..]);
+            return output;
+        };
+        let tag_end = tag_start + relative_end + 1;
+        let tag = &xml[tag_start..tag_end];
+        if let Some(attribute_start) = tag.find(&needle) {
+            let value_start = attribute_start + needle.len();
+            if let Some(quote) = tag.as_bytes().get(value_start).copied().filter(|q| *q == b'"' || *q == b'\'') {
+                let content_start = value_start + 1;
+                if let Some(relative_value_end) = tag[content_start..].find(quote as char) {
+                    let content_end = content_start + relative_value_end;
+                    if let Some(new_value) = map_value(&tag[content_start..content_end]) {
+                        output.push_str(&tag[..content_start]);
+                        output.push_str(&new_value);
+                        output.push_str(&tag[content_end..]);
+                    } else {
+                        output.push_str(tag);
+                    }
+                } else {
+                    output.push_str(tag);
+                }
+            } else {
+                output.push_str(tag);
+            }
+        } else {
+            output.push_str(tag);
+        }
+        cursor = tag_end;
+    }
+    output.push_str(&xml[cursor..]);
+    output
+}
+
+fn remove_filter_column(xml: &str, target_col_id: usize) -> String {
+    let mut output = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    while let Some(relative) = xml[cursor..].find("<filterColumn") {
+        let start = cursor + relative;
+        output.push_str(&xml[cursor..start]);
+        let Some(relative_end) = xml[start..].find('>') else {
+            output.push_str(&xml[start..]);
+            return output;
+        };
+        let end = start + relative_end + 1;
+        let tag = &xml[start..end];
+        let col_id = tag.find("colId=").and_then(|pos| {
+            let value_start = pos + "colId=".len();
+            let quote = tag.as_bytes().get(value_start).copied()?;
+            if quote != b'"' && quote != b'\'' { return None; }
+            let content_start = value_start + 1;
+            let value_end = content_start + tag[content_start..].find(quote as char)?;
+            tag[content_start..value_end].parse::<usize>().ok()
+        });
+        if col_id == Some(target_col_id) {
+            if tag.trim_end().ends_with("/>") {
+                cursor = end;
+            } else if let Some(close_relative) = xml[end..].find("</filterColumn>") {
+                cursor = end + close_relative + "</filterColumn>".len();
+            } else {
+                output.push_str(tag);
+                cursor = end;
+            }
+        } else {
+            output.push_str(tag);
+            cursor = end;
+        }
+    }
+    output.push_str(&xml[cursor..]);
+    output
+}
+
+fn remove_sort_state(xml: &str) -> String {
+    let mut output = String::with_capacity(xml.len());
+    let mut cursor = 0;
+    while let Some(relative) = xml[cursor..].find("<sortState") {
+        let start = cursor + relative;
+        output.push_str(&xml[cursor..start]);
+        let Some(relative_end) = xml[start..].find('>') else {
+            output.push_str(&xml[start..]);
+            return output;
+        };
+        let end = start + relative_end + 1;
+        let tag = &xml[start..end];
+        if tag.trim_end().ends_with("/>") {
+            cursor = end;
+        } else if let Some(close_relative) = xml[end..].find("</sortState>") {
+            cursor = end + close_relative + "</sortState>".len();
+        } else {
+            output.push_str(tag);
+            cursor = end;
+        }
+    }
+    output.push_str(&xml[cursor..]);
+    output
+}
+
+fn format_auto_filter_range(range: AutoFilterRange) -> String {
+    format!(
+        "{}{}:{}{}",
+        col_to_excel_name(range.c0),
+        range.r0 + 1,
+        col_to_excel_name(range.c1),
+        range.r1 + 1
+    )
+}
+
 impl SheetData {
+    fn adjust_auto_filter_for_edit(
+        &mut self,
+        row_shift: Option<(usize, isize)>,
+        col_shift: Option<(usize, isize)>,
+    ) {
+        let Some(old_range) = self.auto_filter_range else { return };
+        let mut next = old_range;
+        if let Some((at, delta)) = row_shift {
+            let Some((r0, r1)) = shift_filter_axis(next.r0, next.r1, at, delta) else {
+                self.auto_filter_range = None;
+                self.auto_filter_xml = None;
+                return;
+            };
+            next.r0 = r0;
+            next.r1 = r1;
+        }
+        if let Some((at, delta)) = col_shift {
+            let Some((c0, c1)) = shift_filter_axis(next.c0, next.c1, at, delta) else {
+                self.auto_filter_range = None;
+                self.auto_filter_xml = None;
+                return;
+            };
+            next.c0 = c0;
+            next.c1 = c1;
+        }
+        self.auto_filter_range = Some(next);
+
+        let Some(mut xml) = self.auto_filter_xml.take() else { return };
+        if let Some((at, delta)) = row_shift {
+            for tag in ["sortState", "sortCondition"] {
+                xml = map_xml_tag_attribute(&xml, tag, "ref", |value| {
+                    Some(shift_formula_refs(&format!("={value}"), Some((at, delta)), None).trim_start_matches('=').to_string())
+                });
+            }
+        }
+        if let Some((at, delta)) = col_shift {
+            let deleting_inside_filter = delta < 0 && at >= old_range.c0 && at <= old_range.c1;
+            if deleting_inside_filter {
+                // sortCondition 可能直接引用被删除的列；清除整个排序状态比留下无效引用更安全。
+                xml = remove_sort_state(&xml);
+            } else {
+                for tag in ["sortState", "sortCondition"] {
+                    xml = map_xml_tag_attribute(&xml, tag, "ref", |value| {
+                        Some(shift_formula_refs(&format!("={value}"), None, Some((at, delta))).trim_start_matches('=').to_string())
+                    });
+                }
+            }
+            if deleting_inside_filter {
+                let removed_id = at - old_range.c0;
+                xml = remove_filter_column(&xml, removed_id);
+                xml = map_xml_tag_attribute(&xml, "filterColumn", "colId", |value| {
+                    value.parse::<usize>().ok().map(|id| {
+                        if id > removed_id { (id - 1).to_string() } else { id.to_string() }
+                    })
+                });
+            } else if delta > 0 && at > old_range.c0 && at <= old_range.c1 {
+                let inserted_id = at - old_range.c0;
+                xml = map_xml_tag_attribute(&xml, "filterColumn", "colId", |value| {
+                    value.parse::<usize>().ok().map(|id| {
+                        if id >= inserted_id { (id + delta as usize).to_string() } else { id.to_string() }
+                    })
+                });
+            }
+        }
+        let new_ref = format_auto_filter_range(next);
+        xml = map_xml_tag_attribute(&xml, "autoFilter", "ref", |_| Some(new_ref.clone()));
+        self.auto_filter_xml = Some(xml);
+    }
+
     pub fn rebuild_merge_map(&mut self) {
         self.merge_map.clear();
         for (idx, m) in self.merges.iter().enumerate() {
@@ -448,6 +672,8 @@ impl SheetData {
         let at = at.min(self.rows.len());
         shift_index_map_on_insert(&mut self.row_heights_hint, at);
         shift_index_set_on_insert(&mut self.hidden_rows_hint, at);
+        if at < self.freeze_rows_hint { self.freeze_rows_hint += 1; }
+        self.adjust_auto_filter_for_edit(Some((at, 1)), None);
         self.rows.insert(at, Vec::new());
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
@@ -471,6 +697,8 @@ impl SheetData {
             self.rows.remove(at);
             shift_index_map_on_delete(&mut self.row_heights_hint, at);
             shift_index_set_on_delete(&mut self.hidden_rows_hint, at);
+            if at < self.freeze_rows_hint { self.freeze_rows_hint = self.freeze_rows_hint.saturating_sub(1); }
+            self.adjust_auto_filter_for_edit(Some((at, -1)), None);
         }
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
@@ -499,6 +727,8 @@ impl SheetData {
     pub fn insert_col_at(&mut self, at: usize) {
         shift_index_map_on_insert(&mut self.col_widths_hint, at);
         shift_index_set_on_insert(&mut self.hidden_cols_hint, at);
+        if at < self.freeze_cols_hint { self.freeze_cols_hint += 1; }
+        self.adjust_auto_filter_for_edit(None, Some((at, 1)));
         for row in &mut self.rows {
             if at <= row.len() {
                 row.insert(at, CellValue::default());
@@ -568,6 +798,11 @@ impl SheetData {
                 }
             }
         }
+        let old_hidden_rows = std::mem::take(&mut self.hidden_rows_hint);
+        self.hidden_rows_hint = old_hidden_rows.into_iter().map(|old_row| {
+            row_map.get(old_row).copied().unwrap_or(old_row)
+        }).collect();
+
         let old_heights = std::mem::take(&mut self.row_heights_hint);
         for (old_row, height) in old_heights {
             if let Some(&new_row) = row_map.get(old_row) {
@@ -584,6 +819,8 @@ impl SheetData {
         if at < self.col_count {
             shift_index_map_on_delete(&mut self.col_widths_hint, at);
             shift_index_set_on_delete(&mut self.hidden_cols_hint, at);
+            if at < self.freeze_cols_hint { self.freeze_cols_hint = self.freeze_cols_hint.saturating_sub(1); }
+            self.adjust_auto_filter_for_edit(None, Some((at, -1)));
         }
         for row in &mut self.rows {
             if at < row.len() {
@@ -1006,10 +1243,20 @@ pub struct SheetLayoutState {
     pub original_formulas_backup: Option<HashMap<(usize, usize), String>>,
     pub original_row_heights_backup: Option<Vec<f32>>,
     pub original_row_heights_hint_backup: Option<HashMap<usize, f32>>,
+    pub original_hidden_rows_backup: Option<HashSet<usize>>,
     pub original_merges_backup: Option<Vec<MergeRange>>,
 }
 
 impl SheetLayoutState {
+    pub fn clear_sort_backup(&mut self) {
+        self.original_rows_backup = None;
+        self.original_formulas_backup = None;
+        self.original_row_heights_backup = None;
+        self.original_row_heights_hint_backup = None;
+        self.original_hidden_rows_backup = None;
+        self.original_merges_backup = None;
+    }
+
     pub fn from_sheet(sheet: &SheetData) -> Self {
         let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
         let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
@@ -1046,6 +1293,7 @@ impl SheetLayoutState {
             original_formulas_backup: None,
             original_row_heights_backup: None,
             original_row_heights_hint_backup: None,
+            original_hidden_rows_backup: None,
             original_merges_backup: None,
         }
     }
@@ -1255,6 +1503,20 @@ pub struct SheetSnapshot {
     pub col_count: usize,
     pub col_widths: Vec<f32>,
     pub row_heights: Vec<f32>,
+    pub row_heights_hint: HashMap<usize, f32>,
+    pub col_widths_hint: HashMap<usize, f32>,
+    pub hidden_rows_hint: HashSet<usize>,
+    pub hidden_cols_hint: HashSet<usize>,
+    pub auto_filter_range: Option<AutoFilterRange>,
+    pub auto_filter_xml: Option<String>,
+    pub freeze_rows_hint: usize,
+    pub freeze_cols_hint: usize,
+    pub layout_hidden_cols: HashSet<usize>,
+    pub layout_freeze_rows: usize,
+    pub layout_freeze_cols: usize,
+    pub layout_col_formats: HashMap<usize, NumFormatMode>,
+    pub layout_col_filters: HashMap<usize, HashSet<String>>,
+    pub layout_filter_keep_header: bool,
     pub focus: Option<(usize, usize)>,
 }
 
@@ -1593,5 +1855,99 @@ mod row_column_metadata_shift_tests {
         assert_eq!(sheet.col_widths_hint.get(&3), Some(&123.0));
         assert!(!sheet.hidden_cols_hint.contains(&2));
         assert!(sheet.hidden_cols_hint.contains(&3));
+    }
+}
+
+
+#[cfg(test)]
+mod final_metadata_integrity_tests {
+    use super::{AutoFilterRange, CellValue, SheetData};
+
+    #[test]
+    fn row_sort_moves_hidden_row_and_row_height_metadata() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("a".into())],
+            vec![CellValue::infer_from_text("b".into())],
+            vec![CellValue::infer_from_text("c".into())],
+        ];
+        sheet.hidden_rows_hint.insert(1);
+        sheet.row_heights_hint.insert(1, 37.0);
+        assert!(sheet.reorder_rows(&[0, 2, 1]));
+        assert!(sheet.hidden_rows_hint.contains(&2));
+        assert!(!sheet.hidden_rows_hint.contains(&1));
+        assert_eq!(sheet.row_heights_hint.get(&2), Some(&37.0));
+        assert!(!sheet.row_heights_hint.contains_key(&1));
+    }
+
+    #[test]
+    fn inserting_and_deleting_rows_and_columns_moves_freeze_boundaries() {
+        let mut sheet = SheetData::default();
+        sheet.rows.resize_with(4, Vec::new);
+        sheet.col_count = 4;
+        sheet.freeze_rows_hint = 2;
+        sheet.freeze_cols_hint = 2;
+        sheet.insert_row_at(1);
+        sheet.insert_col_at(1);
+        assert_eq!(sheet.freeze_rows_hint, 3);
+        assert_eq!(sheet.freeze_cols_hint, 3);
+        sheet.delete_row_at(0);
+        sheet.delete_col_at(0);
+        assert_eq!(sheet.freeze_rows_hint, 2);
+        assert_eq!(sheet.freeze_cols_hint, 2);
+    }
+
+    #[test]
+    fn row_and_column_edits_keep_filter_range_and_filter_metadata_aligned() {
+        let mut sheet = SheetData {
+            rows: vec![vec![CellValue::default(); 3]; 3],
+            col_count: 3,
+            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 2 }),
+            auto_filter_xml: Some(
+                r#"<autoFilter ref="A1:C3"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn><filterColumn colId="1"><filters><filter val="B"/></filters></filterColumn><filterColumn colId="2"><filters><filter val="C"/></filters></filterColumn><sortState ref="A2:C3"><sortCondition ref="B2:B3" descending="1"/></sortState></autoFilter>"#.to_string()
+            ),
+            ..Default::default()
+        };
+        sheet.insert_row_at(1);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 2));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:C4""#));
+        assert!(xml.contains(r#"sortState ref="A3:C4""#));
+        assert!(xml.contains(r#"sortCondition ref="B3:B4""#));
+
+        sheet.insert_col_at(1);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 3));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:D4""#));
+        assert!(xml.contains(r#"filterColumn colId="2""#));
+        assert!(xml.contains(r#"filterColumn colId="3""#));
+        assert!(xml.contains(r#"sortState ref="A3:D4""#));
+        assert!(xml.contains(r#"sortCondition ref="C3:C4""#));
+
+        sheet.delete_col_at(2);
+        let range = sheet.auto_filter_range.unwrap();
+        assert_eq!((range.r0, range.c0, range.r1, range.c1), (0, 0, 3, 2));
+        let xml = sheet.auto_filter_xml.as_deref().unwrap();
+        assert!(xml.contains(r#"autoFilter ref="A1:C4""#));
+        assert!(xml.contains(r#"filterColumn colId="0""#));
+        assert!(xml.contains(r#"filterColumn colId="2""#));
+        assert!(!xml.contains(r#"filterColumn colId="3""#));
+        assert!(!xml.contains("sortState"));
+    }
+
+    #[test]
+    fn deleting_the_entire_filter_range_clears_filter_metadata() {
+        let mut sheet = SheetData {
+            rows: vec![vec![CellValue::default(); 1]],
+            col_count: 1,
+            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 0, c1: 0 }),
+            auto_filter_xml: Some(r#"<autoFilter ref="A1"><filterColumn colId="0"/></autoFilter>"#.to_string()),
+            ..Default::default()
+        };
+        sheet.delete_row_at(0);
+        assert!(sheet.auto_filter_range.is_none());
+        assert!(sheet.auto_filter_xml.is_none());
     }
 }
