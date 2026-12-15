@@ -5559,17 +5559,21 @@ mod biff8_style_tests {
 
         let mut font = vec![0; 16];
         font[0..2].copy_from_slice(&220u16.to_le_bytes());
-        font[2..4].copy_from_slice(&2u16.to_le_bytes()); // italic
+        font[2..4].copy_from_slice(&0x000Au16.to_le_bytes()); // italic + strikeout
         font[4..6].copy_from_slice(&2u16.to_le_bytes()); // red font
         font[6..8].copy_from_slice(&700u16.to_le_bytes()); // bold
-        font[14] = 0; // empty font name
-        font[15] = 1; // compressed Unicode string
+        font[14] = 2; // font name character count
+        font[15] = 0; // UTF-16LE
+        font.extend_from_slice(&('宋' as u16).to_le_bytes());
+        font.extend_from_slice(&('体' as u16).to_le_bytes());
         append_record(&mut stream, 0x0031, &font);
 
         let mut xf = vec![0; 20];
         xf[0..2].copy_from_slice(&0u16.to_le_bytes()); // font index
         xf[2..4].copy_from_slice(&14u16.to_le_bytes()); // date format
         xf[6] = 0x1A; // centered, wrapped, vertically centered
+        xf[7] = 45; // text rotation
+        xf[8] = 0x15; // indent 5 + shrink-to-fit
         let border1 = 1u32 | (1 << 8) | (1 << 12) | (3 << 16);
         xf[10..14].copy_from_slice(&border1.to_le_bytes());
         let border2 = 3u32 | (3 << 7) | (1 << 26); // top/bottom red, solid fill
@@ -5724,6 +5728,11 @@ mod biff8_style_tests {
         let style = &parsed.styles[style_idx];
         assert!(style.bold);
         assert!(style.italic);
+        assert!(style.strikeout);
+        assert_eq!(style.font_name.as_deref(), Some("宋体"));
+        assert_eq!(style.text_rotation, Some(45));
+        assert_eq!(style.indent, 5);
+        assert!(style.shrink_to_fit);
         assert_eq!(style.font_size, Some(11.0));
         assert_eq!(style.font_color, Some([255, 0, 0]));
         assert_eq!(style.bg_color, Some([255, 255, 0]));
