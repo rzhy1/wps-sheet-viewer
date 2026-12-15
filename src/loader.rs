@@ -1335,6 +1335,12 @@ fn convert_dims(dims: Vec<Dimensions>) -> Vec<MergeRange> {
 
 /// 清理 Calamine 对 BIFF 中失效外部引用的占位输出，确保写出的公式仍是合法 OOXML 公式。
 /// 例如 #REF!AW19 和 [PtgNameX] 都不是可安全写入的 Excel 公式文本。
+fn is_unsupported_biff_formula(formula: &str) -> bool {
+    let formula = formula.trim().trim_start_matches('=').trim_start();
+    formula.starts_with("Unrecognised formula")
+        || formula.starts_with("Unsupported ptg:")
+}
+
 fn normalize_biff_formula(formula: &str) -> (String, bool) {
     if formula.starts_with("=Unrecognised formula")
         || formula.starts_with("Unrecognised formula")
@@ -1429,6 +1435,7 @@ where
         .map(|meta| (meta.name.clone(), meta.visible))
         .collect();
     let mut unresolved_biff_formula_count = 0usize;
+    let mut unsupported_biff_formula_count = 0usize;
     let defined_names: Vec<DefinedName> = wb
         .defined_names()
         .iter()
@@ -1486,6 +1493,14 @@ where
                 for (c_idx, f_str) in f_row.iter().enumerate() {
                     if !f_str.is_empty() {
                         let raw_formula = format!("={f_str}");
+                        if matches!(source_format, SourceFormat::EtOle2 | SourceFormat::Xls)
+                            && is_unsupported_biff_formula(&raw_formula)
+                        {
+                            // Calamine 无法解码该 BIFF 公式时，保留单元格的缓存结果，
+                            // 不把未知公式伪造成 #REF! 写回并覆盖原有显示值。
+                            unsupported_biff_formula_count += 1;
+                            continue;
+                        }
                         let (formula, unresolved) = if matches!(
                             source_format,
                             SourceFormat::EtOle2 | SourceFormat::Xls
@@ -1558,7 +1573,13 @@ where
         risk_info.has_external_links = true;
         risk_info.has_unsupported_parts = true;
         risk_info.notes.push(format!(
-            "有 {unresolved_biff_formula_count} 个公式包含无法解析的工作表引用或外部名称，已规范为 #REF! 错误值，避免生成 Excel 无法解析的公式记录。"
+            "有 {unresolved_biff_formula_count} 个 BIFF 公式或名称引用无法解析，已按 #REF! 标记；相关引用语义无法保证。"
+        ));
+    }
+    if unsupported_biff_formula_count > 0 {
+        risk_info.has_unsupported_parts = true;
+        risk_info.notes.push(format!(
+            "有 {unsupported_biff_formula_count} 个 BIFF 公式无法解码；已保留原单元格缓存结果并跳过公式重写，避免将未知公式错误替换为 #REF!。这些公式不会随输入变化自动重算。"
         ));
     }
 
@@ -4488,6 +4509,10 @@ mod tests {
             normalize_biff_formula("Unsupported ptg: 1e"),
             ("=#REF!".to_string(), true)
         );
+        assert!(is_unsupported_biff_formula("=Unrecognised formula: token 0x1e"));
+        assert!(is_unsupported_biff_formula("Unsupported ptg: 1e"));
+        assert!(!is_unsupported_biff_formula("=SUM(A1:A3)"));
+        assert!(!is_unsupported_biff_formula("=#REF!"));
     }
 
     fn temp_test_path(name: &str) -> PathBuf {
