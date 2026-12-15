@@ -1223,10 +1223,20 @@ pub struct SheetLayoutState {
     pub original_formulas_backup: Option<HashMap<(usize, usize), String>>,
     pub original_row_heights_backup: Option<Vec<f32>>,
     pub original_row_heights_hint_backup: Option<HashMap<usize, f32>>,
+    pub original_hidden_rows_backup: Option<HashSet<usize>>,
     pub original_merges_backup: Option<Vec<MergeRange>>,
 }
 
 impl SheetLayoutState {
+    pub fn clear_sort_backup(&mut self) {
+        self.original_rows_backup = None;
+        self.original_formulas_backup = None;
+        self.original_row_heights_backup = None;
+        self.original_row_heights_hint_backup = None;
+        self.original_hidden_rows_backup = None;
+        self.original_merges_backup = None;
+    }
+
     pub fn from_sheet(sheet: &SheetData) -> Self {
         let cols = sheet.col_count.max(MIN_DISPLAY_COLS);
         let rows = sheet.rows.len().max(MIN_DISPLAY_ROWS);
@@ -1263,6 +1273,7 @@ impl SheetLayoutState {
             original_formulas_backup: None,
             original_row_heights_backup: None,
             original_row_heights_hint_backup: None,
+            original_hidden_rows_backup: None,
             original_merges_backup: None,
         }
     }
