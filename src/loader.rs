@@ -5789,6 +5789,19 @@ mod biff8_style_tests {
     }
 
 
+    fn biff_test_temp_path(name: &str) -> PathBuf {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "wps_biff_builtin_{}_{}_{}",
+            std::process::id(),
+            ts,
+            name
+        ))
+    }
+
     fn append_builtin_name_record(stream: &mut Vec<u8>, code: u8, local_sheet: u16, hidden: bool) {
         let mut payload = vec![0u8; 15];
         let flags = 0x0020u16 | if hidden { 0x0001 } else { 0 };
@@ -5884,8 +5897,8 @@ mod biff8_style_tests {
 
     #[test]
     fn biff8_print_area_titles_filter_hidden_and_sheet_scopes_survive_xlsx_roundtrip() {
-        let path = temp_test_path("builtin_names_multi_sheet.et");
-        let output = temp_test_path("builtin_names_multi_sheet_roundtrip.xlsx");
+        let path = biff_test_temp_path("builtin_names_multi_sheet.et");
+        let output = biff_test_temp_path("builtin_names_multi_sheet_roundtrip.xlsx");
         let _ = std::fs::remove_file(&path);
         let stream = synthetic_biff8_stream_with_builtin_names();
         {
