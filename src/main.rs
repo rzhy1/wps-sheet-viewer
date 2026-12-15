@@ -890,6 +890,9 @@ impl ViewerApp {
             layout_hidden_cols: layout.hidden_cols.clone(),
             layout_freeze_rows: layout.freeze_rows,
             layout_freeze_cols: layout.freeze_cols,
+            layout_col_formats: layout.col_formats.clone(),
+            layout_col_filters: layout.col_filters.clone(),
+            layout_filter_keep_header: layout.filter_keep_header,
             focus: self.focus_cell(),
         })
     }
@@ -920,6 +923,9 @@ impl ViewerApp {
             layout.hidden_cols = snap.layout_hidden_cols;
             layout.freeze_rows = snap.layout_freeze_rows;
             layout.freeze_cols = snap.layout_freeze_cols;
+            layout.col_formats = snap.layout_col_formats;
+            layout.col_filters = snap.layout_col_filters;
+            layout.filter_keep_header = snap.layout_filter_keep_header;
         }
         self.active_sheet = snap.sheet_idx;
         if let Some(pos) = snap.focus {
@@ -1293,6 +1299,14 @@ impl ViewerApp {
                     .into_iter()
                     .map(|col| if col >= position { col.saturating_add(1) } else { col })
                     .collect();
+                let old_formats = std::mem::take(&mut layout.col_formats);
+                layout.col_formats = old_formats.into_iter().map(|(col, value)| {
+                    (if col >= position { col.saturating_add(1) } else { col }, value)
+                }).collect();
+                let old_filters = std::mem::take(&mut layout.col_filters);
+                layout.col_filters = old_filters.into_iter().map(|(col, value)| {
+                    (if col >= position { col.saturating_add(1) } else { col }, value)
+                }).collect();
                 let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
                 if position < layout.freeze_cols { layout.freeze_cols += 1; }
@@ -1341,6 +1355,14 @@ impl ViewerApp {
                         }
                     })
                     .collect();
+                let old_formats = std::mem::take(&mut layout.col_formats);
+                layout.col_formats = old_formats.into_iter().filter_map(|(index, value)| {
+                    if index == col { None } else { Some((if index > col { index - 1 } else { index }, value)) }
+                }).collect();
+                let old_filters = std::mem::take(&mut layout.col_filters);
+                layout.col_filters = old_filters.into_iter().filter_map(|(index, value)| {
+                    if index == col { None } else { Some((if index > col { index - 1 } else { index }, value)) }
+                }).collect();
                 if col < layout.col_widths.len() {
                     layout.col_widths.remove(col);
                 }
