@@ -254,8 +254,18 @@ pub struct CellStyle {
     pub italic: bool,
     /// 字体下划线；读取 OOXML/BIFF 并在界面和 XLSX 导出中保留。
     pub underline: bool,
+    /// 字体删除线。
+    pub strikeout: bool,
+    /// 原始字体名称；界面可能使用回退字体，但另存时保留字体族。
+    pub font_name: Option<String>,
     pub font_size: Option<f32>,
     pub font_color: Option<[u8; 3]>,
+    /// OOXML/BIFF 文本旋转角度（原始格式值）。
+    pub text_rotation: Option<u16>,
+    /// 文本缩进级别。
+    pub indent: u8,
+    /// 缩小字体以适应单元格。
+    pub shrink_to_fit: bool,
     pub bg_color: Option<[u8; 3]>,
     pub border_top: BorderEdge,
     pub border_bottom: BorderEdge,
