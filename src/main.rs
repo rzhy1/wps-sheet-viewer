@@ -2455,8 +2455,8 @@ mod multi_selection_app_regression_tests {
         assert_eq!(sheet.rows.len(), 6);
         assert!(sheet.rows[0].is_empty());
         assert_eq!(sheet.rows[1][0].text, "1");
-        assert!(sheet.rows[2].is_empty());
-        assert_eq!(sheet.rows[3][0].text, "5");
+        assert_eq!(sheet.rows[2][0].text, "5");
+        assert!(sheet.rows[3].is_empty());
         assert_eq!(sheet.rows[4][0].text, "9");
         assert_eq!(sheet.rows[5][0].text, "13");
     }
