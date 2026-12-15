@@ -1219,8 +1219,8 @@ impl ViewerApp {
             for &row in rows.iter().rev() {
                 if row < layout.row_heights.len() {
                     layout.row_heights.remove(row);
-                    if row < layout.freeze_rows { layout.freeze_rows = layout.freeze_rows.saturating_sub(1); }
                 }
+                if row < layout.freeze_rows { layout.freeze_rows = layout.freeze_rows.saturating_sub(1); }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
