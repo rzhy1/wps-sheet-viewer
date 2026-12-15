@@ -1465,6 +1465,20 @@ mod selection_range_tests {
     }
 
     #[test]
+    fn ctrl_toggle_one_row_splits_a_multirow_selection_without_losing_row_kind() {
+        let mut ranges = vec![SelectionRange::new(2, 0, 4, 9, SelectionKind::Rows)];
+        let row = SelectionRange::new(3, 0, 3, 9, SelectionKind::Rows);
+        toggle_axis_selection_range(&mut ranges, row);
+        assert_eq!(ranges.iter().map(|r| r.area()).sum::<usize>(), 20);
+        assert!(ranges.iter().all(|r| r.kind == SelectionKind::Rows));
+        assert!(!ranges.iter().any(|r| r.contains(3, 5)));
+
+        toggle_axis_selection_range(&mut ranges, row);
+        assert_eq!(ranges.iter().map(|r| r.area()).sum::<usize>(), 30);
+        assert!(ranges.iter().all(|r| r.kind == SelectionKind::Rows));
+    }
+
+    #[test]
     fn toggling_same_column_twice_restores_it() {
         let column = SelectionRange::new(0, 7, 9, 7, SelectionKind::Columns);
         let mut ranges = Vec::new();
