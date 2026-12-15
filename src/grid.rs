@@ -59,6 +59,10 @@ fn toggle_active_selection(
     range: SelectionRange,
 ) {
     toggle_selection_range(ranges, range);
+    if let Some(index) = ranges.iter().position(|item| item.contains(range.r0, range.c0)) {
+        let active = ranges.remove(index);
+        ranges.push(active);
+    }
     if let Some(active) = ranges.last().copied() {
         *anchor = Some((active.r0, active.c0));
         *focus = Some((active.r1, active.c1));
@@ -378,7 +382,8 @@ pub fn draw_spreadsheet_grid(
             show_formulas,
             &query_lower,
             active_find_cell,
-            sel_bounds,
+            selection_ranges,
+            active_selection,
             zoom,
             has_bold_font,
         );
