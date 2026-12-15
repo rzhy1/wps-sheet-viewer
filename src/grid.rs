@@ -1050,6 +1050,19 @@ fn draw_col_headers(
     if hdr_resp.secondary_clicked() {
         if let Some(pos) = hdr_resp.interact_pointer_pos() {
             *ctx_col = hit_col_body(pos.x);
+            if let Some(c) = *ctx_col {
+                // 右键未选中的列时切换到该列；右键已选中列时保留多区域选区。
+                if !selection_ranges.iter().any(|range| {
+                    range.kind == SelectionKind::Columns && c >= range.c0 && c <= range.c1
+                }) {
+                    replace_selection(
+                        selection_ranges, sel_anchor, sel_focus,
+                        SelectionRange::new(
+                            0, c, display_rows.saturating_sub(1), c, SelectionKind::Columns,
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -1365,7 +1378,7 @@ fn draw_row_headers(
                 };
                 *ctx_row = Some(real_r);
                 // 右键未选中的行时切换到该行；右键已选中行时保留整个多区域选区。
-                if !selection_ranges.iter().any(|range| real_r >= range.r0 && real_r <= range.r1 && range.c0 == 0 && range.c1 >= display_cols.saturating_sub(1)) {
+                if !selection_ranges.iter().any(|range| range.kind == SelectionKind::Rows && real_r >= range.r0 && real_r <= range.r1) {
                     replace_selection(
                         selection_ranges, sel_anchor, sel_focus,
                         SelectionRange::new(real_r, 0, real_r, display_cols.saturating_sub(1), SelectionKind::Rows),
