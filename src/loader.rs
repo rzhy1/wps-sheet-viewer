@@ -6199,10 +6199,12 @@ mod biff8_style_tests {
                 let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
                 let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
                 (
-                    sheet.name.clone(), sheet.hidden, sheet.rows.len(), sheet.col_count,
-                    nonempty, sheet.formulas.len(), merges, filter, hidden_rows, hidden_cols,
-                    sheet.freeze_rows_hint, sheet.freeze_cols_hint,
-                    row_heights, col_widths,
+                    sheet.name.clone(),
+                    sheet.hidden,
+                    (sheet.rows.len(), sheet.col_count, nonempty, sheet.formulas.len()),
+                    (merges, filter, sheet.auto_filter_xml.clone()),
+                    (hidden_rows, hidden_cols),
+                    (sheet.freeze_rows_hint, sheet.freeze_cols_hint, row_heights, col_widths),
                 )
             }).collect::<Vec<_>>()
         };
