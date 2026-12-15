@@ -5832,7 +5832,7 @@ mod biff8_style_tests {
         append_builtin_name_record(&mut inserted, 0x07, 1, true);  // Print_Titles, hidden, sheet S
         append_builtin_name_record(&mut inserted, 0x06, 2, true);  // Print_Area, hidden, sheet T
 
-        let second_sheet_offset = old_sheet_offset + inserted.len() + 10 + original_sheet_len;
+        let second_sheet_offset = old_sheet_offset + inserted.len() + 14 + original_sheet_len;
         let mut second_boundsheet = Vec::new();
         second_boundsheet.extend_from_slice(&(second_sheet_offset as u32).to_le_bytes());
         second_boundsheet.extend_from_slice(&[0, 0, 1, 1]); // visible worksheet named T
