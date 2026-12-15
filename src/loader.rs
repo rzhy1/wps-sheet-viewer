@@ -177,7 +177,7 @@ fn biff_defined_name_formula(
         if row as usize >= 65_536 || col >= 256 {
             return None;
         }
-        Some(format!("\u0024\u007b\u007d\u0024\u007b\u007d", col_to_excel_name(col), row as usize + 1))
+        Some(format!("${}${}", col_to_excel_name(col), row as usize + 1))
     };
     let sheet_prefix = |sheet_index: usize| -> Option<String> {
         let name = &sheet_offsets.get(sheet_index)?.0;
