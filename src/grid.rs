@@ -32,7 +32,11 @@ fn append_selection(
     focus: &mut Option<(usize, usize)>,
     range: SelectionRange,
 ) {
-    ranges.push(range);
+    add_selection_range(ranges, range);
+    if let Some(index) = ranges.iter().position(|item| item.contains(range.r0, range.c0)) {
+        let active = ranges.remove(index);
+        ranges.push(active);
+    }
     *anchor = Some((range.r0, range.c0));
     *focus = Some((range.r1, range.c1));
 }
@@ -251,12 +255,6 @@ pub fn draw_spreadsheet_grid(
     let mut unfrozen_ox = body_rect.left();
     let mut unfrozen_oy = body_rect.top();
     let pending_scroll = pending_scroll_to.take();
-    let sel_bounds = selection_ranges.last().map(|range| range.bounds()).or_else(|| {
-        sel_anchor.map(|(r0, c0)| {
-            let (r1, c1) = sel_focus.unwrap_or((r0, c0));
-            (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))
-        })
-    });
     let active_selection = selection_ranges.last().copied();
     let query_lower = search_query.trim().to_lowercase();
     let _ = filter_only_matching;
@@ -484,7 +482,6 @@ pub fn draw_spreadsheet_grid(
         None
     };
 
-    let shift_down = ui.input(|i| i.modifiers.shift);
     let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     let double_clicked = body_resp.double_clicked()
         || frozen_top_resp.as_ref().is_some_and(|r| r.double_clicked())
@@ -1038,10 +1035,10 @@ fn draw_col_headers(
                         let range = SelectionRange::new(
                             0, anchor_col, display_rows.saturating_sub(1), c, SelectionKind::Columns,
                         );
-                        if let Some(active) = selection_ranges.last_mut() { *active = range; }
-                        else { selection_ranges.push(range); }
-                        *sel_anchor = Some((0, anchor_col));
-                        *sel_focus = Some((display_rows.saturating_sub(1), c));
+                        update_active_selection_range(
+                            selection_ranges, sel_anchor, sel_focus, range,
+                            (0, anchor_col), (display_rows.saturating_sub(1), c),
+                        );
                     } else {
                         replace_selection(selection_ranges, sel_anchor, sel_focus, target);
                     }
