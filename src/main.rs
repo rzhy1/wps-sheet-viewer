@@ -2418,6 +2418,41 @@ mod multi_selection_app_regression_tests {
     }
 
     #[test]
+    fn deleting_multiple_selected_rows_removes_each_row_once() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
+            SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows),
+        ];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 3));
+
+        app.delete_row(0);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows.is_empty());
+        assert_eq!(app.selection_bounds(), Some((0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn deleting_multiple_selected_columns_keeps_unselected_columns_in_order() {
+        let mut app = app_with_values();
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 1, 1, 1, SelectionKind::Columns),
+            SelectionRange::new(0, 3, 1, 3, SelectionKind::Columns),
+        ];
+        app.sel_anchor = Some((0, 1));
+        app.sel_focus = Some((1, 3));
+
+        app.delete_col(1);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.col_count, 2);
+        assert_eq!(sheet.rows[0].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(), vec!["1", "3"]);
+        assert_eq!(sheet.rows[1].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(), vec!["5", "7"]);
+    }
+
+    #[test]
     fn clear_and_statistics_cover_all_disjoint_ranges_without_touching_gaps() {
         let mut app = app_with_values();
         let stats = app.compute_selection_stats().expect("two selected values");
