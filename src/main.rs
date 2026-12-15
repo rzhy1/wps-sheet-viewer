@@ -879,6 +879,17 @@ impl ViewerApp {
             col_count: sheet.col_count,
             col_widths: layout.col_widths.clone(),
             row_heights: layout.row_heights.clone(),
+            row_heights_hint: sheet.row_heights_hint.clone(),
+            col_widths_hint: sheet.col_widths_hint.clone(),
+            hidden_rows_hint: sheet.hidden_rows_hint.clone(),
+            hidden_cols_hint: sheet.hidden_cols_hint.clone(),
+            auto_filter_range: sheet.auto_filter_range,
+            auto_filter_xml: sheet.auto_filter_xml.clone(),
+            freeze_rows_hint: sheet.freeze_rows_hint,
+            freeze_cols_hint: sheet.freeze_cols_hint,
+            layout_hidden_cols: layout.hidden_cols.clone(),
+            layout_freeze_rows: layout.freeze_rows,
+            layout_freeze_cols: layout.freeze_cols,
             focus: self.focus_cell(),
         })
     }
@@ -891,6 +902,14 @@ impl ViewerApp {
                 sheet.merges = snap.merges;
                 sheet.styles = snap.styles;
                 sheet.col_count = snap.col_count;
+                sheet.row_heights_hint = snap.row_heights_hint;
+                sheet.col_widths_hint = snap.col_widths_hint;
+                sheet.hidden_rows_hint = snap.hidden_rows_hint;
+                sheet.hidden_cols_hint = snap.hidden_cols_hint;
+                sheet.auto_filter_range = snap.auto_filter_range;
+                sheet.auto_filter_xml = snap.auto_filter_xml;
+                sheet.freeze_rows_hint = snap.freeze_rows_hint;
+                sheet.freeze_cols_hint = snap.freeze_cols_hint;
                 sheet.rebuild_merge_map();
                 recalculate_workbook_with_graph(wb, &mut self.formula_graph);
             }
@@ -898,6 +917,9 @@ impl ViewerApp {
         if let Some(layout) = self.sheet_layouts.get_mut(snap.sheet_idx) {
             layout.col_widths = snap.col_widths;
             layout.row_heights = snap.row_heights;
+            layout.hidden_cols = snap.layout_hidden_cols;
+            layout.freeze_rows = snap.layout_freeze_rows;
+            layout.freeze_cols = snap.layout_freeze_cols;
         }
         self.active_sheet = snap.sheet_idx;
         if let Some(pos) = snap.focus {
