@@ -779,6 +779,7 @@ pub fn draw_spreadsheet_grid(
         );
         *dragging_selection = false;
         *dragging_row_selection = false;
+        *dragging_col_selection = false;
     }
 
     (cmd, edit_action)
@@ -823,7 +824,7 @@ fn draw_col_headers(
                     egui::pos2(x0, col_header_rect.top()),
                     egui::pos2(x1, col_header_rect.bottom()),
                 );
-                let is_sel = selection_ranges.iter().any(|range| c >= range.c0 && c <= range.c1);
+                let is_sel = selection_ranges.iter().any(|range| range.kind != SelectionKind::Rows && c >= range.c0 && c <= range.c1);
                 if is_sel {
                     cp.rect_filled(rect, egui::CornerRadius::ZERO, WPS_GREEN_SOFT);
                 }
@@ -1151,7 +1152,7 @@ fn draw_row_headers(
                     egui::pos2(row_header_rect.left(), y0),
                     egui::pos2(row_header_rect.right(), y1),
                 );
-                let is_sel = selection_ranges.iter().any(|range| real_r >= range.r0 && real_r <= range.r1);
+                let is_sel = selection_ranges.iter().any(|range| range.kind != SelectionKind::Columns && real_r >= range.r0 && real_r <= range.r1);
                 if is_sel {
                     cp.rect_filled(rect, egui::CornerRadius::ZERO, WPS_GREEN_SOFT);
                 }
