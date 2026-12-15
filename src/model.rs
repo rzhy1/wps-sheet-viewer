@@ -1478,6 +1478,9 @@ pub struct SheetSnapshot {
     pub layout_hidden_cols: HashSet<usize>,
     pub layout_freeze_rows: usize,
     pub layout_freeze_cols: usize,
+    pub layout_col_formats: HashMap<usize, NumFormatMode>,
+    pub layout_col_filters: HashMap<usize, HashSet<String>>,
+    pub layout_filter_keep_header: bool,
     pub focus: Option<(usize, usize)>,
 }
 
