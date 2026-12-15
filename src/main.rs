@@ -2280,3 +2280,87 @@ mod selection_number_format_regression_tests {
         assert!(sheet.rows.iter().flatten().all(|cell| sheet.style_of(cell.style_idx).num_fmt.is_none()));
     }
 }
+
+
+#[cfg(test)]
+mod multi_selection_app_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{
+        CellValue, SelectionKind, SelectionRange, SheetData, SheetLayoutState,
+        SourceFormat, WorkbookData, WorkbookRiskInfo,
+    };
+
+    fn app_with_values() -> ViewerApp {
+        let mut sheet = SheetData::default();
+        sheet.name = "多区域选区测试".to_string();
+        sheet.col_count = 4;
+        sheet.rows = vec![
+            vec![
+                CellValue::infer_from_text("1".into()),
+                CellValue::infer_from_text("2".into()),
+                CellValue::infer_from_text("3".into()),
+                CellValue::infer_from_text("4".into()),
+            ],
+            vec![
+                CellValue::infer_from_text("5".into()),
+                CellValue::infer_from_text("6".into()),
+                CellValue::infer_from_text("7".into()),
+                CellValue::infer_from_text("8".into()),
+            ],
+        ];
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "multi-selection-test.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.selection_ranges = vec![
+            SelectionRange::new(0, 0, 0, 0, SelectionKind::Cells),
+            SelectionRange::new(1, 2, 1, 3, SelectionKind::Cells),
+        ];
+        app.sel_anchor = Some((1, 2));
+        app.sel_focus = Some((1, 3));
+        app
+    }
+
+    #[test]
+    fn format_applies_to_all_disjoint_ranges_and_undo_restores_them() {
+        let mut app = app_with_values();
+        app.apply_selection_colors(Some([10, 20, 30]), None);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        for (r, c) in [(0, 0), (1, 2), (1, 3)] {
+            assert_eq!(sheet.style_of(sheet.rows[r][c].style_idx).font_color, Some([10, 20, 30]));
+        }
+        for (r, c) in [(0, 1), (0, 2), (1, 0), (1, 1)] {
+            assert_eq!(sheet.rows[r][c].style_idx, 0);
+        }
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows.iter().flatten().all(|cell| cell.style_idx == 0));
+    }
+
+    #[test]
+    fn clear_and_statistics_cover_all_disjoint_ranges_without_touching_gaps() {
+        let mut app = app_with_values();
+        let stats = app.compute_selection_stats().expect("two selected values");
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.numeric_count, 3);
+        assert_eq!(stats.sum, 16.0);
+        assert!((stats.avg - (16.0 / 3.0)).abs() < 1e-9);
+
+        app.clear_selection_content();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(sheet.rows[0][0].text.is_empty());
+        assert!(sheet.rows[1][2].text.is_empty());
+        assert!(sheet.rows[1][3].text.is_empty());
+        assert_eq!(sheet.rows[0][1].text, "2");
+        assert_eq!(sheet.rows[0][2].text, "3");
+        assert_eq!(sheet.rows[1][0].text, "5");
+    }
+}
