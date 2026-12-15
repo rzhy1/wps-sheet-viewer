@@ -1214,6 +1214,7 @@ impl ViewerApp {
                 layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
                 if position < layout.freeze_rows { layout.freeze_rows += 1; }
             }
+            layout.clear_sort_backup();
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1250,6 +1251,7 @@ impl ViewerApp {
                 }
                 if row < layout.freeze_rows { layout.freeze_rows = layout.freeze_rows.saturating_sub(1); }
             }
+            layout.clear_sort_backup();
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
             self.push_undo(UndoAction::SheetState { before, after });
@@ -1310,6 +1312,7 @@ impl ViewerApp {
                 let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
                 if position < layout.freeze_cols { layout.freeze_cols += 1; }
+                layout.clear_sort_backup();
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1367,6 +1370,7 @@ impl ViewerApp {
                     layout.col_widths.remove(col);
                 }
                 if col < layout.freeze_cols { layout.freeze_cols = layout.freeze_cols.saturating_sub(1); }
+                layout.clear_sort_backup();
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1396,6 +1400,7 @@ impl ViewerApp {
             layout.original_formulas_backup = Some(sheet.formulas.clone());
             layout.original_row_heights_backup = Some(layout.row_heights.clone());
             layout.original_row_heights_hint_backup = Some(sheet.row_heights_hint.clone());
+            layout.original_hidden_rows_backup = Some(sheet.hidden_rows_hint.clone());
             layout.original_merges_backup = Some(sheet.merges.clone());
         }
         let start = if self.sort_has_header && sheet.rows.len() > 1 { 1 } else { 0 };
@@ -1422,6 +1427,7 @@ impl ViewerApp {
                 layout.original_formulas_backup = None;
                 layout.original_row_heights_backup = None;
                 layout.original_row_heights_hint_backup = None;
+                layout.original_hidden_rows_backup = None;
                 layout.original_merges_backup = None;
             }
             self.status_toast = Some("排序已取消：排序区域包含跨多行合并单元格，当前无法安全重排".to_string());
@@ -1463,6 +1469,9 @@ impl ViewerApp {
             }
             if let Some(heights_hint) = layout.original_row_heights_hint_backup.take() {
                 sheet.row_heights_hint = heights_hint;
+            }
+            if let Some(hidden_rows) = layout.original_hidden_rows_backup.take() {
+                sheet.hidden_rows_hint = hidden_rows;
             }
             if let Some(merges) = layout.original_merges_backup.take() {
                 sheet.merges = merges;
