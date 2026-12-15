@@ -654,6 +654,13 @@ impl ViewerApp {
         if ranges.is_empty() {
             return;
         }
+        let selected_area = ranges.iter().fold(0usize, |total, range| {
+            total.saturating_add(range.area())
+        });
+        if selected_area > 1_000_000 {
+            self.status_toast = Some("当前多区域选区超过 100 万个单元格，已取消复制".to_string());
+            return;
+        }
         let Some(wb) = &self.workbook else { return };
         let Some(sheet) = wb.sheets.get(self.active_sheet) else { return };
 
