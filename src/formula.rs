@@ -356,8 +356,9 @@ impl<'a> Evaluator<'a> {
                     Ok(v)
                 }
                 EvalOutcome::Unsupported => {
-                    let fallback = self.raw_cell_to_fval(sheet_idx, r, c);
-                    self.cache.insert(key, Ok(fallback.clone()));
+                    // 不可解码公式必须保留 Calamine 提供的原始缓存单元格，
+                    // 尤其是错误类型和日期序列；不能把缓存值重新格式化后覆盖原值。
+                    self.cache.insert(key, Err(()));
                     Err(())
                 }
             }
@@ -377,7 +378,21 @@ impl<'a> Evaluator<'a> {
                 Err(_) => FVal::Text(cell.text.clone()),
             },
             CellKind::Bool => FVal::Bool(cell.text.eq_ignore_ascii_case("true")),
-            CellKind::Error => FVal::Err("#VALUE!"),
+            CellKind::Error => FVal::Err(match cell.text.as_str() {
+                "#NULL!" => "#NULL!",
+                "#DIV/0!" => "#DIV/0!",
+                "#VALUE!" => "#VALUE!",
+                "#REF!" => "#REF!",
+                "#NAME?" => "#NAME?",
+                "#NUM!" => "#NUM!",
+                "#N/A" => "#N/A",
+                "#SPILL!" => "#SPILL!",
+                "#CALC!" => "#CALC!",
+                "#FIELD!" => "#FIELD!",
+                "#BLOCKED!" => "#BLOCKED!",
+                "#GETTING_DATA" => "#GETTING_DATA",
+                _ => "#VALUE!",
+            }),
             CellKind::Text | CellKind::Date => {
                 if cell.text.is_empty() {
                     FVal::Empty
@@ -1162,6 +1177,26 @@ mod ref_error_tests {
         recalculate_workbook(&mut workbook);
 
         assert_eq!(workbook.sheets[first].rows[0][0].text, "10");
+    }
+
+    #[test]
+    fn unsupported_formula_preserves_cached_error_and_error_code_propagates() {
+        let mut workbook = WorkbookData::default();
+        let sheet_idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[sheet_idx];
+            set_value(sheet, 0, 0, "#N/A");
+            sheet.rows[0][0].kind = CellKind::Error;
+            set_formula(sheet, 0, 0, "UNKNOWN_FUNCTION(1)");
+            set_formula(sheet, 0, 1, "A1");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[sheet_idx];
+        assert_eq!(sheet.rows[0][0].text, "#N/A");
+        assert_eq!(sheet.rows[0][0].kind, CellKind::Error);
+        assert_eq!(sheet.rows[0][1].text, "#N/A");
+        assert_eq!(sheet.rows[0][1].kind, CellKind::Error);
     }
 
     #[test]
