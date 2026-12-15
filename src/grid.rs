@@ -458,45 +458,50 @@ pub fn draw_spreadsheet_grid(
     };
 
     let shift_down = ui.input(|i| i.modifiers.shift);
+    let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     let double_clicked = body_resp.double_clicked()
         || frozen_top_resp.as_ref().is_some_and(|r| r.double_clicked())
-        || frozen_left_resp
-            .as_ref()
-            .is_some_and(|r| r.double_clicked());
+        || frozen_left_resp.as_ref().is_some_and(|r| r.double_clicked());
+
+    let drag_started = body_resp.drag_started_by(egui::PointerButton::Primary)
+        || frozen_top_resp.as_ref().is_some_and(|r| r.drag_started_by(egui::PointerButton::Primary))
+        || frozen_left_resp.as_ref().is_some_and(|r| r.drag_started_by(egui::PointerButton::Primary));
+    let clicked = body_resp.clicked_by(egui::PointerButton::Primary)
+        || frozen_top_resp.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+        || frozen_left_resp.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
 
     if double_clicked {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             if let Some((r, c)) = hit_test_cell(pos) {
-                *sel_anchor = Some((r, c));
-                *sel_focus = Some((r, c));
+                replace_selection(
+                    selection_ranges, sel_anchor, sel_focus,
+                    SelectionRange::new(r, c, r, c, SelectionKind::Cells),
+                );
                 cmd = Some(GridCommand::EditCell(r, c));
             }
         }
-    } else {
-        let started = body_resp.drag_started_by(egui::PointerButton::Primary)
-            || body_resp.clicked_by(egui::PointerButton::Primary)
-            || frozen_top_resp.as_ref().is_some_and(|r| {
-                r.drag_started_by(egui::PointerButton::Primary)
-                    || r.clicked_by(egui::PointerButton::Primary)
-            })
-            || frozen_left_resp.as_ref().is_some_and(|r| {
-                r.drag_started_by(egui::PointerButton::Primary)
-                    || r.clicked_by(egui::PointerButton::Primary)
-            });
-
-        if started {
-            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if let Some((r, c)) = hit_test_cell(pos) {
-                    if editing_cell.is_some() && editing_cell != Some((r, c)) {
-                        edit_action = Some(true);
-                    }
-                    if shift_down && sel_anchor.is_some() {
-                        *sel_focus = Some((r, c));
+    } else if drag_started || clicked {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            if let Some((r, c)) = hit_test_cell(pos) {
+                if editing_cell.is_some() && editing_cell != Some((r, c)) {
+                    edit_action = Some(true);
+                }
+                let target = SelectionRange::new(r, c, r, c, SelectionKind::Cells);
+                if drag_started {
+                    if ctrl_down {
+                        append_selection(selection_ranges, sel_anchor, sel_focus, target);
+                    } else if shift_down && sel_anchor.is_some() {
+                        extend_active_selection(selection_ranges, sel_anchor, sel_focus, r, c, SelectionKind::Cells);
                     } else {
-                        *sel_anchor = Some((r, c));
-                        *sel_focus = Some((r, c));
-                        *dragging_selection = true;
+                        replace_selection(selection_ranges, sel_anchor, sel_focus, target);
                     }
+                    *dragging_selection = true;
+                } else if ctrl_down {
+                    toggle_active_selection(selection_ranges, sel_anchor, sel_focus, target);
+                } else if shift_down && sel_anchor.is_some() {
+                    extend_active_selection(selection_ranges, sel_anchor, sel_focus, r, c, SelectionKind::Cells);
+                } else {
+                    replace_selection(selection_ranges, sel_anchor, sel_focus, target);
                 }
             }
         }
@@ -506,7 +511,9 @@ pub fn draw_spreadsheet_grid(
         if ui.input(|i| i.pointer.primary_down()) {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
                 if let Some((r, c)) = hit_test_cell(pos) {
-                    *sel_focus = Some((r, c));
+                    extend_active_selection(
+                        selection_ranges, sel_anchor, sel_focus, r, c, SelectionKind::Cells,
+                    );
                 }
             }
         } else {
@@ -527,8 +534,10 @@ pub fn draw_spreadsheet_grid(
                 *ctx_cell = Some((r, c));
                 let in_sel = selection_ranges.iter().any(|range| range.contains(r, c));
                 if !in_sel {
-                    *sel_anchor = Some((r, c));
-                    *sel_focus = Some((r, c));
+                    replace_selection(
+                        selection_ranges, sel_anchor, sel_focus,
+                        SelectionRange::new(r, c, r, c, SelectionKind::Cells),
+                    );
                 }
             }
         }
