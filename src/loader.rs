@@ -4785,20 +4785,26 @@ mod tests {
     fn xlsx_font_underline_is_parsed_and_preserved_in_cell_style() {
         let xml = r#"<styleSheet>
             <fonts count="2">
-                <font><sz val="11"/><u/></font>
-                <font><sz val="11"/><u val="none"/></font>
+                <font><name val="宋体"/><sz val="11"/><u/><strike/></font>
+                <font><name val="Arial"/><sz val="11"/><u val="none"/></font>
             </fonts>
             <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
             <borders count="1"><border/></borders>
             <cellXfs count="2">
-                <xf fontId="0" fillId="0" borderId="0" numFmtId="0"/>
+                <xf fontId="0" fillId="0" borderId="0" numFmtId="0"><alignment textRotation="45" indent="2" shrinkToFit="1"/></xf>
                 <xf fontId="1" fillId="0" borderId="0" numFmtId="0"/>
             </cellXfs>
         </styleSheet>"#;
         let styles = parse_styles_xml(xml, &[]);
         assert_eq!(styles.len(), 2);
         assert!(styles[0].underline, "single underline must be retained");
+        assert!(styles[0].strikeout, "strike-through must be retained");
+        assert_eq!(styles[0].font_name.as_deref(), Some("宋体"));
+        assert_eq!(styles[0].text_rotation, Some(45));
+        assert_eq!(styles[0].indent, 2);
+        assert!(styles[0].shrink_to_fit);
         assert!(!styles[1].underline, "explicit underline=none must remain disabled");
+        assert_eq!(styles[1].font_name.as_deref(), Some("Arial"));
         let format = build_xlsx_format(&styles[0]);
         let path = temp_test_path("font_underline_roundtrip.xlsx");
         let mut workbook = Workbook::new();
@@ -4818,8 +4824,15 @@ mod tests {
             .unwrap();
         let exported_styles = parse_styles_xml(&exported_xml, &[]);
         assert!(
-            exported_styles.iter().any(|style| style.underline),
-            "XLSX writer must emit underline formatting"
+            exported_styles.iter().any(|style| {
+                style.underline
+                    && style.strikeout
+                    && style.font_name.as_deref() == Some("宋体")
+                    && style.text_rotation == Some(45)
+                    && style.indent == 2
+                    && style.shrink_to_fit
+            }),
+            "XLSX writer must emit font name, underline, strike-through and alignment formatting"
         );
         let _ = std::fs::remove_file(path);
     }
