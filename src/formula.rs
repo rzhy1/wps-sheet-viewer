@@ -1192,8 +1192,8 @@ mod ref_error_tests {
             let sheet = &mut workbook.sheets[sheet_idx];
             set_value(sheet, 0, 0, "#N/A");
             sheet.rows[0][0].kind = CellKind::Error;
-            set_formula(sheet, 0, 0, "UNKNOWN_FUNCTION(1)");
-            set_formula(sheet, 0, 1, "A1");
+            sheet.formulas.insert((0, 0), "=UNKNOWN_FUNCTION(1)".to_string());
+            set_formula(sheet, 0, 1, "=A1");
         }
 
         recalculate_workbook(&mut workbook);
