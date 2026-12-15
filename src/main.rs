@@ -1184,6 +1184,7 @@ impl ViewerApp {
             for &position in insert_positions.iter().rev() {
                 let layout_at = position.min(layout.row_heights.len());
                 layout.row_heights.insert(layout_at, DEFAULT_ROW_HEIGHT);
+                if position < layout.freeze_rows { layout.freeze_rows += 1; }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1218,6 +1219,7 @@ impl ViewerApp {
             for &row in rows.iter().rev() {
                 if row < layout.row_heights.len() {
                     layout.row_heights.remove(row);
+                    if row < layout.freeze_rows { layout.freeze_rows = layout.freeze_rows.saturating_sub(1); }
                 }
             }
         }
@@ -1271,6 +1273,7 @@ impl ViewerApp {
                     .collect();
                 let layout_at = position.min(layout.col_widths.len());
                 layout.col_widths.insert(layout_at, DEFAULT_COL_WIDTH);
+                if position < layout.freeze_cols { layout.freeze_cols += 1; }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
@@ -1319,6 +1322,7 @@ impl ViewerApp {
                 if col < layout.col_widths.len() {
                     layout.col_widths.remove(col);
                 }
+                if col < layout.freeze_cols { layout.freeze_cols = layout.freeze_cols.saturating_sub(1); }
             }
         }
         if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
