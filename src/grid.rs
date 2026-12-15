@@ -1726,7 +1726,7 @@ fn paint_styled_text(
     zoom: f32,
     has_bold_font: bool,
 ) {
-    let pad = 5.0 * zoom;
+    let pad = (5.0 + st.indent as f32 * 3.0) * zoom;
     let clip_rect = rect.shrink2(egui::vec2(2.0, 1.0));
     if clip_rect.width() <= 2.0 || clip_rect.height() <= 2.0 {
         return;
@@ -1780,6 +1780,13 @@ fn paint_styled_text(
                 egui::Stroke::new((1.0 * zoom).max(0.7), color),
             );
         }
+        if st.strikeout {
+            let y = gy + galley.rect.height() * 0.5;
+            clipped.line_segment(
+                [egui::pos2(gx, y), egui::pos2(gx + galley.rect.width(), y)],
+                egui::Stroke::new((1.0 * zoom).max(0.7), color),
+            );
+        }
         return;
     }
 
@@ -1810,6 +1817,13 @@ fn paint_styled_text(
         let underline_y = text_rect.bottom() - 1.0 * zoom;
         clipped.line_segment(
             [egui::pos2(text_rect.left(), underline_y), egui::pos2(text_rect.right(), underline_y)],
+            egui::Stroke::new((1.0 * zoom).max(0.7), color),
+        );
+    }
+    if st.strikeout {
+        let strike_y = text_rect.center().y;
+        clipped.line_segment(
+            [egui::pos2(text_rect.left(), strike_y), egui::pos2(text_rect.right(), strike_y)],
             egui::Stroke::new((1.0 * zoom).max(0.7), color),
         );
     }
