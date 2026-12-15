@@ -165,14 +165,19 @@ fn biff_defined_name_formula(
         token
     };
     let cell_ref = |row: u16, col_word: u16| -> Option<String> {
-        if col_word & 0xC000 != 0 {
+        // BIFF8 将相对/绝对标记放在列字的最高两位；
+        // PtgRef/PtgArea 的行列值仍是坐标，标记决定导出时是否带 $。
+        let col = (col_word & 0x00FF) as usize;
+        if row as usize >= 1_048_576 || col >= 256 {
             return None;
         }
-        let col = (col_word & 0x3FFF) as usize;
-        if row as usize >= 1_048_576 || col >= 16_384 {
-            return None;
-        }
-        Some(format!("${}${}", col_to_excel_name(col), row as usize + 1))
+        let col_prefix = if col_word & 0x4000 == 0 { "$" } else { "" };
+        let row_prefix = if col_word & 0x8000 == 0 { "$" } else { "" };
+        Some(format!(
+            "{col_prefix}{}{row_prefix}{}",
+            col_to_excel_name(col),
+            row as usize + 1
+        ))
     };
     let sheet_prefix = |sheet_index: usize| -> Option<String> {
         let name = &sheet_offsets.get(sheet_index)?.0;
@@ -5630,6 +5635,34 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff_defined_names_preserve_relative_and_absolute_reference_flags() {
+        let sheets = [("Sheet1".to_string(), 0usize)];
+        let external_sheets = [(0u16, 0u16, 0u16)];
+        let supbooks = vec![None];
+
+        // B$6：列相对、行绝对。
+        let relative_column = [0x24, 5, 0, 0x01, 0x40];
+        assert_eq!(
+            biff_defined_name_formula(&relative_column, None, &external_sheets, &supbooks, &sheets),
+            Some(("B$6".to_string(), false))
+        );
+
+        // $B6：列绝对、行相对。
+        let relative_row = [0x24, 5, 0, 0x01, 0x80];
+        assert_eq!(
+            biff_defined_name_formula(&relative_row, None, &external_sheets, &supbooks, &sheets),
+            Some(("$B6".to_string(), false))
+        );
+
+        // B6：行列均相对。
+        let both_relative = [0x24, 5, 0, 0x01, 0xC0];
+        assert_eq!(
+            biff_defined_name_formula(&both_relative, None, &external_sheets, &supbooks, &sheets),
+            Some(("B6".to_string(), false))
+        );
     }
 
     #[test]
