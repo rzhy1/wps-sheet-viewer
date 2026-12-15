@@ -2435,23 +2435,30 @@ mod multi_selection_app_regression_tests {
     }
 
     #[test]
-    fn inserting_multiple_selected_rows_preserves_existing_row_order() {
+    fn inserting_noncontiguous_selected_rows_inserts_at_each_original_position() {
         let mut app = app_with_values();
+        {
+            let sheet = &mut app.workbook.as_mut().unwrap().sheets[0];
+            sheet.rows.push((9..=12).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+            sheet.rows.push((13..=16).map(|value| CellValue::infer_from_text(value.to_string())).collect());
+        }
         app.selection_ranges = vec![
             SelectionRange::new(0, 0, 0, 3, SelectionKind::Rows),
-            SelectionRange::new(1, 0, 1, 3, SelectionKind::Rows),
+            SelectionRange::new(2, 0, 2, 3, SelectionKind::Rows),
         ];
         app.sel_anchor = Some((0, 0));
-        app.sel_focus = Some((1, 3));
+        app.sel_focus = Some((2, 3));
 
         app.insert_row(0);
 
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
-        assert_eq!(sheet.rows.len(), 4);
-        assert_eq!(sheet.rows[0].len(), 0);
-        assert_eq!(sheet.rows[1].len(), 0);
-        assert_eq!(sheet.rows[2][0].text, "1");
+        assert_eq!(sheet.rows.len(), 6);
+        assert!(sheet.rows[0].is_empty());
+        assert_eq!(sheet.rows[1][0].text, "1");
+        assert!(sheet.rows[2].is_empty());
         assert_eq!(sheet.rows[3][0].text, "5");
+        assert_eq!(sheet.rows[4][0].text, "9");
+        assert_eq!(sheet.rows[5][0].text, "13");
     }
 
     #[test]
@@ -2468,12 +2475,14 @@ mod multi_selection_app_regression_tests {
 
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
         assert_eq!(sheet.col_count, 6);
-        assert_eq!(sheet.rows[0][0].text, "1");
-        assert_eq!(sheet.rows[0][1].text, "");
-        assert_eq!(sheet.rows[0][2].text, "");
-        assert_eq!(sheet.rows[0][3].text, "2");
-        assert_eq!(sheet.rows[0][4].text, "3");
-        assert_eq!(sheet.rows[0][5].text, "4");
+        assert_eq!(
+            sheet.rows[0].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(),
+            vec!["1", "", "2", "3", "", "4"]
+        );
+        assert_eq!(
+            sheet.rows[1].iter().map(|cell| cell.text.as_str()).collect::<Vec<_>>(),
+            vec!["5", "", "6", "7", "", "8"]
+        );
     }
 
     #[test]
