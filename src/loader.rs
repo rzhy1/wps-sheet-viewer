@@ -344,6 +344,14 @@ mod biff_filter_reference_tests {
             biff_builtin_filter_range(&absolute, &extern_sheets, &sheets),
             Some(("S".to_string(), AutoFilterRange { r0: 0, c0: 0, r1: 10, c1: 3 }))
         );
+        for class_variant in [0x5B, 0x7B] {
+            let mut variant = absolute;
+            variant[0] = class_variant;
+            assert_eq!(
+                biff_builtin_filter_range(&variant, &extern_sheets, &sheets),
+                Some(("S".to_string(), AutoFilterRange { r0: 0, c0: 0, r1: 10, c1: 3 }))
+            );
+        }
 
         let relative_column = [0x3B, 0, 0, 0, 0, 10, 0, 3, 0x40, 3, 0];
         assert_eq!(
