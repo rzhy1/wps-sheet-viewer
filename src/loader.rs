@@ -5992,13 +5992,21 @@ mod biff8_style_tests {
             expected.risk_info.defined_names.len(),
             "converted XLSX contains defined names that the parser did not recover"
         );
-        assert_eq!(source_names.len(), source_names.iter().collect::<HashSet<_>>().len(),
-            "duplicate defined names in original ET");
-        assert_eq!(expected_names.len(), expected_names.iter().collect::<HashSet<_>>().len(),
-            "duplicate defined names in converted XLSX");
-        assert_eq!(source_names, expected_names,
-            "defined names differ between original ET and converted XLSX");
 
+        let source_keys: Vec<_> = source.risk_info.defined_names.iter()
+            .map(|name| (name.name.clone(), name.local_sheet_id))
+            .collect();
+        let expected_keys: Vec<_> = expected.risk_info.defined_names.iter()
+            .map(|name| (name.name.clone(), name.local_sheet_id))
+            .collect();
+        assert_eq!(source_keys.len(), source_keys.iter().collect::<HashSet<_>>().len(),
+            "duplicate defined-name keys in original ET");
+        assert_eq!(expected_keys.len(), expected_keys.iter().collect::<HashSet<_>>().len(),
+            "duplicate defined-name keys in converted XLSX");
+
+        // Always complete the ET -> XLSX -> reopen leg before comparing the
+        // separately converted reference workbook, so a bad reference file
+        // cannot prevent the roundtrip leg from being exercised.
         let roundtrip_path = std::env::temp_dir().join(format!(
             "wps_real_et_roundtrip_{}.xlsx", std::process::id()
         ));
@@ -6006,10 +6014,16 @@ mod biff8_style_tests {
         save_workbook_xlsx_safe(&source, &layouts, &roundtrip_path, false)
             .expect("save original ET as XLSX");
         let roundtrip = load_spreadsheet(&roundtrip_path).expect("reopen roundtrip XLSX");
+        let roundtrip_names = defined_name_snapshot(&roundtrip.risk_info.defined_names);
         assert_eq!(
-            defined_name_snapshot(&roundtrip.risk_info.defined_names),
+            roundtrip_names,
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
+        );
+        assert_eq!(
+            source_names,
+            expected_names,
+            "defined names differ between original ET and separately converted XLSX"
         );
         let _ = std::fs::remove_file(roundtrip_path);
     }
