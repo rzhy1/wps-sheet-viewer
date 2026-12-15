@@ -1,5 +1,5 @@
 use crate::model::{
-    add_selection_range, format_cell_display, toggle_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
+    add_selection_range, format_cell_display, toggle_axis_selection_range, toggle_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, HAlign, NumFormatMode,
     SelectionKind, SelectionRange, SheetData, SheetLayoutState, VAlign,
 };
 use crate::theme::{
@@ -76,7 +76,11 @@ fn toggle_active_selection(
     focus: &mut Option<(usize, usize)>,
     range: SelectionRange,
 ) {
-    toggle_selection_range(ranges, range);
+    if range.kind == SelectionKind::Cells {
+        toggle_selection_range(ranges, range);
+    } else {
+        toggle_axis_selection_range(ranges, range);
+    }
     if let Some(index) = ranges.iter().position(|item| item.contains(range.r0, range.c0)) {
         let active = ranges.remove(index);
         ranges.push(active);
