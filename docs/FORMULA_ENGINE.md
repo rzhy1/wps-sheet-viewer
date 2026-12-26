@@ -31,4 +31,4 @@
 
 以下项目不应被认为已支持：动态数组/数组常量、整列/整行引用、命名区域求值、3D 引用、# 溢出运算符、@ 隐式交叉、1904 日期系统的完整工作簿级语义、OFFSET/INDIRECT 引用返回、ROW/COLUMN 的完整引用参数语义、ISREF/ISFORMULA 的完整引用语义，以及完整 Excel 格式字符串解释。
 
-目前 tokenizer/parser 的错误仍以内部 () 形式传播，尚未全面替换为带位置的 FormulaError，也尚未提供完整的公式诊断收集 API。未知函数仍按“不支持”处理并保留原缓存值。
+已新增 FormulaError、FormulaDiagnostic 和 recalculate_workbook_with_diagnostics API，可在完整重算后收集未知函数名或一般不支持原因；未知函数会给出 UnknownFunction，已知但不支持的函数/语法会给出 Unsupported。tokenizer/parser 内部仍以 () 传播错误，Lex/Parse/Arity 等带位置诊断尚未全面接入；诊断 API 当前是兼容层，不代表词法和语法错误已全部精确定位。未支持公式仍保留原缓存值。
