@@ -1679,6 +1679,100 @@ impl<'a> Evaluator<'a> {
                     Ok(FVal::Num(day as f64))
                 }
             }
+            "XLOOKUP" => {
+                if args.len()<3 || args.len()>6 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(lookup)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let (ls,lr0,lc0,lr1,lc1)=match Self::range_bounds(&args[1]){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let (rs,rr0,rc0,rr1,rc1)=match Self::range_bounds(&args[2]){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let vertical=lc0==lc1;
+                if !vertical && lr0!=lr1 {return Ok(FVal::Err("#VALUE!"));}
+                let length=if vertical {lr1-lr0+1}else{lc1-lc0+1};
+                let return_length=if vertical {rr1.saturating_sub(rr0)+1}else{rc1.saturating_sub(rc0)+1};
+                if return_length!=length {return Ok(FVal::Err("#VALUE!"));}
+                let not_found=args.get(3).and_then(|a|if let EvalArg::Val(v)=a{Some(v.clone())}else{None});
+                let mode=args.get(4).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(0.0) as i32;
+                let search=args.get(5).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(1.0) as i32;
+                if ![-1,0,1,2].contains(&mode)||![-2,-1,1,2].contains(&search){return Ok(FVal::Err("#VALUE!"));}
+                let mut offsets:Vec<usize>=(0..length).collect();if search==-1||search==-2{offsets.reverse();}
+                let mut best:Option<(usize,FVal)>=None;
+                for offset in offsets {
+                    let row=if vertical {lr0+offset}else{lr0};
+                    let col=if vertical {lc0}else{lc0+offset};
+                    let candidate=self.eval_cell(ls,row,col).unwrap_or_else(|_|self.raw_cell_to_fval(ls,row,col));
+                    let exact=if mode==2 {wildcard_match(&lookup.as_text(),&candidate.as_text())}else{compare_fvals(&candidate,lookup)==Some(std::cmp::Ordering::Equal)};
+                    if exact {
+                        let (rr,rc)=if vertical {(rr0+offset,rc0)}else{(rr0,rc0+offset)};
+                        return Ok(self.eval_cell(rs,rr,rc).unwrap_or_else(|_|self.raw_cell_to_fval(rs,rr,rc)));
+                    }
+                    if mode==0||mode==2 {continue;}
+                    let ord=compare_fvals(&candidate,lookup);
+                    let eligible=if mode==-1 {matches!(ord,Some(std::cmp::Ordering::Less|std::cmp::Ordering::Equal))}
+                        else {matches!(ord,Some(std::cmp::Ordering::Greater|std::cmp::Ordering::Equal))};
+                    if eligible {
+                        let replace=best.as_ref().is_none_or(|(_,current)|{
+                            let ord=compare_fvals(&candidate,current);
+                            if mode==-1 {ord==Some(std::cmp::Ordering::Greater)}else{ord==Some(std::cmp::Ordering::Less)}
+                        });
+                        if replace {best=Some((offset,candidate));}
+                    }
+                }
+                if let Some((offset,_))=best {
+                    let (rr,rc)=if vertical {(rr0+offset,rc0)}else{(rr0,rc0+offset)};
+                    Ok(self.eval_cell(rs,rr,rc).unwrap_or_else(|_|self.raw_cell_to_fval(rs,rr,rc)))
+                }else{Ok(not_found.map_or(FVal::Err("#N/A"),|v|v))}
+            }
+            "XMATCH" => {
+                if args.len()<2||args.len()>4{return Ok(FVal::Err("#VALUE!"));}
+                let Some(lookup)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let (sheet,r0,c0,r1,c1)=match Self::range_bounds(&args[1]){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let vertical=c0==c1;if !vertical&&r0!=r1{return Ok(FVal::Err("#N/A"));}
+                let length=if vertical {r1-r0+1}else{c1-c0+1};
+                let mode=args.get(2).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(0.0) as i32;
+                let search=args.get(3).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(1.0) as i32;
+                if ![-1,0,1,2].contains(&mode)||![-1,1,2,-2].contains(&search){return Ok(FVal::Err("#VALUE!"));}
+                let mut offsets:Vec<usize>=(0..length).collect();if search<0{offsets.reverse();}
+                let mut best:Option<(usize,FVal)>=None;
+                for offset in offsets {
+                    let row=if vertical {r0+offset}else{r0};let col=if vertical {c0}else{c0+offset};
+                    let value=self.eval_cell(sheet,row,col).unwrap_or_else(|_|self.raw_cell_to_fval(sheet,row,col));
+                    let exact=if mode==2 {wildcard_match(&lookup.as_text(),&value.as_text())}else{compare_fvals(&value,lookup)==Some(std::cmp::Ordering::Equal)};
+                    if exact{return Ok(FVal::Num((offset+1) as f64));}
+                    if mode==0||mode==2{continue;}
+                    let ord=compare_fvals(&value,lookup);
+                    let eligible=if mode==-1 {matches!(ord,Some(std::cmp::Ordering::Less|std::cmp::Ordering::Equal))}else{matches!(ord,Some(std::cmp::Ordering::Greater|std::cmp::Ordering::Equal))};
+                    if eligible {
+                        let replace=best.as_ref().is_none_or(|(_,current)|{
+                            let ord=compare_fvals(&value,current);
+                            if mode==-1 {ord==Some(std::cmp::Ordering::Greater)}else{ord==Some(std::cmp::Ordering::Less)}
+                        });
+                        if replace{best=Some((offset,value));}
+                    }
+                }
+                best.map(|(i,_)|FVal::Num((i+1) as f64)).ok_or(()).or(Ok(FVal::Err("#N/A")))
+            }
+            "LOOKUP" => {
+                if !(2..=3).contains(&args.len()){return Ok(FVal::Err("#VALUE!"));}
+                let Some(lookup)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let (sheet,r0,c0,r1,c1)=match Self::range_bounds(&args[1]){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let vertical=c0==c1;if !vertical&&r0!=r1{return Ok(FVal::Err("#N/A"));}
+                let length=if vertical {r1-r0+1}else{c1-c0+1};
+                let result_bounds=if args.len()==3 {Some(match Self::range_bounds(&args[2]){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))})}else{None};
+                if result_bounds.is_some_and(|(_,a,b,c,d)|if vertical {c.saturating_sub(a)+1!=length||d<b}else{d.saturating_sub(b)+1!=length||c<a}) {return Ok(FVal::Err("#VALUE!"));}
+                let mut best:Option<(usize,FVal)>=None;
+                for offset in 0..length {
+                    let row=if vertical {r0+offset}else{r0};let col=if vertical {c0}else{c0+offset};
+                    let value=self.eval_cell(sheet,row,col).unwrap_or_else(|_|self.raw_cell_to_fval(sheet,row,col));
+                    if matches!(compare_fvals(&value,lookup),Some(std::cmp::Ordering::Less|std::cmp::Ordering::Equal)) {
+                        if best.as_ref().is_none_or(|(_,current)|compare_fvals(&value,current)==Some(std::cmp::Ordering::Greater)){best=Some((offset,value));}
+                    }
+                }
+                if let Some((offset,_))=best {
+                    if let Some((rs,rr0,rc0,_,_))=result_bounds {
+                        let (row,col)=if vertical {(rr0+offset,rc0)}else{(rr0,rc0+offset)};
+                        Ok(self.eval_cell(rs,row,col).unwrap_or_else(|_|self.raw_cell_to_fval(rs,row,col)))
+                    }else{Ok(best.map(|(_,v)|v).unwrap_or(FVal::Err("#N/A")))}
+                }else{Ok(FVal::Err("#N/A"))}
+            }
             "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
             "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
             "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
