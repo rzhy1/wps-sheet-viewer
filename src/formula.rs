@@ -2641,9 +2641,11 @@ mod formula_conformance_matrix_tests {
 
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
-        for row in 0..3 {
+        for row in 0..2 {
             assert_eq!(sheet.rows[row][3].kind, CellKind::Error);
             assert_eq!(sheet.rows[row][3].text, "#N/A", "lookup error mismatch at D{}", row + 1);
         }
+        assert_eq!(sheet.rows[2][3].kind, CellKind::Error);
+        assert_eq!(sheet.rows[2][3].text, "#REF!", "INDEX out-of-range should return #REF!");
     }
 }
