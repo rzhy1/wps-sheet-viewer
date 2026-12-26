@@ -4892,6 +4892,212 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
     Ok(())
 }
 
+/// 修复 rust_xlsxwriter 将行高转换为整数像素时产生的精度损失。
+/// BIFF 行高以 1/20 磅保存，转换成像素后可能是小数（例如 22.2pt = 29.6px）。
+/// rust_xlsxwriter 的 set_row_height() 会把磅转换为整数像素，导致 22.2pt 被写成 22.5pt。
+/// 在 XLSX 写出后直接恢复 SpreadsheetML 的精确 ht 值，避免静默改变源行高。
+fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<String, String> {
+    let bytes = xml.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 12);
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(relative) = xml[cursor..].find("<row") else {
+            output.extend_from_slice(&bytes[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        let name_end = start + 4;
+        if bytes.get(name_end).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+        }) {
+            output.extend_from_slice(&bytes[cursor..name_end]);
+            cursor = name_end;
+            continue;
+        }
+
+        output.extend_from_slice(&bytes[cursor..start]);
+        let mut end = name_end;
+        let mut quote = None;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if let Some(active_quote) = quote {
+                if byte == active_quote {
+                    quote = None;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err("修复行高失败：工作表 XML 中存在未闭合的 row 标签".to_string());
+        }
+
+        let mut tag = bytes[start..=end].to_vec();
+        let mut position = 4usize;
+        let mut row_number = None;
+        let mut height_value = None;
+        while position < tag.len() - 1 {
+            while position < tag.len() - 1
+                && (tag[position].is_ascii_whitespace() || tag[position] == b'/')
+            {
+                position += 1;
+            }
+            let name_start = position;
+            while position < tag.len() - 1
+                && !tag[position].is_ascii_whitespace()
+                && tag[position] != b'='
+                && tag[position] != b'/'
+                && tag[position] != b'>'
+            {
+                position += 1;
+            }
+            if position == name_start {
+                position += 1;
+                continue;
+            }
+            let name = &tag[name_start..position];
+            while position < tag.len() - 1 && tag[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            if position >= tag.len() - 1 || tag[position] != b'=' {
+                continue;
+            }
+            position += 1;
+            while position < tag.len() - 1 && tag[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            let Some(&delimiter @ (b'"' | b'\'')) = tag.get(position) else {
+                continue;
+            };
+            position += 1;
+            let value_start = position;
+            while position < tag.len() - 1 && tag[position] != delimiter {
+                position += 1;
+            }
+            if position >= tag.len() - 1 {
+                return Err("修复行高失败：row 标签属性引号未闭合".to_string());
+            }
+            match name {
+                b"r" => {
+                    row_number = std::str::from_utf8(&tag[value_start..position])
+                        .ok()
+                        .and_then(|value| value.parse::<usize>().ok());
+                }
+                b"ht" => height_value = Some((value_start, position)),
+                _ => {}
+            }
+            position += 1;
+        }
+
+        if let Some((row_index, exact_height)) = row_number
+            .filter(|row| *row > 0)
+            .and_then(|row| heights.get(&(row - 1)).map(|height| (row, *height)))
+        {
+            let _ = row_index;
+            let exact_value = format!("{exact_height:.4}");
+            if let Some((value_start, value_end)) = height_value {
+                tag.splice(value_start..value_end, exact_value.bytes());
+            } else {
+                let insert_at = tag.len() - 1
+                    - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
+                let attribute = format!(" ht=\"{exact_value}\"");
+                tag.splice(insert_at..insert_at, attribute.bytes());
+            }
+        }
+
+        output.extend_from_slice(&tag);
+        cursor = end + 1;
+    }
+
+    String::from_utf8(output).map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))
+}
+
+/// 将源布局中的精确行高写回各工作表 XML，绕过写入库的整数像素量化。
+fn restore_row_height_precision_xml(
+    path: &Path,
+    layouts: &[SheetLayoutState],
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut heights_by_path: HashMap<String, HashMap<usize, f32>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开临时 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取行高恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, layout) in layouts.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else {
+                continue;
+            };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("行高恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            let heights = heights_by_path.entry(sheet_path.clone()).or_default();
+            for (row_index, &pixels) in layout.row_heights.iter().enumerate() {
+                if (pixels - 24.0).abs() > 1.0 && row_index < 1_048_576 {
+                    // BIFF/模型像素与磅的关系是 4/3；反向换算必须使用精确的 3/4。
+                    heights.insert(row_index, pixels * 0.75);
+                }
+            }
+        }
+    }
+    heights_by_path.retain(|_, heights| !heights.is_empty());
+    if heights_by_path.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|error| format!("重新打开临时 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取行高恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("row-heights.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建行高精度恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name()
+            .map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?
+            .to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)
+            .map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+
+        if !is_dir {
+            if let Some(heights) = heights_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_row_height_xml(&xml, heights)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data)
+                .map_err(|error| format!("写入 XLSX 部件内容失败: {error}"))?;
+        }
+    }
+
+    if patched_paths.len() != heights_by_path.len() {
+        return Err("行高恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成行高精度恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 安全原子保存 .xlsx：
 /// 1. 写入同目录临时文件；2. 重读临时文件校验完整性；3. 必要时备份原文件 .bak；4. 原子重命名替换。
 pub fn save_workbook_xlsx_safe(
@@ -5233,7 +5439,8 @@ pub fn save_workbook_xlsx_safe(
         .save(&tmp_path)
         .map_err(|e| format!("写入临时文件失败: {e}"))?;
 
-    // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
+    // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
+    restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
