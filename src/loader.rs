@@ -1250,12 +1250,8 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                     sheet.rows[row].resize_with(col + 1, CellValue::default);
                 }
                 let Some(result) = cached.and_then(|map| map.get(&(row, col))) else {
-                    // 读不到缓存结果时退回保守行为：按失效引用显示为 #REF! 并保留错误值语义。
-                    let cell = &mut sheet.rows[row][col];
-                    cell.text = "#REF!".to_string();
-                    cell.kind = CellKind::Error;
-                    cell.date_serial = None;
-                    sheet.formulas.insert((row, col), "=#REF!".to_string());
+                    // 无缓存时保留 Calamine 已读出的值；若它只是合成的 #REF!，则回退为空白默认值。
+                    preserve_external_formula_cache_or_blank(sheet, row, col);
                     sheet.col_count = sheet.col_count.max(col + 1);
                     continue;
                 };
@@ -3667,6 +3663,21 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         }
     }
 
+    // OOXML 外部链接文件丢失时，部分读取器会把缓存公式值报告为 #REF!。
+    // 仅对确实包含 externalLink 部件的工作簿，将独立的 #REF! 占位公式回退到缓存/空白值；
+    // 复杂公式中的真实 #REF! 错误仍按原样保留。
+    if workbook.risk_info.has_external_links {
+        for sheet in &mut workbook.sheets {
+            let unresolved: Vec<(usize, usize)> = sheet.formulas.iter()
+                .filter(|(_, formula)| formula.trim().eq_ignore_ascii_case("=#REF!"))
+                .map(|(&(row, col), _)| (row, col))
+                .collect();
+            for (row, col) in unresolved {
+                preserve_external_formula_cache_or_blank(sheet, row, col);
+            }
+        }
+    }
+
     let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
         .filter(|xml| is_well_formed_xml(xml))
         .map(|xml| parse_theme_colors(&xml))
@@ -4153,6 +4164,41 @@ fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
     }
 }
 
+fn preserve_external_formula_cache_or_blank(sheet: &mut SheetData, row: usize, col: usize) {
+    if let Some(cell) = sheet.rows.get_mut(row).and_then(|cells| cells.get_mut(col)) {
+        // Keep any cached value supplied by the workbook reader. If the only available
+        // value is the synthetic #REF! produced for a missing external workbook, show
+        // an empty/default cell instead of inventing an error value.
+        if cell.kind == CellKind::Error && cell.text.eq_ignore_ascii_case("#REF!") {
+            cell.text.clear();
+            cell.kind = CellKind::Empty;
+            cell.date_serial = None;
+        }
+    }
+    // Do not let a later recalculation replace the preserved cache with #REF!.
+    sheet.formulas.remove(&(row, col));
+}
+
+fn blank_cell_has_visible_style(style: &CellStyle) -> bool {
+    style.bg_color.is_some()
+        || style.border_left.style != BorderStyle::None
+        || style.border_right.style != BorderStyle::None
+        || style.border_top.style != BorderStyle::None
+        || style.border_bottom.style != BorderStyle::None
+}
+
+fn blank_cell_visible_style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
+    expected.bg_color == actual.bg_color
+        && expected.border_top.style == actual.border_top.style
+        && expected.border_bottom.style == actual.border_bottom.style
+        && expected.border_left.style == actual.border_left.style
+        && expected.border_right.style == actual.border_right.style
+        && expected.border_top.color.is_none_or(|value| actual.border_top.color == Some(value))
+        && expected.border_bottom.color.is_none_or(|value| actual.border_bottom.color == Some(value))
+        && expected.border_left.color.is_none_or(|value| actual.border_left.color == Some(value))
+        && expected.border_right.color.is_none_or(|value| actual.border_right.color == Some(value))
+}
+
 fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
     // Excel/XlsxWriter 的格式语义：缩进会覆盖不兼容的水平对齐；同时设置 wrapText 与
     // shrinkToFit 时，写入器优先保留自动换行。此两种冲突组合按实际生效属性校验。
@@ -4240,13 +4286,27 @@ fn verify_saved_styles(
                 let expected_style = sheet.styles.get(cell.style_idx as usize)
                     .ok_or_else(|| format!("样式校验失败：源工作表 [{}] 单元格 {}{} 引用了不存在的样式索引 {}",
                         sheet.name, col_to_excel_name(col_index), row_index + 1, cell.style_idx))?;
+                // Empty cells often carry irrelevant font/alignment/number-format metadata.
+                // Verify only their visible fill/border properties; content cells still get
+                // the complete style comparison below.
+                let is_blank = cell.kind == CellKind::Empty
+                    && cell.text.is_empty()
+                    && !sheet.formulas.contains_key(&(row_index, col_index));
+                if is_blank && !blank_cell_has_visible_style(expected_style) {
+                    continue;
+                }
                 let actual_id = actual_cell_styles.get(&(row_index, col_index))
                     .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的样式记录丢失",
                         col_to_excel_name(col_index), row_index + 1))?;
                 let actual_style = actual_styles.get(*actual_id)
                     .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 引用了不存在的 XLSX 样式 {}",
                         col_to_excel_name(col_index), row_index + 1, actual_id))?;
-                if !style_is_preserved(expected_style, actual_style) {
+                let preserved = if is_blank {
+                    blank_cell_visible_style_is_preserved(expected_style, actual_style)
+                } else {
+                    style_is_preserved(expected_style, actual_style)
+                };
+                if !preserved {
                     return Err(format!(
                         "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
                         col_to_excel_name(col_index), row_index + 1
@@ -6915,4 +6975,51 @@ mod biff8_style_tests {
 
 }
 
+
+#[cfg(test)]
+mod export_fallback_regression_tests {
+    use super::*;
+    use crate::model::{CellValue, SheetData};
+
+    #[test]
+    fn unresolved_external_ref_uses_cached_value_or_blank_default() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![
+            CellValue { text: "#REF!".into(), kind: CellKind::Error, ..CellValue::default() },
+            CellValue { text: "123.5".into(), kind: CellKind::Number, ..CellValue::default() },
+        ]];
+        sheet.formulas.insert((0, 0), "=#REF!".into());
+        sheet.formulas.insert((0, 1), "=#REF!".into());
+
+        preserve_external_formula_cache_or_blank(&mut sheet, 0, 0);
+        preserve_external_formula_cache_or_blank(&mut sheet, 0, 1);
+
+        assert_eq!(sheet.rows[0][0].kind, CellKind::Empty);
+        assert!(sheet.rows[0][0].text.is_empty());
+        assert_eq!(sheet.rows[0][1].kind, CellKind::Number);
+        assert_eq!(sheet.rows[0][1].text, "123.5");
+        assert!(sheet.formulas.is_empty());
+    }
+
+    #[test]
+    fn blank_cells_only_require_verification_for_visible_fill_or_borders() {
+        let mut style = CellStyle::default();
+        assert!(!blank_cell_has_visible_style(&style));
+        style.num_fmt = Some("0.00".into());
+        style.font_size = Some(12.0);
+        assert!(!blank_cell_has_visible_style(&style));
+        style.bg_color = Some([255, 255, 0]);
+        assert!(blank_cell_has_visible_style(&style));
+        style.bg_color = None;
+        style.border_bottom.style = BorderStyle::Thin;
+        assert!(blank_cell_has_visible_style(&style));
+
+        let mut actual = style.clone();
+        actual.font_size = None;
+        actual.h_align = HAlign::Right;
+        assert!(blank_cell_visible_style_is_preserved(&style, &actual));
+        actual.border_bottom.style = BorderStyle::None;
+        assert!(!blank_cell_visible_style_is_preserved(&style, &actual));
+    }
+}
 
