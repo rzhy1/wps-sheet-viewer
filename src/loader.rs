@@ -3429,7 +3429,7 @@ fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName])
                     // 自动筛选名称由 rust_xlsxwriter 根据工作表 autoFilter
                     // 自动生成；其公式引号格式可能与 BIFF 原始公式不同。
                     // 名称、作用域与 hidden 仍由后续完整性校验严格核对。
-                    if expected.name != "_xlnm._FilterDatabase"
+                    if canonical_defined_name(&expected.name) != "_xlnm._FilterDatabase"
                         && expected_formula != actual_formula
                     {
                         return Err(format!(
@@ -5443,7 +5443,7 @@ pub fn save_workbook_xlsx_safe(
                     defined_name.name, sheet_idx
                 )
             })?;
-            format!("'{}'!{}", sheet_name.replace('\'', "''"), defined_name.name)
+            format!("'{}'!{}", sheet_name.replace('\'', "''"), canonical_name)
         } else {
             canonical_name.clone()
         };
@@ -7116,6 +7116,19 @@ mod biff8_style_tests {
             .collect();
         snapshot.sort();
         snapshot
+    }
+
+    #[test]
+    fn defined_name_aliases_and_broken_biff_refs_are_excel_safe() {
+        assert_eq!(canonical_defined_name("Print_Area"), "_xlnm.Print_Area");
+        assert_eq!(canonical_defined_name("Print_Titles"), "_xlnm.Print_Titles");
+        assert_eq!(canonical_defined_name("_FilterDatabase"), "_xlnm._FilterDatabase");
+        assert_eq!(normalize_defined_name_formula("#REF!#REF!"), "#REF!");
+        assert_eq!(normalize_defined_name_formula("封面!#REF!"), "#REF!");
+        assert_eq!(
+            normalize_defined_name_formula("IF(A1=\"#REF!\",#REF!,0)"),
+            "IF(A1=\"#REF!\",#REF!,0)"
+        );
     }
 
     #[test]
