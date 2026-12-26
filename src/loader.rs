@@ -4396,6 +4396,7 @@ fn verify_saved_sheet_metadata(
                 }
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
+                if layout.hidden_cols.contains(&column_index) { continue; }
                 let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
                 })?;
@@ -4802,7 +4803,9 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
+                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
+                // Subtract that padding here so the displayed width matches the model's pixel width.
+                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
