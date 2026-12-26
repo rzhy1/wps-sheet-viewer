@@ -796,6 +796,331 @@ impl<'a> Evaluator<'a> {
 
     fn eval_criteria_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
         match name {
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let criteria_values = match self.values_for_range(&args[0]) {
+                    Ok(values) => values,
+                    Err(error) => return FVal::Err(error),
+                };
+                let criteria_shape = match Self::range_shape(&args[0]) {
+                    Ok(shape) => shape,
+                    Err(error) => return FVal::Err(error),
+                };
+                let criteria = match &args[1] {
+                    EvalArg::Val(value) => value,
+                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                };
+                let sum_values = if args.len() == 3 {
+                    if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    match self.values_for_range(&args[2]) {
+                        Ok(values) if values.len() == criteria_values.len() => values,
+                        Ok(_) => return FVal::Err("#VALUE!"),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else {
+                    criteria_values.clone()
+                };
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                for (test, value) in criteria_values.iter().zip(sum_values.iter()) {
+                    if !criteria_matches(test, criteria) { continue; }
+                    if name == "COUNTIF" { count += 1; continue; }
+                    match value {
+                        FVal::Num(number) => { sum += number; count += 1; }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIF" => FVal::Num(count as f64),
+                    "AVERAGEIF" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIF" => FVal::Num(sum / count as f64),
+                    _ => FVal::Num(sum),
+                }
+            }
+            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                let needs_sum_range = name != "COUNTIFS";
+                let first_pair = if needs_sum_range { 1 } else { 0 };
+                if args.len() < first_pair + 2 || (args.len() - first_pair) % 2 != 0 {
+                    return FVal::Err("#VALUE!");
+                }
+                let sum_values = if needs_sum_range {
+                    match self.values_for_range(&args[0]) {
+                        Ok(values) => Some(values),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
+                let mut criteria_ranges = Vec::new();
+                let mut criteria = Vec::new();
+                let mut expected_len = sum_values.as_ref().map(Vec::len);
+                let mut expected_shape = if needs_sum_range {
+                    match Self::range_shape(&args[0]) {
+                        Ok(shape) => Some(shape),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
+                for pair in (first_pair..args.len()).step_by(2) {
+                    let shape = match Self::range_shape(&args[pair]) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_shape = Some(shape);
+                    let range = match self.values_for_range(&args[pair]) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_len.is_some_and(|len| len != range.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_len = Some(range.len());
+                    let criterion = match &args[pair + 1] {
+                        EvalArg::Val(value) => value.clone(),
+                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                    };
+                    criteria_ranges.push(range);
+                    criteria.push(criterion);
+                }
+                let len = expected_len.unwrap_or(0);
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                let mut extrema: Option<f64> = None;
+                for index in 0..len {
+                    if !criteria_ranges.iter().zip(criteria.iter())
+                        .all(|(range, criterion)| criteria_matches(&range[index], criterion)) {
+                        continue;
+                    }
+                    if name == "COUNTIFS" { count += 1; continue; }
+                    let value = &sum_values.as_ref().expect("sum range required")[index];
+                    match value {
+                        FVal::Num(number) => {
+                            sum += number;
+                            count += 1;
+                            extrema = Some(match extrema {
+                                Some(current) if name == "MAXIFS" => current.max(*number),
+                                Some(current) if name == "MINIFS" => current.min(*number),
+                                Some(current) => current,
+                                None => *number,
+                            });
+                        }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIFS" => FVal::Num(count as f64),
+                    "AVERAGEIFS" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIFS" => FVal::Num(sum / count as f64),
+                    "MAXIFS" | "MINIFS" => FVal::Num(extrema.unwrap_or(0.0)),
+                    _ => FVal::Num(sum),
+                }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }    }
+
+    fn range_bounds(arg: &EvalArg) -> Result<(usize, usize, usize, usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                Ok((*sheet_idx, *r0, *c0, *r1, *c1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn range_shape(arg: &EvalArg) -> Result<(usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
+                Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn eval_lookup_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
+        match name {
+            "INDEX" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[0]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let Some(row_arg) = scalar_arg(args, 1) else { return FVal::Err("#VALUE!"); };
+                let Ok(row_num) = row_arg.as_num() else { return FVal::Err("#VALUE!"); };
+                let col_num = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() {
+                        Ok(number) => number,
+                        Err(error) => return FVal::Err(error),
+                    },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1.0,
+                };
+                if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
+                let row = r0.saturating_add(row_num as usize - 1);
+                let col = c0.saturating_add(col_num as usize - 1);
+                if row > r1 || col > c1 { return FVal::Err("#REF!"); }
+                self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))
+            }
+            "MATCH" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
+                let match_type = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1,
+                };
+                if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
+                let length = if r0 == r1 { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if r0 == r1 { r0 } else { r0 + offset };
+                    let col = if r0 == r1 { c0 + offset } else { c0 };
+                    let value = self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if match_type == 0 {
+                        if criteria_matches(&value, &lookup) { return FVal::Num((offset + 1) as f64); }
+                        continue;
+                    }
+                    let ordering = compare_fvals(&value, &lookup);
+                    let eligible = match (match_type, ordering) {
+                        (1, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
+                        (-1, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
+                        _ => false,
+                    };
+                    if eligible {
+                        let replace = best.as_ref().is_none_or(|(_, current)| {
+                            match (match_type, compare_fvals(&value, current)) {
+                                (1, Some(std::cmp::Ordering::Greater)) => true,
+                                (-1, Some(std::cmp::Ordering::Less)) => true,
+                                _ => false,
+                            }
+                        });
+                        if replace { best = Some((offset + 1, value)); }
+                    }
+                }
+                best.map(|(position, _)| FVal::Num(position as f64)).unwrap_or(FVal::Err("#N/A"))
+            }
+            "VLOOKUP" | "HLOOKUP" => {
+                if !(3..=4).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let index = match scalar_arg(args, 2).and_then(|value| value.as_num().ok()) {
+                    Some(value) if value >= 1.0 => value as usize,
+                    _ => return FVal::Err("#VALUE!"),
+                };
+                let approximate = match args.get(3) {
+                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => true,
+                };
+                let vertical = name == "VLOOKUP";
+                let max_index = if vertical { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                if index > max_index { return FVal::Err("#REF!"); }
+                let length = if vertical { r1 - r0 + 1 } else { c1 - c0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if vertical { r0 + offset } else { r0 };
+                    let col = if vertical { c0 } else { c0 + offset };
+                    let candidate = self.eval_cell(sheet_idx, row, col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if criteria_matches(&candidate, &lookup) {
+                        let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                        let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                        return self.eval_cell(sheet_idx, result_row, result_col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col));
+                    }
+                    if approximate {
+                        let eligible = matches!(compare_fvals(&candidate, &lookup),
+                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
+                        if eligible {
+                            let replace = best.as_ref().is_none_or(|(_, current)| {
+                                matches!(compare_fvals(&candidate, current), Some(std::cmp::Ordering::Greater))
+                            });
+                            if replace { best = Some((offset, candidate)); }
+                        }
+                    }
+                }
+                if let Some((offset, _)) = best {
+                    let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                    let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                    self.eval_cell(sheet_idx, result_row, result_col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col))
+                } else { FVal::Err("#N/A") }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }
+    }
+
+    fn eval_sumproduct(&mut self, args: &[EvalArg]) -> FVal {
+        if args.is_empty() { return FVal::Err("#VALUE!"); }
+        let mut arrays: Vec<Vec<FVal>> = Vec::new();
+        let mut scalar_flags = Vec::new();
+        let mut range_length: Option<usize> = None;
+        let mut range_shape: Option<(usize, usize)> = None;
+        for arg in args {
+            match arg {
+                EvalArg::Range { .. } => {
+                    let shape = match Self::range_shape(arg) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if range_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_shape = Some(shape);
+                    let values = match self.values_for_range(arg) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if range_length.is_some_and(|length| length != values.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_length = Some(values.len());
+                    arrays.push(values);
+                    scalar_flags.push(false);
+                }
+                EvalArg::Val(value) => {
+                    arrays.push(vec![value.clone()]);
+                    scalar_flags.push(true);
+                }
+            }
+        }
+        let length = range_length.unwrap_or(1);
+        let mut total = 0.0;
+        for index in 0..length {
+            let mut product = 1.0;
+            for (values, scalar) in arrays.iter().zip(scalar_flags.iter()) {
+                let value = &values[if *scalar { 0 } else { index }];
+                match value {
+                    FVal::Num(number) => product *= number,
+                    FVal::Bool(boolean) => product *= if *boolean { 1.0 } else { 0.0 },
+                    FVal::Err(error) => return FVal::Err(error),
+                    _ => product = 0.0,
+                }
+            }
+            total += product;
+        }
+        FVal::Num(total)
+    }
+
+    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
+        match name {
             "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
             "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
             "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
@@ -1028,332 +1353,6 @@ impl<'a> Evaluator<'a> {
                 output.extend(chars[end..].iter());
                 Ok(FVal::Text(output))
             }
-            "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
-                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
-                let criteria_values = match self.values_for_range(&args[0]) {
-                    Ok(values) => values,
-                    Err(error) => return FVal::Err(error),
-                };
-                let criteria_shape = match Self::range_shape(&args[0]) {
-                    Ok(shape) => shape,
-                    Err(error) => return FVal::Err(error),
-                };
-                let criteria = match &args[1] {
-                    EvalArg::Val(value) => value,
-                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
-                };
-                let sum_values = if args.len() == 3 {
-                    if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
-                        return FVal::Err("#VALUE!");
-                    }
-                    match self.values_for_range(&args[2]) {
-                        Ok(values) if values.len() == criteria_values.len() => values,
-                        Ok(_) => return FVal::Err("#VALUE!"),
-                        Err(error) => return FVal::Err(error),
-                    }
-                } else {
-                    criteria_values.clone()
-                };
-                let mut sum = 0.0;
-                let mut count = 0usize;
-                for (test, value) in criteria_values.iter().zip(sum_values.iter()) {
-                    if !criteria_matches(test, criteria) { continue; }
-                    if name == "COUNTIF" { count += 1; continue; }
-                    match value {
-                        FVal::Num(number) => { sum += number; count += 1; }
-                        FVal::Err(error) => return FVal::Err(error),
-                        _ => {}
-                    }
-                }
-                match name {
-                    "COUNTIF" => FVal::Num(count as f64),
-                    "AVERAGEIF" if count == 0 => FVal::Err("#DIV/0!"),
-                    "AVERAGEIF" => FVal::Num(sum / count as f64),
-                    _ => FVal::Num(sum),
-                }
-            }
-            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
-                let needs_sum_range = name != "COUNTIFS";
-                let first_pair = if needs_sum_range { 1 } else { 0 };
-                if args.len() < first_pair + 2 || (args.len() - first_pair) % 2 != 0 {
-                    return FVal::Err("#VALUE!");
-                }
-                let sum_values = if needs_sum_range {
-                    match self.values_for_range(&args[0]) {
-                        Ok(values) => Some(values),
-                        Err(error) => return FVal::Err(error),
-                    }
-                } else { None };
-                let mut criteria_ranges = Vec::new();
-                let mut criteria = Vec::new();
-                let mut expected_len = sum_values.as_ref().map(Vec::len);
-                let mut expected_shape = if needs_sum_range {
-                    match Self::range_shape(&args[0]) {
-                        Ok(shape) => Some(shape),
-                        Err(error) => return FVal::Err(error),
-                    }
-                } else { None };
-                for pair in (first_pair..args.len()).step_by(2) {
-                    let shape = match Self::range_shape(&args[pair]) {
-                        Ok(shape) => shape,
-                        Err(error) => return FVal::Err(error),
-                    };
-                    if expected_shape.is_some_and(|expected| expected != shape) {
-                        return FVal::Err("#VALUE!");
-                    }
-                    expected_shape = Some(shape);
-                    let range = match self.values_for_range(&args[pair]) {
-                        Ok(values) => values,
-                        Err(error) => return FVal::Err(error),
-                    };
-                    if expected_len.is_some_and(|len| len != range.len()) {
-                        return FVal::Err("#VALUE!");
-                    }
-                    expected_len = Some(range.len());
-                    let criterion = match &args[pair + 1] {
-                        EvalArg::Val(value) => value.clone(),
-                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
-                    };
-                    criteria_ranges.push(range);
-                    criteria.push(criterion);
-                }
-                let len = expected_len.unwrap_or(0);
-                let mut sum = 0.0;
-                let mut count = 0usize;
-                let mut extrema: Option<f64> = None;
-                for index in 0..len {
-                    if !criteria_ranges.iter().zip(criteria.iter())
-                        .all(|(range, criterion)| criteria_matches(&range[index], criterion)) {
-                        continue;
-                    }
-                    if name == "COUNTIFS" { count += 1; continue; }
-                    let value = &sum_values.as_ref().expect("sum range required")[index];
-                    match value {
-                        FVal::Num(number) => {
-                            sum += number;
-                            count += 1;
-                            extrema = Some(match extrema {
-                                Some(current) if name == "MAXIFS" => current.max(*number),
-                                Some(current) if name == "MINIFS" => current.min(*number),
-                                Some(current) => current,
-                                None => *number,
-                            });
-                        }
-                        FVal::Err(error) => return FVal::Err(error),
-                        _ => {}
-                    }
-                }
-                match name {
-                    "COUNTIFS" => FVal::Num(count as f64),
-                    "AVERAGEIFS" if count == 0 => FVal::Err("#DIV/0!"),
-                    "AVERAGEIFS" => FVal::Num(sum / count as f64),
-                    "MAXIFS" | "MINIFS" => FVal::Num(extrema.unwrap_or(0.0)),
-                    _ => FVal::Num(sum),
-                }
-            }
-            _ => FVal::Err("#VALUE!"),
-        }
-    }
-
-    fn range_bounds(arg: &EvalArg) -> Result<(usize, usize, usize, usize, usize), &'static str> {
-        match arg {
-            EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                Ok((*sheet_idx, *r0, *c0, *r1, *c1))
-            }
-            EvalArg::Val(_) => Err("#VALUE!"),
-        }
-    }
-
-    fn range_shape(arg: &EvalArg) -> Result<(usize, usize), &'static str> {
-        match arg {
-            EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
-                Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
-            }
-            EvalArg::Val(_) => Err("#VALUE!"),
-        }
-    }
-
-    fn eval_lookup_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
-        match name {
-            "INDEX" => {
-                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
-                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[0]) {
-                    Ok(bounds) => bounds,
-                    Err(error) => return FVal::Err(error),
-                };
-                let Some(row_arg) = scalar_arg(args, 1) else { return FVal::Err("#VALUE!"); };
-                let Ok(row_num) = row_arg.as_num() else { return FVal::Err("#VALUE!"); };
-                let col_num = match args.get(2) {
-                    Some(EvalArg::Val(value)) => match value.as_num() {
-                        Ok(number) => number,
-                        Err(error) => return FVal::Err(error),
-                    },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
-                    None => 1.0,
-                };
-                if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
-                let row = r0.saturating_add(row_num as usize - 1);
-                let col = c0.saturating_add(col_num as usize - 1);
-                if row > r1 || col > c1 { return FVal::Err("#REF!"); }
-                self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))
-            }
-            "MATCH" => {
-                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
-                let lookup = match scalar_arg(args, 0) {
-                    Some(value) => value.clone(),
-                    None => return FVal::Err("#VALUE!"),
-                };
-                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
-                    Ok(bounds) => bounds,
-                    Err(error) => return FVal::Err(error),
-                };
-                if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
-                let match_type = match args.get(2) {
-                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
-                    None => 1,
-                };
-                if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
-                let length = if r0 == r1 { c1 - c0 + 1 } else { r1 - r0 + 1 };
-                let mut best: Option<(usize, FVal)> = None;
-                for offset in 0..length {
-                    let row = if r0 == r1 { r0 } else { r0 + offset };
-                    let col = if r0 == r1 { c0 + offset } else { c0 };
-                    let value = self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
-                    if match_type == 0 {
-                        if criteria_matches(&value, &lookup) { return FVal::Num((offset + 1) as f64); }
-                        continue;
-                    }
-                    let ordering = compare_fvals(&value, &lookup);
-                    let eligible = match (match_type, ordering) {
-                        (1, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
-                        (-1, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
-                        _ => false,
-                    };
-                    if eligible {
-                        let replace = best.as_ref().is_none_or(|(_, current)| {
-                            match (match_type, compare_fvals(&value, current)) {
-                                (1, Some(std::cmp::Ordering::Greater)) => true,
-                                (-1, Some(std::cmp::Ordering::Less)) => true,
-                                _ => false,
-                            }
-                        });
-                        if replace { best = Some((offset + 1, value)); }
-                    }
-                }
-                best.map(|(position, _)| FVal::Num(position as f64)).unwrap_or(FVal::Err("#N/A"))
-            }
-            "VLOOKUP" | "HLOOKUP" => {
-                if !(3..=4).contains(&args.len()) { return FVal::Err("#VALUE!"); }
-                let lookup = match scalar_arg(args, 0) {
-                    Some(value) => value.clone(),
-                    None => return FVal::Err("#VALUE!"),
-                };
-                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
-                    Ok(bounds) => bounds,
-                    Err(error) => return FVal::Err(error),
-                };
-                let index = match scalar_arg(args, 2).and_then(|value| value.as_num().ok()) {
-                    Some(value) if value >= 1.0 => value as usize,
-                    _ => return FVal::Err("#VALUE!"),
-                };
-                let approximate = match args.get(3) {
-                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
-                    None => true,
-                };
-                let vertical = name == "VLOOKUP";
-                let max_index = if vertical { c1 - c0 + 1 } else { r1 - r0 + 1 };
-                if index > max_index { return FVal::Err("#REF!"); }
-                let length = if vertical { r1 - r0 + 1 } else { c1 - c0 + 1 };
-                let mut best: Option<(usize, FVal)> = None;
-                for offset in 0..length {
-                    let row = if vertical { r0 + offset } else { r0 };
-                    let col = if vertical { c0 } else { c0 + offset };
-                    let candidate = self.eval_cell(sheet_idx, row, col)
-                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
-                    if criteria_matches(&candidate, &lookup) {
-                        let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
-                        let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
-                        return self.eval_cell(sheet_idx, result_row, result_col)
-                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col));
-                    }
-                    if approximate {
-                        let eligible = matches!(compare_fvals(&candidate, &lookup),
-                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
-                        if eligible {
-                            let replace = best.as_ref().is_none_or(|(_, current)| {
-                                matches!(compare_fvals(&candidate, current), Some(std::cmp::Ordering::Greater))
-                            });
-                            if replace { best = Some((offset, candidate)); }
-                        }
-                    }
-                }
-                if let Some((offset, _)) = best {
-                    let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
-                    let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
-                    self.eval_cell(sheet_idx, result_row, result_col)
-                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col))
-                } else { FVal::Err("#N/A") }
-            }
-            _ => FVal::Err("#VALUE!"),
-        }
-    }
-
-    fn eval_sumproduct(&mut self, args: &[EvalArg]) -> FVal {
-        if args.is_empty() { return FVal::Err("#VALUE!"); }
-        let mut arrays: Vec<Vec<FVal>> = Vec::new();
-        let mut scalar_flags = Vec::new();
-        let mut range_length: Option<usize> = None;
-        let mut range_shape: Option<(usize, usize)> = None;
-        for arg in args {
-            match arg {
-                EvalArg::Range { .. } => {
-                    let shape = match Self::range_shape(arg) {
-                        Ok(shape) => shape,
-                        Err(error) => return FVal::Err(error),
-                    };
-                    if range_shape.is_some_and(|expected| expected != shape) {
-                        return FVal::Err("#VALUE!");
-                    }
-                    range_shape = Some(shape);
-                    let values = match self.values_for_range(arg) {
-                        Ok(values) => values,
-                        Err(error) => return FVal::Err(error),
-                    };
-                    if range_length.is_some_and(|length| length != values.len()) {
-                        return FVal::Err("#VALUE!");
-                    }
-                    range_length = Some(values.len());
-                    arrays.push(values);
-                    scalar_flags.push(false);
-                }
-                EvalArg::Val(value) => {
-                    arrays.push(vec![value.clone()]);
-                    scalar_flags.push(true);
-                }
-            }
-        }
-        let length = range_length.unwrap_or(1);
-        let mut total = 0.0;
-        for index in 0..length {
-            let mut product = 1.0;
-            for (values, scalar) in arrays.iter().zip(scalar_flags.iter()) {
-                let value = &values[if *scalar { 0 } else { index }];
-                match value {
-                    FVal::Num(number) => product *= number,
-                    FVal::Bool(boolean) => product *= if *boolean { 1.0 } else { 0.0 },
-                    FVal::Err(error) => return FVal::Err(error),
-                    _ => product = 0.0,
-                }
-            }
-            total += product;
-        }
-        FVal::Num(total)
-    }
-
-    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
-        match name {
             "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
                 Ok(self.eval_criteria_function(name, &args))
             }
