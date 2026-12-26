@@ -4187,6 +4187,18 @@ fn blank_cell_has_visible_style(style: &CellStyle) -> bool {
         || style.border_bottom.style != BorderStyle::None
 }
 
+fn blank_cell_visible_style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
+    expected.bg_color == actual.bg_color
+        && expected.border_top.style == actual.border_top.style
+        && expected.border_bottom.style == actual.border_bottom.style
+        && expected.border_left.style == actual.border_left.style
+        && expected.border_right.style == actual.border_right.style
+        && expected.border_top.color.is_none_or(|value| actual.border_top.color == Some(value))
+        && expected.border_bottom.color.is_none_or(|value| actual.border_bottom.color == Some(value))
+        && expected.border_left.color.is_none_or(|value| actual.border_left.color == Some(value))
+        && expected.border_right.color.is_none_or(|value| actual.border_right.color == Some(value))
+}
+
 fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
     // Excel/XlsxWriter 的格式语义：缩进会覆盖不兼容的水平对齐；同时设置 wrapText 与
     // shrinkToFit 时，写入器优先保留自动换行。此两种冲突组合按实际生效属性校验。
@@ -4275,13 +4287,12 @@ fn verify_saved_styles(
                     .ok_or_else(|| format!("样式校验失败：源工作表 [{}] 单元格 {}{} 引用了不存在的样式索引 {}",
                         sheet.name, col_to_excel_name(col_index), row_index + 1, cell.style_idx))?;
                 // Empty cells often carry irrelevant font/alignment/number-format metadata.
-                // Do not block export for those non-visible differences; still verify fills
-                // and borders because they remain visible even when the cell has no value.
-                if cell.kind == CellKind::Empty
+                // Verify only their visible fill/border properties; content cells still get
+                // the complete style comparison below.
+                let is_blank = cell.kind == CellKind::Empty
                     && cell.text.is_empty()
-                    && !sheet.formulas.contains_key(&(row_index, col_index))
-                    && !blank_cell_has_visible_style(expected_style)
-                {
+                    && !sheet.formulas.contains_key(&(row_index, col_index));
+                if is_blank && !blank_cell_has_visible_style(expected_style) {
                     continue;
                 }
                 let actual_id = actual_cell_styles.get(&(row_index, col_index))
@@ -4290,7 +4301,12 @@ fn verify_saved_styles(
                 let actual_style = actual_styles.get(*actual_id)
                     .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 引用了不存在的 XLSX 样式 {}",
                         col_to_excel_name(col_index), row_index + 1, actual_id))?;
-                if !style_is_preserved(expected_style, actual_style) {
+                let preserved = if is_blank {
+                    blank_cell_visible_style_is_preserved(expected_style, actual_style)
+                } else {
+                    style_is_preserved(expected_style, actual_style)
+                };
+                if !preserved {
                     return Err(format!(
                         "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
                         col_to_excel_name(col_index), row_index + 1
@@ -6997,6 +7013,13 @@ mod export_fallback_regression_tests {
         style.bg_color = None;
         style.border_bottom.style = BorderStyle::Thin;
         assert!(blank_cell_has_visible_style(&style));
+
+        let mut actual = style.clone();
+        actual.font_size = None;
+        actual.h_align = HAlign::Right;
+        assert!(blank_cell_visible_style_is_preserved(&style, &actual));
+        actual.border_bottom.style = BorderStyle::None;
+        assert!(!blank_cell_visible_style_is_preserved(&style, &actual));
     }
 }
 
