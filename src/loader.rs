@@ -4147,6 +4147,8 @@ fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
 }
 
 fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
+    // Excel/XlsxWriter 的格式语义：缩进会覆盖不兼容的水平对齐；同时设置 wrapText 与
+    // shrinkToFit 时，写入器优先保留自动换行。此两种冲突组合按实际生效属性校验。
     expected.bold == actual.bold
         && expected.italic == actual.italic
         && expected.underline == actual.underline
