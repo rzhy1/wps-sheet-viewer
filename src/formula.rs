@@ -572,6 +572,10 @@ impl<'a> Evaluator<'a> {
                 *p += 1;
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
+                    let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA") {
+                        return self.parse_lazy_function(&upper, t, p);
+                    }
                     let mut args = Vec::new();
                     if t.get(*p) != Some(&Tok::RParen) {
                         loop {
@@ -585,13 +589,100 @@ impl<'a> Evaluator<'a> {
                     }
                     if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
                     *p += 1;
-                    self.eval_function(&name.to_ascii_uppercase(), args)
+                    self.eval_function(&upper, args)
                 } else if name.eq_ignore_ascii_case("TRUE") {
                     Ok(FVal::Bool(true))
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
                 } else {
                     Err(())
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// 跳过当前函数参数而不求值；用于 IF/IFERROR/IFNA 的惰性分支。
+    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+        let start = *p;
+        let mut depth = 0usize;
+        while let Some(token) = t.get(*p) {
+            match token {
+                Tok::LParen => depth += 1,
+                Tok::RParen if depth == 0 => break,
+                Tok::RParen => depth -= 1,
+                Tok::Comma if depth == 0 => break,
+                _ => {}
+            }
+            *p += 1;
+        }
+        if *p == start { Err(()) } else { Ok(()) }
+    }
+
+    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+        let first = self.parse_fn_arg(t, p)?;
+        if t.get(*p) != Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
+        *p += 1;
+        match name {
+            "IF" => {
+                let condition = match first {
+                    EvalArg::Val(value) => value.as_bool(),
+                    EvalArg::Range { .. } => Err("#VALUE!"),
+                };
+                match condition {
+                    Ok(true) => {
+                        let selected = self.parse_fn_arg(t, p)?;
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            self.skip_fn_argument(t, p)?;
+                        }
+                        match selected {
+                            EvalArg::Val(value) => Ok(value),
+                            EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        }
+                    }
+                    Ok(false) => {
+                        self.skip_fn_argument(t, p)?;
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            match self.parse_fn_arg(t, p)? {
+                                EvalArg::Val(value) => Ok(value),
+                                EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                            }
+                        } else {
+                            Ok(FVal::Bool(false))
+                        }
+                    }
+                    Err(error) => {
+                        self.skip_fn_argument(t, p)?;
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            self.skip_fn_argument(t, p)?;
+                        }
+                        Ok(FVal::Err(error))
+                    }
+                }
+            }
+            "IFERROR" | "IFNA" => {
+                let should_fallback = match &first {
+                    EvalArg::Val(FVal::Err(error)) if name == "IFERROR" => {
+                        let _ = error;
+                        true
+                    }
+                    EvalArg::Val(FVal::Err("#N/A")) if name == "IFNA" => true,
+                    _ => false,
+                };
+                if should_fallback {
+                    match self.parse_fn_arg(t, p)? {
+                        EvalArg::Val(value) => Ok(value),
+                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                    }
+                } else {
+                    self.skip_fn_argument(t, p)?;
+                    match first {
+                        EvalArg::Val(value) => Ok(value),
+                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                    }
                 }
             }
             _ => Err(()),
@@ -702,8 +793,126 @@ impl<'a> Evaluator<'a> {
         vals
     }
 
+    fn values_for_range(&mut self, arg: &EvalArg) -> Result<Vec<FVal>, &'static str> {
+        match arg {
+            EvalArg::Range { .. } => Ok(self.collect_all_values(std::slice::from_ref(arg))),
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn eval_criteria_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
+        match name {
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let criteria_values = match self.values_for_range(&args[0]) {
+                    Ok(values) => values,
+                    Err(error) => return FVal::Err(error),
+                };
+                let criteria = match &args[1] {
+                    EvalArg::Val(value) => value,
+                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                };
+                let sum_values = if args.len() == 3 {
+                    match self.values_for_range(&args[2]) {
+                        Ok(values) if values.len() == criteria_values.len() => values,
+                        Ok(_) => return FVal::Err("#VALUE!"),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else {
+                    criteria_values.clone()
+                };
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                for (test, value) in criteria_values.iter().zip(sum_values.iter()) {
+                    if !criteria_matches(test, criteria) { continue; }
+                    if name == "COUNTIF" { count += 1; continue; }
+                    match value {
+                        FVal::Num(number) => { sum += number; count += 1; }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIF" => FVal::Num(count as f64),
+                    "AVERAGEIF" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIF" => FVal::Num(sum / count as f64),
+                    _ => FVal::Num(sum),
+                }
+            }
+            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                let needs_sum_range = name != "COUNTIFS";
+                let first_pair = if needs_sum_range { 1 } else { 0 };
+                if args.len() < first_pair + 2 || (args.len() - first_pair) % 2 != 0 {
+                    return FVal::Err("#VALUE!");
+                }
+                let sum_values = if needs_sum_range {
+                    match self.values_for_range(&args[0]) {
+                        Ok(values) => Some(values),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
+                let mut criteria_ranges = Vec::new();
+                let mut criteria = Vec::new();
+                let mut expected_len = sum_values.as_ref().map(Vec::len);
+                for pair in (first_pair..args.len()).step_by(2) {
+                    let range = match self.values_for_range(&args[pair]) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_len.is_some_and(|len| len != range.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_len = Some(range.len());
+                    let criterion = match &args[pair + 1] {
+                        EvalArg::Val(value) => value.clone(),
+                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                    };
+                    criteria_ranges.push(range);
+                    criteria.push(criterion);
+                }
+                let len = expected_len.unwrap_or(0);
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                let mut extrema: Option<f64> = None;
+                for index in 0..len {
+                    if !criteria_ranges.iter().zip(criteria.iter())
+                        .all(|(range, criterion)| criteria_matches(&range[index], criterion)) {
+                        continue;
+                    }
+                    if name == "COUNTIFS" { count += 1; continue; }
+                    let value = &sum_values.as_ref().expect("sum range required")[index];
+                    match value {
+                        FVal::Num(number) => {
+                            sum += number;
+                            count += 1;
+                            extrema = Some(match extrema {
+                                Some(current) if name == "MAXIFS" => current.max(*number),
+                                Some(current) if name == "MINIFS" => current.min(*number),
+                                Some(current) => current,
+                                None => *number,
+                            });
+                        }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIFS" => FVal::Num(count as f64),
+                    "AVERAGEIFS" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIFS" => FVal::Num(sum / count as f64),
+                    "MAXIFS" | "MINIFS" => FVal::Num(extrema.unwrap_or(0.0)),
+                    _ => FVal::Num(sum),
+                }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }
+    }
+
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
         match name {
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                Ok(self.eval_criteria_function(name, &args))
+            }
             "SUM" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().sum()),
                 Err(e) => FVal::Err(e),
@@ -879,6 +1088,94 @@ impl<'a> Evaluator<'a> {
             _ => Err(()),
         }
     }
+}
+
+fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
+    if let FVal::Err(_) = value { return false; }
+    let raw = criteria.as_text();
+    let (operator, expected) = if let Some(rest) = raw.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = raw.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = raw.strip_prefix("<>") {
+        ("<>", rest)
+    } else if let Some(rest) = raw.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = raw.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = raw.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("=", raw.as_str())
+    };
+
+    let expected_number = expected.trim().parse::<f64>().ok();
+    let actual_number = match value {
+        FVal::Num(number) => Some(*number),
+        FVal::Bool(boolean) => Some(if *boolean { 1.0 } else { 0.0 }),
+        FVal::Empty => Some(0.0),
+        FVal::Text(text) => text.trim().parse::<f64>().ok(),
+        FVal::Err(_) => None,
+    };
+    if let (Some(actual), Some(wanted)) = (actual_number, expected_number) {
+        return match operator {
+            "=" => actual == wanted,
+            "<>" => actual != wanted,
+            ">" => actual > wanted,
+            ">=" => actual >= wanted,
+            "<" => actual < wanted,
+            "<=" => actual <= wanted,
+            _ => false,
+        };
+    }
+
+    let actual = value.as_text().to_lowercase();
+    let wanted = expected.to_lowercase();
+    if wanted.contains('*') || wanted.contains('?') || wanted.contains('~') {
+        let matched = wildcard_match(&wanted, &actual);
+        return if operator == "<>" { !matched } else { matched };
+    }
+    let equal = actual == wanted;
+    match operator {
+        "=" => equal,
+        "<>" => !equal,
+        ">" => actual > wanted,
+        ">=" => actual >= wanted,
+        "<" => actual < wanted,
+        "<=" => actual <= wanted,
+        _ => false,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            tokens.push(chars.next().unwrap_or('~'));
+        } else {
+            tokens.push(ch);
+        }
+    }
+    let text: Vec<char> = text.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for token in tokens {
+        let mut current = vec![false; text.len() + 1];
+        if token == '*' {
+            current[0] = previous[0];
+            for index in 1..=text.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=text.len() {
+                current[index] = previous[index - 1]
+                    && (token == '?' || token == text[index - 1]);
+            }
+        }
+        previous = current;
+    }
+    previous[text.len()]
 }
 
 fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
