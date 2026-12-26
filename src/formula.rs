@@ -1122,6 +1122,157 @@ impl<'a> Evaluator<'a> {
 
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
         match name {
+            "DATE" => {
+                if args.len() != 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(year), Some(month), Some(day)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(mut year), Ok(month), Ok(day)) = (year.as_num(), month.as_num(), day.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                year = year.trunc();
+                if (0.0..1900.0).contains(&year) { year += 1900.0; }
+                Ok(excel_serial_from_date(year as i32, month.trunc() as i32, day.trunc() as i32)
+                    .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
+            }
+            "YEAR" | "MONTH" | "DAY" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num().ok().and_then(excel_date_parts) {
+                    Some((year, month, day)) => FVal::Num(match name {
+                        "YEAR" => year as f64,
+                        "MONTH" => month as f64,
+                        _ => day as f64,
+                    }),
+                    None => FVal::Err("#NUM!"),
+                })
+            }
+            "TIME" => {
+                if args.len() != 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(hour), Some(minute), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(hour), Ok(minute), Ok(second)) = (hour.as_num(), minute.as_num(), second.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                if hour < 0.0 || minute < 0.0 || second < 0.0 { return Ok(FVal::Err("#NUM!")); }
+                let seconds = (hour.trunc() * 3600.0 + minute.trunc() * 60.0 + second.trunc()).rem_euclid(86_400.0);
+                Ok(FVal::Num(seconds / 86_400.0))
+            }
+            "HOUR" | "MINUTE" | "SECOND" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num() {
+                    Ok(number) if number >= 0.0 && number.is_finite() => {
+                        let seconds = (number.fract() * 86_400.0).round() as i64;
+                        FVal::Num(match name {
+                            "HOUR" => (seconds / 3600) % 24,
+                            "MINUTE" => (seconds / 60) % 60,
+                            _ => seconds % 60,
+                        } as f64)
+                    }
+                    Ok(_) => FVal::Err("#NUM!"),
+                    Err(error) => FVal::Err(error),
+                })
+            }
+            "DAYS" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(end), Some(start)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match (end.as_num(), start.as_num()) {
+                    (Ok(end), Ok(start)) => FVal::Num((end - start).trunc()),
+                    (Err(error), _) | (_, Err(error)) => FVal::Err(error),
+                })
+            }
+            "WEEKDAY" | "WEEKNUM" => {
+                if args.is_empty() || args.len() > 2 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let Ok(serial) = value.as_num() else { return Ok(FVal::Err("#VALUE!")); };
+                let Some((year, _, _)) = excel_date_parts(serial) else { return Ok(FVal::Err("#NUM!")); };
+                let return_type = match args.get(1) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return Ok(FVal::Err(error)) },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => if name == "WEEKDAY" { 1 } else { 1 },
+                };
+                let day_serial = serial.floor() as i64;
+                let sunday_zero = (day_serial + 6).rem_euclid(7) as i32;
+                if name == "WEEKDAY" {
+                    let result = match return_type {
+                        1 => sunday_zero + 1,
+                        2 => (sunday_zero + 6).rem_euclid(7) + 1,
+                        3 => (sunday_zero + 6).rem_euclid(7),
+                        11..=17 => (sunday_zero + 7 - (return_type - 11)).rem_euclid(7) + 1,
+                        _ => return Ok(FVal::Err("#NUM!")),
+                    };
+                    Ok(FVal::Num(result as f64))
+                } else {
+                    if return_type != 1 && return_type != 2 { return Ok(FVal::Err("#NUM!")); }
+                    let jan1 = excel_serial_from_date(year, 1, 1).unwrap_or(1.0).floor() as i64;
+                    let jan1_weekday = if return_type == 1 { (jan1 + 6).rem_euclid(7) } else { (jan1 + 5).rem_euclid(7) };
+                    let day_of_year = day_serial - jan1 + 1;
+                    Ok(FVal::Num(((day_of_year + jan1_weekday - 1) / 7 + 1) as f64))
+                }
+            }
+            "DATEVALUE" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(parse_date_text(&value.as_text()).map(FVal::Num).unwrap_or(FVal::Err("#VALUE!")))
+            }
+            "EDATE" | "EOMONTH" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(start), Some(months)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(start), Ok(months)) = (start.as_num(), months.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(shift_excel_month(start, months.trunc() as i32, name == "EOMONTH")
+                    .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
+            }
+            "TODAY" | "NOW" => {
+                if !args.is_empty() { return Ok(FVal::Err("#VALUE!")); }
+                let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs_f64()).unwrap_or(0.0);
+                let serial = 25_569.0 + seconds / 86_400.0;
+                Ok(FVal::Num(if name == "TODAY" { serial.floor() } else { serial }))
+            }
+            "NETWORKDAYS" | "WORKDAY" => {
+                if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(first), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(first), Ok(second)) = (first.as_num(), second.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                let holidays: HashSet<i64> = if let Some(arg) = args.get(2) {
+                    self.collect_all_values(std::slice::from_ref(arg)).into_iter()
+                        .filter_map(|value| value.as_num().ok().map(|number| number.floor() as i64)).collect()
+                } else { HashSet::new() };
+                if name == "NETWORKDAYS" {
+                    let start = first.floor() as i64;
+                    let end = second.floor() as i64;
+                    let direction = if end < start { -1.0 } else { 1.0 };
+                    let (low, high) = if end < start { (end, start) } else { (start, end) };
+                    let count = (low..=high).filter(|day| {
+                        let weekday = (*day + 6).rem_euclid(7);
+                        weekday < 5 && !holidays.contains(day)
+                    }).count() as f64;
+                    Ok(FVal::Num(count * direction))
+                } else {
+                    let mut day = first.floor() as i64;
+                    let mut remaining = second.trunc() as i64;
+                    let direction = if remaining < 0 { -1 } else { 1 };
+                    while remaining != 0 {
+                        day += direction;
+                        let weekday = (day + 6).rem_euclid(7);
+                        if weekday < 5 && !holidays.contains(&day) {
+                            remaining -= direction;
+                        }
+                    }
+                    if second == 0.0 {
+                        let weekday = (day + 6).rem_euclid(7);
+                        if weekday >= 5 || holidays.contains(&day) {
+                            loop {
+                                day += 1;
+                                let weekday = (day + 6).rem_euclid(7);
+                                if weekday < 5 && !holidays.contains(&day) { break; }
+                            }
+                        }
+                    }
+                    Ok(FVal::Num(day as f64))
+                }
+            }
             "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
             "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
             "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
@@ -1538,6 +1689,84 @@ impl<'a> Evaluator<'a> {
             _ => Err(()),
         }
     }
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let year = year - i32::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = month as i32 + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day as i32 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era as i64 * 146_097 + day_of_era as i64 - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = (days - era * 146_097) as i32;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era as i32 * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i32::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn excel_serial_from_date(year: i32, month: i32, day: i32) -> Option<f64> {
+    let month_index = month as i64 - 1;
+    let year = year as i64 + month_index.div_euclid(12);
+    let month = month_index.rem_euclid(12) as u32 + 1;
+    if !(1900..=9999).contains(&year) || day < -31 || day > 366 { return None; }
+    if year == 1900 && month == 2 && day == 29 { return Some(60.0); }
+    let base = days_from_civil(1899, 12, 31);
+    let target = days_from_civil(year as i32, month, 1) + day as i64 - 1;
+    let serial = target - base;
+    Some((serial + i64::from(target >= days_from_civil(1900, 3, 1))) as f64)
+}
+
+fn excel_date_parts(serial: f64) -> Option<(i32, u32, u32)> {
+    if !serial.is_finite() || !(0.0..=2_958_465.0).contains(&serial) { return None; }
+    let whole = serial.floor() as i64;
+    if whole == 60 { return Some((1900, 2, 29)); }
+    let adjusted = if whole > 60 { whole - 1 } else { whole };
+    Some(civil_from_days(days_from_civil(1899, 12, 31) + adjusted))
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn shift_excel_month(serial: f64, months: i32, end_of_month: bool) -> Option<f64> {
+    let (year, month, day) = excel_date_parts(serial)?;
+    let index = year.checked_mul(12)?.checked_add(month as i32 - 1)?.checked_add(months)?;
+    let target_year = index.div_euclid(12);
+    let target_month = index.rem_euclid(12) as u32 + 1;
+    let target_day = if end_of_month { days_in_month(target_year, target_month) } else { day.min(days_in_month(target_year, target_month)) };
+    excel_serial_from_date(target_year, target_month as i32, target_day as i32)
+}
+
+fn parse_date_text(value: &str) -> Option<f64> {
+    let parts: Vec<_> = value.trim().split(['-', '/', '.']).collect();
+    if parts.len() != 3 { return None; }
+    let (year, month, day) = if parts[0].len() >= 4 {
+        (parts[0].parse::<i32>().ok()?, parts[1].parse::<i32>().ok()?, parts[2].parse::<i32>().ok()?)
+    } else {
+        let month = parts[0].parse::<i32>().ok()?;
+        let day = parts[1].parse::<i32>().ok()?;
+        let mut year = parts[2].parse::<i32>().ok()?;
+        if year < 100 { year += if year < 30 { 2000 } else { 1900 }; }
+        (year, month, day)
+    };
+    excel_serial_from_date(year, month, day)
 }
 
 fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
@@ -2156,6 +2385,38 @@ mod ref_error_tests {
         assert_eq!(row[1].text, "1");
         assert_eq!(row[2].text, "1");
         assert_eq!(row[3].text, "a b");
+    }
+
+    #[test]
+    fn evaluates_excel_date_and_workday_functions() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=DATE(2024,2,29)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=YEAR(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=MONTH(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=DAY(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=WEEKDAY(A1,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=DATE(1900,2,29)");
+        set_formula(&mut workbook.sheets[idx], 0, 6, "=DATEVALUE(\"2024-02-29\")");
+        set_formula(&mut workbook.sheets[idx], 0, 7, "=EOMONTH(DATE(2024,1,1),1)");
+        set_formula(&mut workbook.sheets[idx], 0, 8, "=NETWORKDAYS(DATE(2024,3,1),DATE(2024,3,4))");
+        set_formula(&mut workbook.sheets[idx], 0, 9, "=WORKDAY(DATE(2024,3,1),1)");
+        set_formula(&mut workbook.sheets[idx], 0, 10, "=HOUR(TIME(12,30,0))");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "45351");
+        assert_eq!(row[1].text, "2024");
+        assert_eq!(row[2].text, "2");
+        assert_eq!(row[3].text, "29");
+        assert_eq!(row[4].text, "4");
+        assert_eq!(row[5].text, "60");
+        assert_eq!(row[6].text, "45351");
+        assert_eq!(row[7].text, "45351");
+        assert_eq!(row[8].text, "2");
+        assert_eq!(row[9].text, "45353");
+        assert_eq!(row[10].text, "12");
     }
 
 }
