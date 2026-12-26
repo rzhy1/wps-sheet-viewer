@@ -4014,11 +4014,14 @@ mod formula_semantics_hardening_tests {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
         set_formula(&mut wb.sheets[s],0,0,"=EXP(1000)");
         set_formula(&mut wb.sheets[s],0,1,"=1/0");
+        set_formula(&mut wb.sheets[s],0,2,"=SUM(1e308,1e308)");
         recalculate_workbook(&mut wb);
         assert_eq!(wb.sheets[s].rows[0][0].text,"#NUM!");
         assert_eq!(wb.sheets[s].rows[0][0].kind,CellKind::Error);
         assert_eq!(wb.sheets[s].rows[0][1].text,"#DIV/0!");
         assert_eq!(wb.sheets[s].rows[0][1].kind,CellKind::Error);
+        assert_eq!(wb.sheets[s].rows[0][2].text,"#NUM!");
+        assert_eq!(wb.sheets[s].rows[0][2].kind,CellKind::Error);
     }
 
     #[test]
