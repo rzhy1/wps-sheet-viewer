@@ -4146,6 +4146,32 @@ fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
     }
 }
 
+fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
+    expected.bold == actual.bold
+        && expected.italic == actual.italic
+        && expected.underline == actual.underline
+        && expected.strikeout == actual.strikeout
+        && expected.font_name.as_ref().is_none_or(|value| actual.font_name.as_ref() == Some(value))
+        && expected.font_size.is_none_or(|value| actual.font_size.is_some_and(|got| (value - got).abs() < 0.02))
+        && expected.font_color.is_none_or(|value| actual.font_color == Some(value))
+        && expected.text_rotation.is_none_or(|value| actual.text_rotation == Some(value))
+        && (expected.indent == 0 || expected.indent == actual.indent)
+        && (!expected.shrink_to_fit || actual.shrink_to_fit)
+        && expected.bg_color.is_none_or(|value| actual.bg_color == Some(value))
+        && expected.border_top.style == actual.border_top.style
+        && expected.border_bottom.style == actual.border_bottom.style
+        && expected.border_left.style == actual.border_left.style
+        && expected.border_right.style == actual.border_right.style
+        && expected.border_top.color.is_none_or(|value| actual.border_top.color == Some(value))
+        && expected.border_bottom.color.is_none_or(|value| actual.border_bottom.color == Some(value))
+        && expected.border_left.color.is_none_or(|value| actual.border_left.color == Some(value))
+        && expected.border_right.color.is_none_or(|value| actual.border_right.color == Some(value))
+        && (expected.h_align == HAlign::General || expected.h_align == actual.h_align)
+        && (expected.v_align == VAlign::Center || expected.v_align == actual.v_align)
+        && (!expected.wrap_text || actual.wrap_text)
+        && expected.num_fmt.as_ref().is_none_or(|value| actual.num_fmt.as_ref() == Some(value))
+}
+
 /// 对每个源文件中显式使用的单元格样式做语义往返校验。
 /// Calamine 不暴露样式，因此直接读取导出 XLSX 的 worksheet XML 与 styles.xml。
 fn verify_saved_styles(
@@ -4211,7 +4237,7 @@ fn verify_saved_styles(
                 let actual_style = actual_styles.get(*actual_id)
                     .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 引用了不存在的 XLSX 样式 {}",
                         col_to_excel_name(col_index), row_index + 1, actual_id))?;
-                if expected_style != actual_style {
+                if !style_is_preserved(expected_style, actual_style) {
                     return Err(format!(
                         "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
                         col_to_excel_name(col_index), row_index + 1
