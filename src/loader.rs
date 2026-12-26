@@ -4234,27 +4234,44 @@ fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String 
             if $different { differences.push($name.to_string()); }
         };
     }
+    // 与 style_is_preserved 使用相同的“源值存在时才强制校验”规则，
+    // 避免把写入器补齐的默认属性误报为真正差异。
     compare!("bold", expected.bold != actual.bold);
     compare!("italic", expected.italic != actual.italic);
     compare!("underline", expected.underline != actual.underline);
     compare!("strikeout", expected.strikeout != actual.strikeout);
-    compare!("font_name", expected.font_name != actual.font_name);
-    compare!("font_size", expected.font_size.zip(actual.font_size)
-        .is_some_and(|(a, b)| (a - b).abs() >= 0.02)
-        || (expected.font_size.is_some() != actual.font_size.is_some()));
-    compare!("font_color", expected.font_color != actual.font_color);
-    compare!("text_rotation", expected.text_rotation != actual.text_rotation);
-    compare!("indent", expected.indent != actual.indent);
-    compare!("shrink_to_fit", expected.shrink_to_fit != actual.shrink_to_fit);
-    compare!("fill", expected.bg_color != actual.bg_color);
-    compare!("border_top", expected.border_top != actual.border_top);
-    compare!("border_bottom", expected.border_bottom != actual.border_bottom);
-    compare!("border_left", expected.border_left != actual.border_left);
-    compare!("border_right", expected.border_right != actual.border_right);
-    compare!("horizontal_alignment", expected.h_align != actual.h_align);
-    compare!("vertical_alignment", expected.v_align != actual.v_align);
-    compare!("wrap_text", expected.wrap_text != actual.wrap_text);
-    compare!("number_format", expected.num_fmt != actual.num_fmt);
+    compare!("font_name", expected.font_name.as_ref()
+        .is_some_and(|value| actual.font_name.as_ref() != Some(value)));
+    compare!("font_size", expected.font_size
+        .is_some_and(|value| actual.font_size.is_none_or(|got| (value - got).abs() >= 0.02)));
+    compare!("font_color", expected.font_color
+        .is_some_and(|value| actual.font_color != Some(value)));
+    compare!("text_rotation", expected.text_rotation
+        .is_some_and(|value| actual.text_rotation != Some(value)));
+    compare!("indent", expected.indent != 0 && expected.indent != actual.indent);
+    compare!("shrink_to_fit", expected.shrink_to_fit
+        && !actual.shrink_to_fit && !expected.wrap_text);
+    compare!("fill", expected.bg_color
+        .is_some_and(|value| actual.bg_color != Some(value)));
+    compare!("border_top_style", expected.border_top.style != actual.border_top.style);
+    compare!("border_bottom_style", expected.border_bottom.style != actual.border_bottom.style);
+    compare!("border_left_style", expected.border_left.style != actual.border_left.style);
+    compare!("border_right_style", expected.border_right.style != actual.border_right.style);
+    compare!("border_top_color", expected.border_top.color
+        .is_some_and(|value| actual.border_top.color != Some(value)));
+    compare!("border_bottom_color", expected.border_bottom.color
+        .is_some_and(|value| actual.border_bottom.color != Some(value)));
+    compare!("border_left_color", expected.border_left.color
+        .is_some_and(|value| actual.border_left.color != Some(value)));
+    compare!("border_right_color", expected.border_right.color
+        .is_some_and(|value| actual.border_right.color != Some(value)));
+    compare!("horizontal_alignment", expected.h_align != HAlign::General
+        && expected.indent == 0 && expected.h_align != actual.h_align);
+    compare!("vertical_alignment", expected.v_align != VAlign::Center
+        && expected.v_align != actual.v_align);
+    compare!("wrap_text", expected.wrap_text && !actual.wrap_text);
+    compare!("number_format", expected.num_fmt.as_ref()
+        .is_some_and(|value| actual.num_fmt.as_ref() != Some(value)));
     if differences.is_empty() {
         "校验规则未通过，但字段级快照未发现直接差异".to_string()
     } else {
