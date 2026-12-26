@@ -373,6 +373,7 @@ impl ViewerApp {
                                 })
                                 .unwrap_or(NumFormatMode::Auto);
                             let mut set_fmt: Option<NumFormatMode> = None;
+                            let mut toggle_percent = false;
                             let mut increase_decimal_places = false;
                             let mut decrease_decimal_places = false;
                             if ui
@@ -405,12 +406,16 @@ impl ViewerApp {
                                     egui::Button::new("%")
                                         .selected(cur_fmt == NumFormatMode::Percent),
                                 )
+                                .on_hover_text("切换百分比格式")
                                 .clicked()
                             {
-                                set_fmt = Some(NumFormatMode::Percent);
+                                toggle_percent = true;
                             }
                             if let Some(fmt) = set_fmt {
                                 self.apply_selection_number_format(fmt);
+                            }
+                            if toggle_percent {
+                                self.toggle_selection_percent_format();
                             }
                             if increase_decimal_places {
                                 self.adjust_selection_decimal_places(true);
