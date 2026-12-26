@@ -1194,20 +1194,21 @@ impl<'a> Evaluator<'a> {
                     None => if name == "WEEKDAY" { 1 } else { 1 },
                 };
                 let day_serial = serial.floor() as i64;
-                let sunday_zero = (day_serial + 6).rem_euclid(7) as i32;
+                let sunday_zero = excel_weekday_sunday_zero(day_serial) as i32;
                 if name == "WEEKDAY" {
                     let result = match return_type {
                         1 => sunday_zero + 1,
                         2 => (sunday_zero + 6).rem_euclid(7) + 1,
                         3 => (sunday_zero + 6).rem_euclid(7),
-                        11..=17 => (sunday_zero + 7 - (return_type - 11)).rem_euclid(7) + 1,
+                        11..=17 => (sunday_zero - (return_type - 10).rem_euclid(7)).rem_euclid(7) + 1,
                         _ => return Ok(FVal::Err("#NUM!")),
                     };
                     Ok(FVal::Num(result as f64))
                 } else {
                     if return_type != 1 && return_type != 2 { return Ok(FVal::Err("#NUM!")); }
                     let jan1 = excel_serial_from_date(year, 1, 1).unwrap_or(1.0).floor() as i64;
-                    let jan1_weekday = if return_type == 1 { (jan1 + 6).rem_euclid(7) } else { (jan1 + 5).rem_euclid(7) };
+                    let jan1_sunday_zero = excel_weekday_sunday_zero(jan1);
+                    let jan1_weekday = if return_type == 1 { jan1_sunday_zero } else { (jan1_sunday_zero + 6).rem_euclid(7) };
                     let day_of_year = day_serial - jan1 + 1;
                     Ok(FVal::Num(((day_of_year + jan1_weekday - 1) / 7 + 1) as f64))
                 }
@@ -1245,7 +1246,7 @@ impl<'a> Evaluator<'a> {
                     let direction = if end < start { -1.0 } else { 1.0 };
                     let (low, high) = if end < start { (end, start) } else { (start, end) };
                     let count = (low..=high).filter(|day| {
-                        let weekday = (*day + 6).rem_euclid(7);
+                        let weekday = excel_weekday_sunday_zero(*day);
                         weekday < 5 && !holidays.contains(day)
                     }).count() as f64;
                     Ok(FVal::Num(count * direction))
@@ -1255,7 +1256,7 @@ impl<'a> Evaluator<'a> {
                     let direction = if remaining < 0 { -1 } else { 1 };
                     while remaining != 0 {
                         day += direction;
-                        let weekday = (day + 6).rem_euclid(7);
+                        let weekday = excel_weekday_sunday_zero(day);
                         if weekday < 5 && !holidays.contains(&day) {
                             remaining -= direction;
                         }
@@ -1692,7 +1693,7 @@ impl<'a> Evaluator<'a> {
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let year = year - i32::from(month <= 2);
+    let year = year - if month <= 2 { 1 } else { 0 };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
     let month_prime = month as i32 + if month > 2 { -3 } else { 9 };
@@ -1711,7 +1712,7 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let month_prime = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i32::from(month <= 2);
+    year += if month <= 2 { 1 } else { 0 };
     (year, month as u32, day as u32)
 }
 
@@ -1724,7 +1725,7 @@ fn excel_serial_from_date(year: i32, month: i32, day: i32) -> Option<f64> {
     let base = days_from_civil(1899, 12, 31);
     let target = days_from_civil(year as i32, month, 1) + day as i64 - 1;
     let serial = target - base;
-    Some((serial + i64::from(target >= days_from_civil(1900, 3, 1))) as f64)
+    Some((serial + if target >= days_from_civil(1900, 3, 1) { 1 } else { 0 }) as f64)
 }
 
 fn excel_date_parts(serial: f64) -> Option<(i32, u32, u32)> {
@@ -1733,6 +1734,11 @@ fn excel_date_parts(serial: f64) -> Option<(i32, u32, u32)> {
     if whole == 60 { return Some((1900, 2, 29)); }
     let adjusted = if whole > 60 { whole - 1 } else { whole };
     Some(civil_from_days(days_from_civil(1899, 12, 31) + adjusted))
+}
+
+fn excel_weekday_sunday_zero(serial: i64) -> i64 {
+    let corrected = serial - if serial > 60 { 1 } else { 0 };
+    corrected.rem_euclid(7)
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {
@@ -2415,7 +2421,7 @@ mod ref_error_tests {
         assert_eq!(row[6].text, "45351");
         assert_eq!(row[7].text, "45351");
         assert_eq!(row[8].text, "2");
-        assert_eq!(row[9].text, "45353");
+        assert_eq!(row[9].text, "45355");
         assert_eq!(row[10].text, "12");
     }
 
