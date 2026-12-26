@@ -51,7 +51,7 @@ impl FVal {
     }
 
     fn is_non_empty(&self) -> bool {
-        !matches!(self, FVal::Empty) && !(matches!(self, FVal::Text(s) if s.is_empty()))
+        !matches!(self, FVal::Empty)
     }
 }
 
@@ -393,13 +393,7 @@ impl<'a> Evaluator<'a> {
                 "#GETTING_DATA" => "#GETTING_DATA",
                 _ => "#VALUE!",
             }),
-            CellKind::Text => {
-                if cell.text.is_empty() {
-                    FVal::Empty
-                } else {
-                    FVal::Text(cell.text.clone())
-                }
-            }
+            CellKind::Text => FVal::Text(cell.text.clone()),
             CellKind::Date => cell.date_serial
                 .map(FVal::Num)
                 .unwrap_or_else(|| {
@@ -1347,6 +1341,12 @@ impl<'a> Evaluator<'a> {
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
+            "COUNTBLANK" => {
+                let vals = self.collect_all_values(&args);
+                Ok(FVal::Num(vals.into_iter().filter(|value| {
+                    matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty())
+                }).count() as f64))
+            }
             "MIN" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().reduce(f64::min).unwrap_or(0.0)),
                 Err(e) => FVal::Err(e),
@@ -1443,10 +1443,10 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(v.as_text().to_lowercase()))
             }
             "TRIM" => {
-                let Some(EvalArg::Val(v)) = args.first() else {
-                    return Ok(FVal::Err("#VALUE!"));
-                };
-                Ok(FVal::Text(v.as_text().trim().to_string()))
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(v) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let normalized = v.as_text().split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+                Ok(FVal::Text(normalized))
             }
             "CONCAT" | "CONCATENATE" => {
                 let vals = self.collect_all_values(&args);
@@ -1648,7 +1648,7 @@ fn apply_formula_results(
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) => (clean_float(*n), CellKind::Number),
-                FVal::Text(s) => (s.clone(), if s.is_empty() { CellKind::Empty } else { CellKind::Text }),
+                FVal::Text(s) => (s.clone(), CellKind::Text),
                 FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
                 FVal::Empty => ("0".to_string(), CellKind::Number),
                 FVal::Err(e) => ((*e).to_string(), CellKind::Error),
@@ -2099,6 +2099,24 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[3][3].text, "4");
         assert_eq!(sheet.rows[4][3].text, "10");
         assert_eq!(sheet.rows[5][3].text, "14");
+    }
+
+    #[test]
+    fn coun­ta_counts_formula_empty_text_while_countblank_counts_it_as_blank() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(TRUE,\"\",\"x\")");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=COUNTA(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=COUNTBLANK(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=TRIM(\"  a   b  \")");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].kind, CellKind::Text);
+        assert_eq!(row[1].text, "1");
+        assert_eq!(row[2].text, "1");
+        assert_eq!(row[3].text, "a b");
     }
 
 }
