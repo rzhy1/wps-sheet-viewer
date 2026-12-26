@@ -807,6 +807,53 @@ impl<'a> Evaluator<'a> {
         vals
     }
 
+    /// COUNTBLANK 必须将请求区域中超出 used-range 的单元格也视为空白。
+    /// 仅遍历工作簿实际存储的单元格，避免对整列/大区域进行无意义的全量扫描。
+    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, &'static str> {
+        let mut blank_count = 0usize;
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => {
+                    if matches!(value, FVal::Empty)
+                        || matches!(value, FVal::Text(text) if text.is_empty())
+                    {
+                        blank_count = blank_count.checked_add(1).ok_or("#NUM!")?;
+                    }
+                }
+                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                    let total_rows = r1.saturating_sub(*r0).saturating_add(1);
+                    let total_cols = c1.saturating_sub(*c0).saturating_add(1);
+                    let total_cells = total_rows.checked_mul(total_cols).ok_or("#NUM!")?;
+                    let (rows_len, row_lengths) = {
+                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or("#REF!")?;
+                        (sheet.rows.len(), sheet.rows.iter().map(Vec::len).collect::<Vec<_>>())
+                    };
+                    let mut non_blank = 0usize;
+                    if rows_len > 0 && *r0 < rows_len {
+                        let last_row = (*r1).min(rows_len - 1);
+                        for row in *r0..=last_row {
+                            let row_len = row_lengths[row];
+                            if row_len == 0 || *c0 >= row_len { continue; }
+                            let last_col = (*c1).min(row_len - 1);
+                            for col in *c0..=last_col {
+                                let value = self.eval_cell(*sheet_idx, row, col)
+                                    .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                                if !matches!(value, FVal::Empty)
+                                    && !matches!(value, FVal::Text(ref text) if text.is_empty())
+                                {
+                                    non_blank = non_blank.checked_add(1).ok_or("#NUM!")?;
+                                }
+                            }
+                        }
+                    }
+                    let range_blanks = total_cells.saturating_sub(non_blank);
+                    blank_count = blank_count.checked_add(range_blanks).ok_or("#NUM!")?;
+                }
+            }
+        }
+        Ok(blank_count)
+    }
+
     fn values_for_range(&mut self, arg: &EvalArg) -> Result<Vec<FVal>, &'static str> {
         match arg {
             EvalArg::Range { .. } => Ok(self.collect_all_values(std::slice::from_ref(arg))),
@@ -1558,12 +1605,7 @@ impl<'a> Evaluator<'a> {
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
-            "COUNTBLANK" => {
-                let vals = self.collect_all_values(&args);
-                Ok(FVal::Num(vals.into_iter().filter(|value| {
-                    matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty())
-                }).count() as f64))
-            }
+            "COUNTBLANK" => Ok(FVal::Num(self.count_blank(&args)? as f64)),
             "MIN" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().reduce(f64::min).unwrap_or(0.0)),
                 Err(e) => FVal::Err(e),
@@ -2623,6 +2665,23 @@ mod formula_conformance_matrix_tests {
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
+    }
+
+    #[test]
+    fn countblank_includes_cells_outside_the_used_range() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "1");
+            set_formula(sheet, 1, 0, "=IF(TRUE,\"\",\"x\")");
+            set_formula(sheet, 0, 2, "=COUNTBLANK(A1:A10)");
+            set_formula(sheet, 1, 2, "=COUNTBLANK(C5:D7)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][2].text, "9", "A1:A10 contains one value and nine blanks");
+        assert_eq!(sheet.rows[1][2].text, "6", "a range outside used cells is entirely blank");
     }
 
     #[test]
