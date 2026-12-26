@@ -282,11 +282,13 @@ enum RefParse {
 }
 
 type CellKey = (usize, usize, usize);
+type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
 
 /// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
 #[derive(Default)]
 pub struct FormulaDependencyGraph {
     dependents: HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: HashSet<RangeDependency>,
     cache: HashMap<CellKey, Result<FVal, ()>>,
     valid: bool,
     last_recalculated_count: usize,
@@ -298,6 +300,7 @@ struct Evaluator<'a> {
     current_formula: Option<CellKey>,
     cache: &'a mut HashMap<CellKey, Result<FVal, ()>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: &'a mut HashSet<RangeDependency>,
     visiting: &'a mut HashSet<CellKey>,
 }
 
@@ -713,11 +716,12 @@ impl<'a> Evaluator<'a> {
                         RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
                             if end_sheet == sheet_idx => {
                                 *p = colon_pos + 1 + end_consumed;
-                                return Ok(EvalArg::Range {
-                                    sheet_idx,
-                                    start: (row.min(end_row), col.min(end_col)),
-                                    end: (row.max(end_row), col.max(end_col)),
-                                });
+                                let start = (row.min(end_row), col.min(end_col));
+                                let end = (row.max(end_row), col.max(end_col));
+                                if let Some(formula) = self.current_formula {
+                                    self.range_dependents.insert((formula, sheet_idx, start.0, start.1, end.0, end.1));
+                                }
+                                return Ok(EvalArg::Range { sheet_idx, start, end });
                             }
                         RefParse::MissingSheet { consumed } => {
                             *p = colon_pos + 1 + consumed;
@@ -2013,6 +2017,7 @@ pub fn recalculate_workbook_with_graph(
 
     graph.cache.clear();
     graph.dependents.clear();
+    graph.range_dependents.clear();
     graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
@@ -2021,13 +2026,14 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
             dependents,
+            range_dependents,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -2068,6 +2074,15 @@ pub fn recalculate_workbook_incremental(
                 }
             }
         }
+        for &(formula, sheet_idx, r0, c0, r1, c1) in &graph.range_dependents {
+            if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
+                && workbook.sheets.get(formula.0)
+                    .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
+                && affected.insert(formula)
+            {
+                pending.push(formula);
+            }
+        }
     }
 
     if affected.is_empty() {
@@ -2083,13 +2098,14 @@ pub fn recalculate_workbook_incremental(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
             dependents,
+            range_dependents,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -2665,6 +2681,23 @@ mod formula_conformance_matrix_tests {
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
+    }
+
+    #[test]
+    fn incremental_recalculation_tracks_blank_cells_inside_formula_ranges() {
+        use super::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
+        let (mut workbook, idx) = new_sheet();
+        set_value(&mut workbook.sheets[idx], 0, 0, "1");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=COUNTBLANK(A1:A5)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[idx].rows[0][1].text, "4");
+
+        set_value(&mut workbook.sheets[idx], 2, 0, "9");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, idx, 2, 0);
+        assert_eq!(workbook.sheets[idx].rows[0][1].text, "3");
+        assert_eq!(graph.last_recalculated_count, 1);
     }
 
     #[test]
