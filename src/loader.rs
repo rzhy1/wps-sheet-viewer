@@ -4002,16 +4002,19 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if let Some(nf) = &st.num_fmt {
         fmt = fmt.set_num_format(nf);
     }
+    // rust_xlsxwriter 0.102 的 set_align() 通过同一个 FormatAlign 属性设置
+    // 水平/垂直对齐；先设置垂直、再设置水平，才能同时保留两类属性。
+    // 这与库自身 doc_format_set_align 示例中的调用顺序一致。
+    match st.v_align {
+        VAlign::Top => fmt = fmt.set_align(FormatAlign::Top),
+        VAlign::Center => fmt = fmt.set_align(FormatAlign::VerticalCenter),
+        VAlign::Bottom => fmt = fmt.set_align(FormatAlign::Bottom),
+    }
     match st.h_align {
         HAlign::Left => fmt = fmt.set_align(FormatAlign::Left),
         HAlign::Center => fmt = fmt.set_align(FormatAlign::Center),
         HAlign::Right => fmt = fmt.set_align(FormatAlign::Right),
         HAlign::General => {}
-    }
-    match st.v_align {
-        VAlign::Top => fmt = fmt.set_align(FormatAlign::Top),
-        VAlign::Center => fmt = fmt.set_align(FormatAlign::VerticalCenter),
-        VAlign::Bottom => fmt = fmt.set_align(FormatAlign::Bottom),
     }
     if st.border_top.style != BorderStyle::None {
         fmt = fmt.set_border_top(to_xlsx_border(st.border_top.style));
@@ -7125,6 +7128,33 @@ mod export_fallback_regression_tests {
             "L317 style changed: source={source_style:#?}, reopened={reopened_style:#?}"
         );
         let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
+    fn xlsx_format_preserves_horizontal_and_vertical_alignment_together() {
+        let path = temp_test_path("combined_alignment.xlsx");
+        let style = CellStyle {
+            h_align: HAlign::Center,
+            v_align: VAlign::Bottom,
+            ..CellStyle::default()
+        };
+        let format = build_xlsx_format(&style);
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet()
+            .write_with_format(0, 0, "alignment", &format)
+            .unwrap();
+        workbook.save(&path).unwrap();
+
+        let xml = read_zip_string_from_path(&path, "xl/styles.xml")
+            .expect("generated XLSX must contain styles.xml");
+        let parsed = parse_styles_xml(&xml, &default_office_theme());
+        assert!(
+            parsed.iter().any(|actual| {
+                actual.h_align == HAlign::Center && actual.v_align == VAlign::Bottom
+            }),
+            "generated styles must preserve horizontal center and vertical bottom together: {xml}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
