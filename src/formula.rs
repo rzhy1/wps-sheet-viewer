@@ -623,12 +623,19 @@ impl<'a> Evaluator<'a> {
                     EvalArg::Val(value) => value.as_bool(),
                     EvalArg::Range { .. } => Err("#VALUE!"),
                 };
+                let true_branch_missing = matches!(t.get(*p), Some(Tok::Comma | Tok::RParen));
                 match condition {
                     Ok(true) => {
-                        let selected = self.parse_fn_arg(t, p)?;
+                        let selected = if true_branch_missing {
+                            EvalArg::Val(FVal::Num(0.0))
+                        } else {
+                            self.parse_fn_arg(t, p)?
+                        };
                         if t.get(*p) == Some(&Tok::Comma) {
                             *p += 1;
-                            self.skip_fn_argument(t, p)?;
+                            if t.get(*p) != Some(&Tok::RParen) {
+                                self.skip_fn_argument(t, p)?;
+                            }
                         }
                         match selected {
                             EvalArg::Val(value) => Ok(value),
@@ -636,22 +643,32 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     Ok(false) => {
-                        self.skip_fn_argument(t, p)?;
+                        if !true_branch_missing {
+                            self.skip_fn_argument(t, p)?;
+                        }
                         if t.get(*p) == Some(&Tok::Comma) {
                             *p += 1;
-                            match self.parse_fn_arg(t, p)? {
-                                EvalArg::Val(value) => Ok(value),
-                                EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                            if t.get(*p) == Some(&Tok::RParen) {
+                                Ok(FVal::Bool(false))
+                            } else {
+                                match self.parse_fn_arg(t, p)? {
+                                    EvalArg::Val(value) => Ok(value),
+                                    EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                                }
                             }
                         } else {
                             Ok(FVal::Bool(false))
                         }
                     }
                     Err(error) => {
-                        self.skip_fn_argument(t, p)?;
+                        if !true_branch_missing {
+                            self.skip_fn_argument(t, p)?;
+                        }
                         if t.get(*p) == Some(&Tok::Comma) {
                             *p += 1;
-                            self.skip_fn_argument(t, p)?;
+                            if t.get(*p) != Some(&Tok::RParen) {
+                                self.skip_fn_argument(t, p)?;
+                            }
                         }
                         Ok(FVal::Err(error))
                     }
@@ -1327,6 +1344,9 @@ impl<'a> Evaluator<'a> {
                         if !(-308..=308).contains(&digits) { return Ok(FVal::Err("#NUM!")); }
                         let factor = 10f64.powi(digits);
                         let scaled = number * factor;
+                        if !scaled.is_finite() || !factor.is_finite() || factor == 0.0 {
+                            return Ok(FVal::Err("#NUM!"));
+                        }
                         let rounded = match name {
                             "ROUNDUP" => if scaled >= 0.0 { scaled.ceil() } else { scaled.floor() },
                             "ROUNDDOWN" | "TRUNC" => scaled.trunc(),
@@ -2426,6 +2446,22 @@ mod ref_error_tests {
         assert_eq!(row[8].text, "2");
         assert_eq!(row[9].text, "45355");
         assert_eq!(row[10].text, "12");
+    }
+
+    #[test]
+    fn if_supports_omitted_true_and_false_arguments() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(TRUE,,9)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=IF(FALSE,9,)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=IF(FALSE,,9)");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "0");
+        assert_eq!(row[1].text, "FALSE");
+        assert_eq!(row[2].text, "9");
     }
 
 }
