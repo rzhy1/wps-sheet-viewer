@@ -1766,11 +1766,11 @@ impl<'a> Evaluator<'a> {
                         if best.as_ref().is_none_or(|(_,current)|compare_fvals(&value,current)==Some(std::cmp::Ordering::Greater)){best=Some((offset,value));}
                     }
                 }
-                if let Some((offset,_))=best {
+                if let Some((offset,value))=best {
                     if let Some((rs,rr0,rc0,_,_))=result_bounds {
                         let (row,col)=if vertical {(rr0+offset,rc0)}else{(rr0,rc0+offset)};
                         Ok(self.eval_cell(rs,row,col).unwrap_or_else(|_|self.raw_cell_to_fval(rs,row,col)))
-                    }else{Ok(best.map(|(_,v)|v).unwrap_or(FVal::Err("#N/A")))}
+                    }else{Ok(value)}
                 }else{Ok(FVal::Err("#N/A"))}
             }
             "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
