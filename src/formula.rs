@@ -1413,6 +1413,62 @@ impl<'a> Evaluator<'a> {
 
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
         match name {
+            "DATEDIF" => {
+                if args.len()!=3 {return Ok(FVal::Err("#VALUE!"));}
+                let (Some(start),Some(end),Some(unit))=(scalar_arg(&args,0),scalar_arg(&args,1),scalar_arg(&args,2)) else{return Ok(FVal::Err("#VALUE!"));};
+                let (Ok(start),Ok(end))=(start.as_num(),end.as_num()) else{return Ok(FVal::Err("#VALUE!"));};
+                if end<start {return Ok(FVal::Err("#NUM!"));}
+                let (Some((sy,sm,sd)),Some((ey,em,ed)))=(excel_date_parts(start),excel_date_parts(end)) else{return Ok(FVal::Err("#NUM!"));};
+                let result=match unit.as_text().to_ascii_uppercase().as_str() {
+                    "D"=>(end.floor()-start.floor()),
+                    "Y"=>{let mut n=ey-sy;if (em,ed)<(sm,sd){n-=1;}n as f64},
+                    "M"=>{let mut n=(ey-sy)*12+em as i32-sm as i32;if ed<sd{n-=1;}n as f64},
+                    "YM"=>{let mut n=(em as i32-sm as i32).rem_euclid(12);if ed<sd{n=(n-1).rem_euclid(12);}n as f64},
+                    "MD"=>{if ed>=sd {(ed-sd) as f64} else {(days_in_month(ey,if em==1 {12}else{em-1}) as i32-sd+ed) as f64}},
+                    "YD"=>{let anchor=excel_serial_from_date(ey,sm as i32,sd as i32).unwrap_or(start);let anchor=if anchor>end {excel_serial_from_date(ey-1,sm as i32,sd as i32).unwrap_or(start)}else{anchor};(end.floor()-anchor.floor())},
+                    _=>return Ok(FVal::Err("#VALUE!"))
+                };
+                Ok(FVal::Num(result))
+            }
+            "DAYS360" | "YEARFRAC" => {
+                if args.len()<2 || args.len()>3 {return Ok(FVal::Err("#VALUE!"));}
+                let (Some(start),Some(end))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
+                let (Ok(start),Ok(end))=(start.as_num(),end.as_num()) else{return Ok(FVal::Err("#VALUE!"));};
+                let (Some((mut sy,mut sm,mut sd)),Some((mut ey,mut em,mut ed)))=(excel_date_parts(start),excel_date_parts(end)) else{return Ok(FVal::Err("#NUM!"));};
+                let basis=match args.get(2){Some(EvalArg::Val(v))=>v.as_num().unwrap_or(0.0) as i32,None=>0,Some(_)=>return Ok(FVal::Err("#VALUE!"))};
+                if name=="DAYS360" {
+                    let european=basis!=0;
+                    if european {if sd==31{sd=30;}if ed==31{ed=30;}}
+                    else {if sd==31{sd=30;}if ed==31 && sd>=30{ed=30;}}
+                    Ok(FVal::Num(((ey-sy) as i64*360+(em as i64-sm as i64)*30+ed as i64-sd as i64) as f64))
+                } else {
+                    if !(0..=4).contains(&basis){return Ok(FVal::Err("#NUM!"));}
+                    let days=end.floor()-start.floor();
+                    let fraction=match basis {
+                        0|4=>{
+                            if basis==4 {if sd==31{sd=30;}if ed==31{ed=30;}}
+                            else {if sd==31{sd=30;}if ed==31 && sd>=30{ed=30;}}
+                            ((ey-sy) as f64*360.0+(em as f64-sm as f64)*30.0+ed as f64-sd as f64)/360.0
+                        }
+                        2=>days/360.0,
+                        3=>days/365.0,
+                        _=>{
+                            if sy==ey {days/(if sy%400==0 || (sy%4==0 && sy%100!=0){366.0}else{365.0})}
+                            else {
+                                let mut total=0.0;
+                                let first_end=excel_serial_from_date(sy+1,1,1).unwrap_or(end);
+                                let first_start=excel_serial_from_date(sy,1,1).unwrap_or(start);
+                                total+=(first_end.max(start).min(end)-start.max(first_start)).max(0.0)/(if sy%400==0 || (sy%4==0 && sy%100!=0){366.0}else{365.0});
+                                for year in (sy+1)..ey {total+=1.0;}
+                                let last_start=excel_serial_from_date(ey,1,1).unwrap_or(end);
+                                total+=(end-last_start.max(start)).max(0.0)/(if ey%400==0 || (ey%4==0 && ey%100!=0){366.0}else{365.0});
+                                total
+                            }
+                        }
+                    };
+                    Ok(FVal::Num(fraction))
+                }
+            }
             "DATE" => {
                 if args.len() != 3 { return Ok(FVal::Err("#VALUE!")); }
                 let (Some(year), Some(month), Some(day)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else {
