@@ -1588,6 +1588,7 @@ impl<'a> Evaluator<'a> {
                 if !valid(first) {return Ok(FVal::Err("#NUM!"));}
                 let weekend=parse_weekend_mask(args.get(2).and_then(|a|if let EvalArg::Val(v)=a{Some(v)}else{None}));
                 let Ok(weekend)=weekend else{return Ok(FVal::Err(weekend.err().unwrap_or("#VALUE!")));};
+                if weekend.iter().all(|day| *day) { return Ok(FVal::Err("#NUM!")); }
                 let holiday_arg=args.get(3);
                 let holidays:HashSet<i64>=if let Some(arg)=holiday_arg {
                     self.collect_all_values(std::slice::from_ref(arg)).into_iter().filter_map(|v|v.as_num().ok().filter(|n|valid(*n)).map(|n|n.floor() as i64)).collect()
@@ -3856,7 +3857,7 @@ mod formula_semantics_hardening_tests {
         apply_formula_results, recalculate_workbook, recalculate_workbook_incremental,
         recalculate_workbook_with_graph, tokenize, wildcard_match, FVal, FormulaDependencyGraph,
     };
-    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+    use crate::model::{CellKind, SheetData, WorkbookData};
     use std::collections::HashMap;
     use std::time::Instant;
 
