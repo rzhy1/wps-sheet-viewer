@@ -4803,9 +4803,9 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                // set_column_width_pixels 接收最终显示像素宽度；内部负责转换为 Excel 字符宽度。
-                // 不应在调用前再次减去 Excel 的 5px 单元格边距，否则导出列宽会系统性偏窄。
-                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
+                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
+                // Subtract that padding here so the displayed width matches the model's pixel width.
+                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
