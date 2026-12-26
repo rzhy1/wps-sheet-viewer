@@ -1034,11 +1034,18 @@ impl<'a> Evaluator<'a> {
                     Ok(values) => values,
                     Err(error) => return FVal::Err(error),
                 };
+                let criteria_shape = match Self::range_shape(&args[0]) {
+                    Ok(shape) => shape,
+                    Err(error) => return FVal::Err(error),
+                };
                 let criteria = match &args[1] {
                     EvalArg::Val(value) => value,
                     EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
                 };
                 let sum_values = if args.len() == 3 {
+                    if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
+                        return FVal::Err("#VALUE!");
+                    }
                     match self.values_for_range(&args[2]) {
                         Ok(values) if values.len() == criteria_values.len() => values,
                         Ok(_) => return FVal::Err("#VALUE!"),
@@ -1080,7 +1087,21 @@ impl<'a> Evaluator<'a> {
                 let mut criteria_ranges = Vec::new();
                 let mut criteria = Vec::new();
                 let mut expected_len = sum_values.as_ref().map(Vec::len);
+                let mut expected_shape = if needs_sum_range {
+                    match Self::range_shape(&args[0]) {
+                        Ok(shape) => Some(shape),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
                 for pair in (first_pair..args.len()).step_by(2) {
+                    let shape = match Self::range_shape(&args[pair]) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_shape = Some(shape);
                     let range = match self.values_for_range(&args[pair]) {
                         Ok(values) => values,
                         Err(error) => return FVal::Err(error),
@@ -1138,6 +1159,15 @@ impl<'a> Evaluator<'a> {
         match arg {
             EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                 Ok((*sheet_idx, *r0, *c0, *r1, *c1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn range_shape(arg: &EvalArg) -> Result<(usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
+                Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
             }
             EvalArg::Val(_) => Err("#VALUE!"),
         }
@@ -1275,9 +1305,18 @@ impl<'a> Evaluator<'a> {
         let mut arrays: Vec<Vec<FVal>> = Vec::new();
         let mut scalar_flags = Vec::new();
         let mut range_length: Option<usize> = None;
+        let mut range_shape: Option<(usize, usize)> = None;
         for arg in args {
             match arg {
                 EvalArg::Range { .. } => {
+                    let shape = match Self::range_shape(arg) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if range_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_shape = Some(shape);
                     let values = match self.values_for_range(arg) {
                         Ok(values) => values,
                         Err(error) => return FVal::Err(error),
