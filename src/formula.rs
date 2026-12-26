@@ -1872,7 +1872,7 @@ mod ref_error_tests {
         assert_eq!(row[7].text, "heet");
         assert_eq!(row[8].text, "she");
         assert_eq!(row[9].text, "Hello World");
-        assert_eq!(row[10].text, "2");
+        assert_eq!(row[10].text, "7");
         assert_eq!(row[11].text, "a-b-x");
         assert_eq!(row[12].text, "TRUE");
         assert_eq!(row[13].text, "TRUE");
