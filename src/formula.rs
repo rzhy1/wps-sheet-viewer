@@ -771,6 +771,8 @@ impl<'a> Evaluator<'a> {
                     }
                     self.skip_fn_argument(t,p)?;
                     if t.get(*p)==Some(&Tok::RParen) { return Ok(FVal::Err("#N/A")); }
+                    if t.get(*p)!=Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
+                    *p+=1;
                     condition=match self.parse_fn_arg(t,p)? {
                         EvalArg::Val(v)=>v.as_bool(),
                         EvalArg::Range{..}=>Err("#VALUE!"),
