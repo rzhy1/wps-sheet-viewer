@@ -1308,9 +1308,21 @@ impl<'a> Evaluator<'a> {
                 if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
                 let (Some(first), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
                 let (Ok(first), Ok(second)) = (first.as_num(), second.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                // Excel dates are limited to the 1900-01-01..9999-12-31 serial range.
+                // Validate before converting f64 to i64: saturating casts can otherwise turn
+                // infinities or out-of-range dates into plausible-looking day counts.
+                let valid_date = |serial: f64| {
+                    serial.is_finite() && serial >= 0.0 && serial.floor() <= 2_958_465.0
+                };
+                if !valid_date(first) || !valid_date(second) {
+                    return Ok(FVal::Err("#NUM!"));
+                }
                 let holidays: HashSet<i64> = if let Some(arg) = args.get(2) {
                     self.collect_all_values(std::slice::from_ref(arg)).into_iter()
-                        .filter_map(|value| value.as_num().ok().map(|number| number.floor() as i64)).collect()
+                        .filter_map(|value| value.as_num().ok()
+                            .filter(|number| valid_date(*number))
+                            .map(|number| number.floor() as i64))
+                        .collect()
                 } else { HashSet::new() };
                 if name == "NETWORKDAYS" {
                     let start = first.floor() as i64;
@@ -1333,8 +1345,10 @@ impl<'a> Evaluator<'a> {
                     Ok(FVal::Num(count as f64 * direction))
                 } else {
                     let mut day = first.floor() as i64;
+                    if !second.is_finite() || second.trunc().abs() > 1_000_000.0 {
+                        return Ok(FVal::Err("#NUM!"));
+                    }
                     let mut remaining = second.trunc() as i64;
-                    if remaining.abs() > 1_000_000 { return Ok(FVal::Err("#NUM!")); }
                     let direction = if remaining < 0 { -1 } else { 1 };
                     while remaining != 0 {
                         day += direction;
@@ -1352,6 +1366,9 @@ impl<'a> Evaluator<'a> {
                                 if (1..=5).contains(&weekday) && !holidays.contains(&day) { break; }
                             }
                         }
+                    }
+                    if !(0..=2_958_465).contains(&day) {
+                        return Ok(FVal::Err("#NUM!"));
                     }
                     Ok(FVal::Num(day as f64))
                 }
@@ -2754,6 +2771,34 @@ mod formula_conformance_matrix_tests {
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
+    }
+
+    #[test]
+    fn networkdays_and_workday_reject_invalid_excel_date_serials() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, formula) in [
+                (0, "=NETWORKDAYS(-1,1)"),
+                (1, "=NETWORKDAYS(1,2958466)"),
+                (2, "=WORKDAY(-1,1)"),
+                (3, "=WORKDAY(2958465,1)"),
+                (4, "=WORKDAY(1,1000001)"),
+                (5, "=NETWORKDAYS(2958465.5,2958465.75)"),
+                (6, "=WORKDAY(2958465.5,0)"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        for row in 0..5 {
+            assert_eq!(sheet.rows[row][2].kind, CellKind::Error);
+            assert_eq!(sheet.rows[row][2].text, "#NUM!", "invalid date should fail at C{}", row + 1);
+        }
+        assert_eq!(sheet.rows[5][2].text, "1", "time fractions on the final supported date remain valid");
+        assert_eq!(sheet.rows[6][2].text, "2958465", "WORKDAY truncates a valid date-time serial to its date");
     }
 
     #[test]
