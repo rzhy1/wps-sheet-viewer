@@ -4227,6 +4227,46 @@ fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
         && expected.num_fmt.as_ref().is_none_or(|value| actual.num_fmt.as_ref() == Some(value))
 }
 
+fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String {
+    let mut differences = Vec::new();
+    macro_rules! compare {
+        ($name:literal, $different:expr) => {
+            if $different { differences.push($name.to_string()); }
+        };
+    }
+    compare!("bold", expected.bold != actual.bold);
+    compare!("italic", expected.italic != actual.italic);
+    compare!("underline", expected.underline != actual.underline);
+    compare!("strikeout", expected.strikeout != actual.strikeout);
+    compare!("font_name", expected.font_name != actual.font_name);
+    compare!("font_size", expected.font_size.zip(actual.font_size)
+        .is_some_and(|(a, b)| (a - b).abs() >= 0.02)
+        || (expected.font_size.is_some() != actual.font_size.is_some()));
+    compare!("font_color", expected.font_color != actual.font_color);
+    compare!("text_rotation", expected.text_rotation != actual.text_rotation);
+    compare!("indent", expected.indent != actual.indent);
+    compare!("shrink_to_fit", expected.shrink_to_fit != actual.shrink_to_fit);
+    compare!("fill", expected.bg_color != actual.bg_color);
+    compare!("border_top", expected.border_top != actual.border_top);
+    compare!("border_bottom", expected.border_bottom != actual.border_bottom);
+    compare!("border_left", expected.border_left != actual.border_left);
+    compare!("border_right", expected.border_right != actual.border_right);
+    compare!("horizontal_alignment", expected.h_align != actual.h_align);
+    compare!("vertical_alignment", expected.v_align != actual.v_align);
+    compare!("wrap_text", expected.wrap_text != actual.wrap_text);
+    compare!("number_format", expected.num_fmt != actual.num_fmt);
+    if differences.is_empty() {
+        "校验规则未通过，但字段级快照未发现直接差异".to_string()
+    } else {
+        format!(
+            "{}（源 numFmt={:?}，导出 numFmt={:?}）",
+            differences.join("、"),
+            expected.num_fmt,
+            actual.num_fmt
+        )
+    }
+}
+
 /// 对每个源文件中显式使用的单元格样式做语义往返校验。
 /// Calamine 不暴露样式，因此直接读取导出 XLSX 的 worksheet XML 与 styles.xml。
 fn verify_saved_styles(
@@ -4307,9 +4347,11 @@ fn verify_saved_styles(
                     style_is_preserved(expected_style, actual_style)
                 };
                 if !preserved {
+                    let coordinate = format!("{}{}", col_to_excel_name(col_index), row_index + 1);
+                    let details = style_difference_summary(expected_style, actual_style);
                     return Err(format!(
-                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
-                        col_to_excel_name(col_index), row_index + 1
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {coordinate} 的格式发生变化；源样式索引 {}，导出样式索引 {}；差异属性：{details}。已阻止导出不完整文件",
+                        cell.style_idx, actual_id
                     ));
                 }
             }
