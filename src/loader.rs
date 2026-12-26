@@ -4239,7 +4239,7 @@ fn verify_saved_styles(
                         col_to_excel_name(col_index), row_index + 1, actual_id))?;
                 if !style_is_preserved(expected_style, actual_style) {
                     return Err(format!(
-                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；源样式={expected_style:?}；导出样式={actual_style:?}",
                         col_to_excel_name(col_index), row_index + 1
                     ));
                 }
