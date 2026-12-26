@@ -2200,7 +2200,7 @@ impl<'a> Evaluator<'a> {
                     numbers.sort_by(f64::total_cmp);
                     let middle = numbers.len() / 2;
                     FVal::Num(if numbers.len() % 2 == 0 {
-                        (numbers[middle - 1] + numbers[middle]) / 2.0
+                        numbers[middle - 1] / 2.0 + numbers[middle] / 2.0
                     } else { numbers[middle] })
                 }
                 Err(error) => FVal::Err(error),
@@ -2419,7 +2419,7 @@ impl<'a> Evaluator<'a> {
                     if nums.is_empty() {
                         FVal::Err("#DIV/0!")
                     } else {
-                        FVal::Num(nums.iter().sum::<f64>() / nums.len() as f64)
+                        number_result(nums.iter().sum::<f64>() / nums.len() as f64)
                     }
                 }
                 Err(e) => FVal::Err(e),
