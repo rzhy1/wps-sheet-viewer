@@ -7320,6 +7320,16 @@ mod biff8_style_tests {
         );
         let roundtrip_structure = structure_snapshot(&roundtrip);
         if roundtrip_structure != source_structure {
+            for (index, (source_item, roundtrip_item)) in source_structure.iter()
+                .zip(roundtrip_structure.iter()).enumerate()
+            {
+                if source_item != roundtrip_item {
+                    eprintln!(
+                        "[ET snapshot diff] sheet_index={} source={:?} roundtrip={:?}",
+                        index, source_item, roundtrip_item
+                    );
+                }
+            }
             for (source_sheet, roundtrip_sheet) in source.sheets.iter().zip(roundtrip.sheets.iter()) {
                 let source_widths: Vec<_> = source_sheet.col_widths_hint.iter()
                     .map(|(index, width)| (*index, *width)).collect();
