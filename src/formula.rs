@@ -1289,7 +1289,7 @@ impl<'a> Evaluator<'a> {
                         if weekday == 0 || weekday == 6 || holidays.contains(&day) {
                             loop {
                                 day += 1;
-                                let weekday = (day + 6).rem_euclid(7);
+                                let weekday = excel_weekday_sunday_zero(day);
                                 if (1..=5).contains(&weekday) && !holidays.contains(&day) { break; }
                             }
                         }
