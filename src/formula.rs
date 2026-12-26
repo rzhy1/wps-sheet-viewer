@@ -1426,7 +1426,7 @@ impl<'a> Evaluator<'a> {
                     "Y"=>{let mut n=ey-sy;if (em,ed)<(sm,sd){n-=1;}n as f64},
                     "M"=>{let mut n=(ey-sy)*12+em as i32-sm as i32;if ed<sd{n-=1;}n as f64},
                     "YM"=>{let mut n=(em as i32-sm as i32).rem_euclid(12);if ed<sd{n=(n-1).rem_euclid(12);}n as f64},
-                    "MD"=>{if ed>=sd {(ed-sd) as f64} else {(days_in_month(ey,if em==1 {12}else{em-1}) as i32-sd+ed) as f64}},
+                    "MD"=>{if ed>=sd {(ed-sd) as f64} else {(days_in_month(ey,if em==1 {12}else{em-1}) as i32-sd as i32+ed as i32) as f64}},
                     "YD"=>{let anchor=excel_serial_from_date(ey,sm as i32,sd as i32).unwrap_or(start);let anchor=if anchor>end {excel_serial_from_date(ey-1,sm as i32,sd as i32).unwrap_or(start)}else{anchor};(end.floor()-anchor.floor())},
                     _=>return Ok(FVal::Err("#VALUE!"))
                 };
@@ -2733,7 +2733,7 @@ fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
         (FVal::Empty,FVal::Empty) => Some(Ordering::Equal),
         (FVal::Text(x),FVal::Text(y)) => Some(x.to_lowercase().cmp(&y.to_lowercase())),
         (FVal::Empty,FVal::Text(y)) => Some(String::new().cmp(&y.to_lowercase())),
-        (FVal::Text(x),FVal::Empty) => Some(x.to_lowercase().cmp("")),
+        (FVal::Text(x),FVal::Empty) => Some(x.to_lowercase().cmp(&String::new())),
         (FVal::Bool(x),FVal::Bool(y)) => Some(x.cmp(y)),
         _ => { let (ra,rb)=(rank(a),rank(b)); if ra!=rb {Some(ra.cmp(&rb))}
             else if ra==0 { let x=match a {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; let y=match b {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; x.partial_cmp(&y) }
