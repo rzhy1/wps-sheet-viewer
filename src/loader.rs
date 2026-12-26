@@ -4967,6 +4967,29 @@ mod tests {
     }
 
     #[test]
+    fn preserves_row_height_metadata_beyond_used_cell_range() {
+        let path = temp_test_path("tail_row_height.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
+        sheet.col_count = 1;
+        sheet.row_heights_hint.insert(10, 48.0);
+        let workbook = WorkbookData {
+            file_name: "tail_row_height.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let actual = reopened.sheets[0].row_heights_hint.get(&10).copied();
+        assert!(actual.is_some_and(|height| (height - 48.0).abs() < 0.1), "tail row height was not preserved: {actual:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn test_1904_date_serial_is_normalized_for_xlsx_output() {
         let date = CellValue {
             text: "1905-03-24".to_string(),
