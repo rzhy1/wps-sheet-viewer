@@ -5192,9 +5192,10 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
-                // Subtract that padding here so the displayed width matches the model's pixel width.
-                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
+                // set_column_width_pixels() accepts the final pixel width. The library
+                // performs the Excel character-width/padding conversion when serializing OOXML.
+                // Subtracting 5 px here applies the cell-padding adjustment twice.
+                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
@@ -7229,10 +7230,32 @@ mod biff8_style_tests {
                 merges.sort_unstable();
                 let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
                 let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
+                // BIFF ROW records can extend the in-memory vector with trailing blank rows.
+                // Those rows are not part of the logical used range unless they carry cell
+                // content/style, formulas, merges, or explicit row metadata. Cell/style and
+                // metadata snapshots below verify those meaningful records independently.
+                let logical_row_count = sheet.rows.iter().enumerate()
+                    .filter_map(|(r, row)| row.iter().any(|cell| {
+                        !cell.text.is_empty() || cell.style_idx != 0
+                    }).then_some(r + 1))
+                    .chain(sheet.formulas.keys().map(|(r, _)| r + 1))
+                    .chain(sheet.merges.iter().map(|merge| merge.r1 + 1))
+                    .chain(sheet.row_heights_hint.keys().map(|r| r + 1))
+                    .chain(sheet.hidden_rows_hint.iter().map(|r| r + 1))
+                    .max()
+                    .unwrap_or(0);
+                // OOXML column widths are quantized to 1/256 character units; compare
+                // their resulting display widths at pixel precision, not raw f32 values.
+                let row_heights = row_heights.into_iter()
+                    .map(|(r, height)| (r, (height * 10.0).round() as i32))
+                    .collect::<Vec<_>>();
+                let col_widths = col_widths.into_iter()
+                    .map(|(c, width)| (c, width.round() as i32))
+                    .collect::<Vec<_>>();
                 (
                     sheet.name.clone(),
                     sheet.hidden,
-                    (sheet.rows.len(), sheet.col_count, nonempty, sheet.formulas.len()),
+                    (logical_row_count, sheet.col_count, nonempty, sheet.formulas.len()),
                     (merges, filter, sheet.auto_filter_xml.clone()),
                     (hidden_rows, hidden_cols),
                     (sheet.freeze_rows_hint, sheet.freeze_cols_hint, row_heights, col_widths),
