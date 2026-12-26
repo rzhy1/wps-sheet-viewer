@@ -4550,7 +4550,11 @@ fn verify_saved_sheet_metadata(
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高记录丢失", row_index + 1)
                 })?;
                 if (actual_points - expected_points).abs() > 0.15 {
-                    return Err(format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化", row_index + 1));
+                    return Err(format!(
+                        "工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化（源像素={expected_px:.3}，期望点数={expected_points:.3}，导出点数={actual_points:.3}，差值={:.3}）",
+                        row_index + 1,
+                        (actual_points - expected_points).abs()
+                    ));
                 }
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
