@@ -22,5 +22,9 @@ jobs:
         continue-on-error: true
       - name: Run all tests
         run: cargo test --all-targets
+      - name: Run real ET roundtrip regression
+        env:
+          WPS_ET_REGRESSION_SOURCE: 1.et
+        run: cargo test --all-targets -- --ignored real_et_metadata_and_defined_names_match_converted_xlsx_and_survive_roundtrip
       - name: Build release
         run: cargo build --release
