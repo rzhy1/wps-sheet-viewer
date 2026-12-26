@@ -2718,6 +2718,36 @@ mod formula_conformance_matrix_tests {
     }
 
     #[test]
+    fn remaining_math_text_type_and_week_functions_are_covered() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_formula(sheet, 0, 2, "=ABS(-3)");
+            set_formula(sheet, 1, 2, "=INT(-3.2)");
+            set_formula(sheet, 2, 2, "=ROUND(1.236,2)");
+            set_formula(sheet, 3, 2, "=PI()");
+            set_formula(sheet, 4, 2, "=EXP(0)");
+            set_formula(sheet, 5, 2, "=LN(EXP(1))");
+            set_formula(sheet, 6, 2, "=LOG10(100)");
+            set_formula(sheet, 7, 2, "=SIGN(-5)");
+            set_formula(sheet, 8, 2, "=CONCAT(\"a\",\"b\",1)");
+            set_formula(sheet, 9, 2, "=CONCATENATE(\"x\",\"y\")");
+            set_formula(sheet, 10, 2, "=ISBLANK(A20)");
+            set_formula(sheet, 11, 2, "=ISTEXT(\"text\")");
+            set_formula(sheet, 12, 2, "=ISLOGICAL(TRUE)");
+            set_formula(sheet, 13, 2, "=WEEKNUM(DATE(2024,1,1),2)");
+            set_formula(sheet, 14, 2, "=EDATE(DATE(2024,1,31),1)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["3", "-4", "1.24", "3.1415926536", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
     fn lookup_functions_return_not_available_for_missing_exact_matches() {
         let (mut workbook, idx) = new_sheet();
         {
