@@ -1680,6 +1680,7 @@ impl<'a> Evaluator<'a> {
                 let (Ok(lo),Ok(hi))=(lo.as_num(),hi.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
                 if !lo.is_finite() || !hi.is_finite() || lo.ceil()>hi.floor() { return Ok(FVal::Err("#NUM!")); }
                 let low=lo.ceil() as i64; let high=hi.floor() as i64;
+                if low < i32::MIN as i64 || high > i32::MAX as i64 {return Ok(FVal::Err("#NUM!"));}
                 let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(0);
                 let mut x=seed ^ (low as u64).rotate_left(17) ^ (high as u64);
                 x^=x>>12; x^=x<<25; x^=x>>27;
@@ -1767,7 +1768,7 @@ impl<'a> Evaluator<'a> {
                     _=>Ok(FVal::Err("#VALUE!"))
                 }
             }
-            "TRUE" | "FALSE" => Ok(FVal::Bool(name=="TRUE" && args.is_empty()).or_else(|| if args.is_empty(){Ok(FVal::Bool(name=="TRUE"))}else{Ok(FVal::Err("#VALUE!"))})?),
+            "TRUE" | "FALSE" => Ok(if args.is_empty() { FVal::Bool(name=="TRUE") } else { FVal::Err("#VALUE!") }),
             "TYPE" => {
                 if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
                 let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
@@ -1820,11 +1821,12 @@ impl<'a> Evaluator<'a> {
                 let Ok(ignore)=ignore.as_bool() else{return Ok(FVal::Err("#VALUE!"));};
                 let delimiter=delimiter.as_text();
                 let values=self.collect_all_values(&args[2..]);
-                let parts:Vec<String>=values.into_iter().filter_map(|v|{
-                    if matches!(v,FVal::Err(_)){None}
-                    else if ignore && (matches!(v,FVal::Empty)||matches!(v,FVal::Text(ref t) if t.is_empty())){None}
-                    else{Some(v.as_text())}
-                }).collect();
+                let mut parts=Vec::new();
+                for v in values {
+                    if let FVal::Err(e)=v {return Ok(FVal::Err(e));}
+                    if ignore && (matches!(v,FVal::Empty)||matches!(v,FVal::Text(ref t) if t.is_empty())) {continue;}
+                    parts.push(v.as_text());
+                }
                 Ok(FVal::Text(parts.join(&delimiter)))
             }
             "NUMBERVALUE" => {
