@@ -1312,7 +1312,7 @@ impl<'a> Evaluator<'a> {
                 // Validate before converting f64 to i64: saturating casts can otherwise turn
                 // infinities or out-of-range dates into plausible-looking day counts.
                 let valid_date = |serial: f64| {
-                    serial.is_finite() && (0.0..=2_958_465.0).contains(&serial)
+                    serial.is_finite() && serial >= 0.0 && serial.floor() <= 2_958_465.0
                 };
                 if !valid_date(first) || !valid_date(second) {
                     return Ok(FVal::Err("#NUM!"));
@@ -2784,6 +2784,8 @@ mod formula_conformance_matrix_tests {
                 (2, "=WORKDAY(-1,1)"),
                 (3, "=WORKDAY(2958465,1)"),
                 (4, "=WORKDAY(1,1000001)"),
+                (5, "=NETWORKDAYS(2958465.5,2958465.75)"),
+                (6, "=WORKDAY(2958465.5,0)"),
             ] {
                 set_formula(sheet, row, 2, formula);
             }
@@ -2795,6 +2797,8 @@ mod formula_conformance_matrix_tests {
             assert_eq!(sheet.rows[row][2].kind, CellKind::Error);
             assert_eq!(sheet.rows[row][2].text, "#NUM!", "invalid date should fail at C{}", row + 1);
         }
+        assert_eq!(sheet.rows[5][2].text, "1", "time fractions on the final supported date remain valid");
+        assert_eq!(sheet.rows[6][2].text, "2958465", "WORKDAY truncates a valid date-time serial to its date");
     }
 
     #[test]
