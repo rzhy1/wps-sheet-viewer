@@ -4232,6 +4232,27 @@ fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
         && expected.num_fmt.as_ref().is_none_or(|value| actual.num_fmt.as_ref() == Some(value))
 }
 
+fn extract_xf_xml_fragment(styles_xml: &str, style_idx: usize) -> Option<String> {
+    let section_start = styles_xml.find("<cellXfs")?;
+    let section_end = styles_xml[section_start..].find("</cellXfs>")? + section_start;
+    let section = &styles_xml[section_start..section_end];
+    let starts: Vec<usize> = section
+        .match_indices("<xf")
+        .filter_map(|(index, marker)| {
+            let next = section[index + marker.len()..].chars().next()?;
+            (next.is_ascii_whitespace() || next == '>').then_some(index)
+        })
+        .collect();
+    let start = *starts.get(style_idx)?;
+    let fragment = &section[start..];
+    if let Some(end) = fragment.find("</xf>") {
+        Some(fragment[..end + "</xf>".len()].to_string())
+    } else {
+        let end = fragment.find("/>")? + 2;
+        Some(fragment[..end].to_string())
+    }
+}
+
 fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String {
     let mut differences = Vec::new();
     macro_rules! compare {
@@ -4375,8 +4396,10 @@ fn verify_saved_styles(
                 if !preserved {
                     let coordinate = format!("{}{}", col_to_excel_name(col_index), row_index + 1);
                     let details = style_difference_summary(expected_style, actual_style);
+                    let exported_xf = extract_xf_xml_fragment(&styles_xml, *actual_id)
+                        .unwrap_or_else(|| "<xf XML unavailable>".to_string());
                     return Err(format!(
-                        "样式校验失败：工作表 [{sheet_name}] 单元格 {coordinate} 的格式发生变化；源样式索引 {}，导出样式索引 {}；差异属性：{details}。已阻止导出不完整文件",
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {coordinate} 的格式发生变化；源样式索引 {}，导出样式索引 {}；差异属性：{details}；导出 xf XML：{exported_xf}。已阻止导出不完整文件",
                         cell.style_idx, actual_id
                     ));
                 }
