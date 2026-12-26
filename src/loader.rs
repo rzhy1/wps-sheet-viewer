@@ -4249,9 +4249,134 @@ fn verify_saved_styles(
     Ok(())
 }
 
+/// 验证工作表可见性、冻结窗格、筛选范围及隐藏行列等关键 ET 元数据。
+fn verify_saved_sheet_metadata(
+    tmp_path: &Path,
+    expected: &WorkbookData,
+    layouts: &[SheetLayoutState],
+    written_names: &[String],
+) -> Result<(), String> {
+    let file = File::open(tmp_path).map_err(|e| format!("工作表元数据校验失败：打开 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("工作表元数据校验失败：读取 XLSX ZIP 失败: {e}"))?;
+    let meta = parse_workbook_xml_meta(&mut archive);
+
+    for (index, sheet) in expected.sheets.iter().enumerate() {
+        let name = written_names.get(index).ok_or_else(|| "工作表元数据校验失败：工作表名称映射缺失".to_string())?;
+        if sheet.hidden != meta.hidden_sheets.contains(name) {
+            return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏状态发生变化"));
+        }
+        let path = meta.sheet_paths.get(name)
+            .ok_or_else(|| format!("工作表元数据校验失败：找不到工作表 [{name}] 的 XML 路径"))?;
+        let xml = read_zip_string(&mut archive, path)
+            .ok_or_else(|| format!("工作表元数据校验失败：无法读取工作表 [{name}] XML"))?;
+
+        let mut pane: Option<(usize, usize)> = None;
+        let mut auto_filter = None;
+        let mut hidden_rows = HashSet::new();
+        let mut hidden_cols = HashSet::new();
+        let mut reader = XmlReader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                    match element.name().as_ref() {
+                        b"pane" => {
+                            let mut state = None;
+                            let mut x_split = 0usize;
+                            let mut y_split = 0usize;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    b"state" => state = Some(value.to_string()),
+                                    b"xSplit" => x_split = value.parse().unwrap_or(0),
+                                    b"ySplit" => y_split = value.parse().unwrap_or(0),
+                                    _ => {}
+                                }
+                            }
+                            if matches!(state.as_deref(), Some("frozen" | "frozenSplit")) {
+                                pane = Some((y_split, x_split));
+                            }
+                        }
+                        b"autoFilter" => {
+                            for attribute in element.attributes().flatten() {
+                                if attribute.key.as_ref() == b"ref" {
+                                    if let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) {
+                                        auto_filter = parse_auto_filter_range(value);
+                                    }
+                                }
+                            }
+                        }
+                        b"row" => {
+                            let mut row = None;
+                            let mut hidden = false;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    b"r" => row = value.parse::<usize>().ok(),
+                                    b"hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    _ => {}
+                                }
+                            }
+                            if hidden {
+                                if let Some(row) = row.filter(|row| *row > 0) { hidden_rows.insert(row - 1); }
+                            }
+                        }
+                        b"col" => {
+                            let mut first = None;
+                            let mut last = None;
+                            let mut hidden = false;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    b"min" => first = value.parse::<usize>().ok(),
+                                    b"max" => last = value.parse::<usize>().ok(),
+                                    b"hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    _ => {}
+                                }
+                            }
+                            if hidden {
+                                if let (Some(first), Some(last)) = (first, last) {
+                                    if first > 0 && last >= first && last - first <= 16_384 {
+                                        hidden_cols.extend((first - 1)..last);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => return Err(format!("工作表元数据校验失败：解析工作表 [{name}] XML 失败: {error}")),
+                _ => {}
+            }
+        }
+
+        if sheet.auto_filter_range != auto_filter {
+            return Err(format!("工作表元数据校验失败：工作表 [{name}] 的自动筛选范围发生变化"));
+        }
+        if let Some(layout) = layouts.get(index) {
+            if (layout.freeze_rows > 0 || layout.freeze_cols > 0)
+                && pane != Some((layout.freeze_rows, layout.freeze_cols))
+            {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的冻结窗格发生变化"));
+            }
+            if layout.freeze_rows == 0 && layout.freeze_cols == 0 && pane.is_some() {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 意外增加了冻结窗格"));
+            }
+            if hidden_rows != sheet.hidden_rows_hint {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏行集合发生变化"));
+            }
+            if hidden_cols != layout.hidden_cols {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏列集合发生变化"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_saved_xlsx(
     tmp_path: &Path,
     expected: &WorkbookData,
+    layouts: &[SheetLayoutState],
     written_names: &[String],
 ) -> Result<(), String> {
     let mut wb: Xlsx<_> =
@@ -4367,20 +4492,27 @@ fn verify_saved_xlsx(
             }
         }
 
-        let expected_merge_count = orig_sheet.merges.len();
-        let actual_merge_count = wb
+        let mut expected_merges: Vec<_> = orig_sheet.merges.iter()
+            .map(|merge| (merge.r0, merge.c0, merge.r1, merge.c1))
+            .collect();
+        let actual_merge_dims = wb
             .merge_cells_by_sheet_name(got_name)
-            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 合并区域失败: {e}"))?
-            .len();
-        if expected_merge_count != actual_merge_count {
+            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 合并区域失败: {e}"))?;
+        let mut actual_merges: Vec<_> = convert_dims(actual_merge_dims).into_iter()
+            .map(|merge| (merge.r0, merge.c0, merge.r1, merge.c1))
+            .collect();
+        expected_merges.sort_unstable();
+        actual_merges.sort_unstable();
+        if expected_merges != actual_merges {
             return Err(format!(
-                "保存校验失败：工作表 [{got_name}] 合并区域数量不一致（预期 {expected_merge_count}，实际 {actual_merge_count}）"
+                "保存校验失败：工作表 [{got_name}] 合并区域坐标发生变化；已阻止导出不完整文件"
             ));
         }
     }
 
     // 样式是 ET→XLSX 保真度的核心数据，必须逐单元格验证，不能只比较样式表条目数。
     verify_saved_styles(tmp_path, expected, written_names)?;
+    verify_saved_sheet_metadata(tmp_path, expected, layouts, written_names)?;
 
     // 不能只校验 ZIP/XML 语法：Excel 会在加载时修复或删除语义非法的
     // definedNames。重新解析 workbook.xml，并逐项核对名称、公式、作用域和 hidden。
@@ -4903,7 +5035,7 @@ pub fn save_workbook_xlsx_safe(
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_external_workbook_links(&tmp_path, &wb.risk_info.external_workbook_links)?;
     verify_xlsx_package_integrity(&tmp_path)?;
-    verify_saved_xlsx(&tmp_path, wb, &written_names)?;
+    verify_saved_xlsx(&tmp_path, wb, layouts, &written_names)?;
 
     // 3. 若目标已存在且需要备份，先生成 .bak 备份
     if backup_first && path.exists() {
