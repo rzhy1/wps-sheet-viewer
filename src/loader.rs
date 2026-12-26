@@ -4210,8 +4210,8 @@ fn verify_saved_styles(
                     for attribute in element.attributes().flatten() {
                         let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                         match attribute.key.as_ref() {
-                            " r".trim() => coordinate = parse_excel_coord(value),
-                            " s".trim() => style_id = value.parse::<usize>().unwrap_or(usize::MAX),
+                            "r" => coordinate = parse_excel_coord(value),
+                            "s" => style_id = value.parse::<usize>().unwrap_or(usize::MAX),
                             _ => {}
                         }
                     }
@@ -4279,16 +4279,16 @@ fn verify_saved_sheet_metadata(
             match reader.read_event() {
                 Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                     match element.name().as_ref() {
-                        " pane".trim() => {
+                        "pane" => {
                             let mut state = None;
                             let mut x_split = 0usize;
                             let mut y_split = 0usize;
                             for attribute in element.attributes().flatten() {
                                 let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                                 match attribute.key.as_ref() {
-                                    " state".trim() => state = Some(value.to_string()),
-                                    " xSplit".trim() => x_split = value.parse().unwrap_or(0),
-                                    " ySplit".trim() => y_split = value.parse().unwrap_or(0),
+                                    "state" => state = Some(value.to_string()),
+                                    "xSplit" => x_split = value.parse().unwrap_or(0),
+                                    "ySplit" => y_split = value.parse().unwrap_or(0),
                                     _ => {}
                                 }
                             }
@@ -4296,7 +4296,7 @@ fn verify_saved_sheet_metadata(
                                 pane = Some((y_split, x_split));
                             }
                         }
-                        " autoFilter".trim() => {
+                        "autoFilter" => {
                             for attribute in element.attributes().flatten() {
                                 if attribute.key.as_ref() == "ref" {
                                     if let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) {
@@ -4305,14 +4305,14 @@ fn verify_saved_sheet_metadata(
                                 }
                             }
                         }
-                        " row".trim() => {
+                        "row" => {
                             let mut row = None;
                             let mut hidden = false;
                             for attribute in element.attributes().flatten() {
                                 let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                                 match attribute.key.as_ref() {
-                                    " r".trim() => row = value.parse::<usize>().ok(),
-                                    " hidden".trim() => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    "r" => row = value.parse::<usize>().ok(),
+                                    "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
                                     _ => {}
                                 }
                             }
@@ -4320,16 +4320,16 @@ fn verify_saved_sheet_metadata(
                                 if let Some(row) = row.filter(|row| *row > 0) { hidden_rows.insert(row - 1); }
                             }
                         }
-                        " col".trim() => {
+                        "col" => {
                             let mut first = None;
                             let mut last = None;
                             let mut hidden = false;
                             for attribute in element.attributes().flatten() {
                                 let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                                 match attribute.key.as_ref() {
-                                    " min".trim() => first = value.parse::<usize>().ok(),
-                                    " max".trim() => last = value.parse::<usize>().ok(),
-                                    " hidden".trim() => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    "min" => first = value.parse::<usize>().ok(),
+                                    "max" => last = value.parse::<usize>().ok(),
+                                    "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
                                     _ => {}
                                 }
                             }
