@@ -51,7 +51,7 @@ impl FVal {
     }
 
     fn is_non_empty(&self) -> bool {
-        !matches!(self, FVal::Empty) && !(matches!(self, FVal::Text(s) if s.is_empty()))
+        !matches!(self, FVal::Empty)
     }
 }
 
@@ -393,13 +393,7 @@ impl<'a> Evaluator<'a> {
                 "#GETTING_DATA" => "#GETTING_DATA",
                 _ => "#VALUE!",
             }),
-            CellKind::Text => {
-                if cell.text.is_empty() {
-                    FVal::Empty
-                } else {
-                    FVal::Text(cell.text.clone())
-                }
-            }
+            CellKind::Text => FVal::Text(cell.text.clone()),
             CellKind::Date => cell.date_serial
                 .map(FVal::Num)
                 .unwrap_or_else(|| {
@@ -572,6 +566,13 @@ impl<'a> Evaluator<'a> {
                 *p += 1;
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
+                    let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA") {
+                        let value = self.parse_lazy_function(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                        *p += 1;
+                        return Ok(value);
+                    }
                     let mut args = Vec::new();
                     if t.get(*p) != Some(&Tok::RParen) {
                         loop {
@@ -585,13 +586,117 @@ impl<'a> Evaluator<'a> {
                     }
                     if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
                     *p += 1;
-                    self.eval_function(&name.to_ascii_uppercase(), args)
+                    self.eval_function(&upper, args)
                 } else if name.eq_ignore_ascii_case("TRUE") {
                     Ok(FVal::Bool(true))
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
                 } else {
                     Err(())
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// 跳过当前函数参数而不求值；用于 IF/IFERROR/IFNA 的惰性分支。
+    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+        let start = *p;
+        let mut depth = 0usize;
+        while let Some(token) = t.get(*p) {
+            match token {
+                Tok::LParen => depth += 1,
+                Tok::RParen if depth == 0 => break,
+                Tok::RParen => depth -= 1,
+                Tok::Comma if depth == 0 => break,
+                _ => {}
+            }
+            *p += 1;
+        }
+        if *p == start { Err(()) } else { Ok(()) }
+    }
+
+    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+        let first = self.parse_fn_arg(t, p)?;
+        if t.get(*p) != Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
+        *p += 1;
+        match name {
+            "IF" => {
+                let condition = match first {
+                    EvalArg::Val(value) => value.as_bool(),
+                    EvalArg::Range { .. } => Err("#VALUE!"),
+                };
+                let true_branch_missing = matches!(t.get(*p), Some(Tok::Comma | Tok::RParen));
+                match condition {
+                    Ok(true) => {
+                        let selected = if true_branch_missing {
+                            EvalArg::Val(FVal::Num(0.0))
+                        } else {
+                            self.parse_fn_arg(t, p)?
+                        };
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            if t.get(*p) != Some(&Tok::RParen) {
+                                self.skip_fn_argument(t, p)?;
+                            }
+                        }
+                        match selected {
+                            EvalArg::Val(value) => Ok(value),
+                            EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        }
+                    }
+                    Ok(false) => {
+                        if !true_branch_missing {
+                            self.skip_fn_argument(t, p)?;
+                        }
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            if t.get(*p) == Some(&Tok::RParen) {
+                                Ok(FVal::Bool(false))
+                            } else {
+                                match self.parse_fn_arg(t, p)? {
+                                    EvalArg::Val(value) => Ok(value),
+                                    EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                                }
+                            }
+                        } else {
+                            Ok(FVal::Bool(false))
+                        }
+                    }
+                    Err(error) => {
+                        if !true_branch_missing {
+                            self.skip_fn_argument(t, p)?;
+                        }
+                        if t.get(*p) == Some(&Tok::Comma) {
+                            *p += 1;
+                            if t.get(*p) != Some(&Tok::RParen) {
+                                self.skip_fn_argument(t, p)?;
+                            }
+                        }
+                        Ok(FVal::Err(error))
+                    }
+                }
+            }
+            "IFERROR" | "IFNA" => {
+                let should_fallback = match &first {
+                    EvalArg::Val(FVal::Err(error)) if name == "IFERROR" => {
+                        let _ = error;
+                        true
+                    }
+                    EvalArg::Val(FVal::Err("#N/A")) if name == "IFNA" => true,
+                    _ => false,
+                };
+                if should_fallback {
+                    match self.parse_fn_arg(t, p)? {
+                        EvalArg::Val(value) => Ok(value),
+                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                    }
+                } else {
+                    self.skip_fn_argument(t, p)?;
+                    match first {
+                        EvalArg::Val(value) => Ok(value),
+                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                    }
                 }
             }
             _ => Err(()),
@@ -702,8 +807,734 @@ impl<'a> Evaluator<'a> {
         vals
     }
 
+    fn values_for_range(&mut self, arg: &EvalArg) -> Result<Vec<FVal>, &'static str> {
+        match arg {
+            EvalArg::Range { .. } => Ok(self.collect_all_values(std::slice::from_ref(arg))),
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn eval_criteria_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
+        match name {
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let criteria_values = match self.values_for_range(&args[0]) {
+                    Ok(values) => values,
+                    Err(error) => return FVal::Err(error),
+                };
+                let criteria_shape = match Self::range_shape(&args[0]) {
+                    Ok(shape) => shape,
+                    Err(error) => return FVal::Err(error),
+                };
+                let criteria = match &args[1] {
+                    EvalArg::Val(value) => value,
+                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                };
+                let sum_values = if args.len() == 3 {
+                    if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    match self.values_for_range(&args[2]) {
+                        Ok(values) if values.len() == criteria_values.len() => values,
+                        Ok(_) => return FVal::Err("#VALUE!"),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else {
+                    criteria_values.clone()
+                };
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                for (test, value) in criteria_values.iter().zip(sum_values.iter()) {
+                    if !criteria_matches(test, criteria) { continue; }
+                    if name == "COUNTIF" { count += 1; continue; }
+                    match value {
+                        FVal::Num(number) => { sum += number; count += 1; }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIF" => FVal::Num(count as f64),
+                    "AVERAGEIF" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIF" => FVal::Num(sum / count as f64),
+                    _ => FVal::Num(sum),
+                }
+            }
+            "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                let needs_sum_range = name != "COUNTIFS";
+                let first_pair = if needs_sum_range { 1 } else { 0 };
+                if args.len() < first_pair + 2 || (args.len() - first_pair) % 2 != 0 {
+                    return FVal::Err("#VALUE!");
+                }
+                let sum_values = if needs_sum_range {
+                    match self.values_for_range(&args[0]) {
+                        Ok(values) => Some(values),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
+                let mut criteria_ranges = Vec::new();
+                let mut criteria = Vec::new();
+                let mut expected_len = sum_values.as_ref().map(Vec::len);
+                let mut expected_shape = if needs_sum_range {
+                    match Self::range_shape(&args[0]) {
+                        Ok(shape) => Some(shape),
+                        Err(error) => return FVal::Err(error),
+                    }
+                } else { None };
+                for pair in (first_pair..args.len()).step_by(2) {
+                    let shape = match Self::range_shape(&args[pair]) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_shape = Some(shape);
+                    let range = match self.values_for_range(&args[pair]) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if expected_len.is_some_and(|len| len != range.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    expected_len = Some(range.len());
+                    let criterion = match &args[pair + 1] {
+                        EvalArg::Val(value) => value.clone(),
+                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                    };
+                    criteria_ranges.push(range);
+                    criteria.push(criterion);
+                }
+                let len = expected_len.unwrap_or(0);
+                let mut sum = 0.0;
+                let mut count = 0usize;
+                let mut extrema: Option<f64> = None;
+                for index in 0..len {
+                    if !criteria_ranges.iter().zip(criteria.iter())
+                        .all(|(range, criterion)| criteria_matches(&range[index], criterion)) {
+                        continue;
+                    }
+                    if name == "COUNTIFS" { count += 1; continue; }
+                    let value = &sum_values.as_ref().expect("sum range required")[index];
+                    match value {
+                        FVal::Num(number) => {
+                            sum += number;
+                            count += 1;
+                            extrema = Some(match extrema {
+                                Some(current) if name == "MAXIFS" => current.max(*number),
+                                Some(current) if name == "MINIFS" => current.min(*number),
+                                Some(current) => current,
+                                None => *number,
+                            });
+                        }
+                        FVal::Err(error) => return FVal::Err(error),
+                        _ => {}
+                    }
+                }
+                match name {
+                    "COUNTIFS" => FVal::Num(count as f64),
+                    "AVERAGEIFS" if count == 0 => FVal::Err("#DIV/0!"),
+                    "AVERAGEIFS" => FVal::Num(sum / count as f64),
+                    "MAXIFS" | "MINIFS" => FVal::Num(extrema.unwrap_or(0.0)),
+                    _ => FVal::Num(sum),
+                }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }
+    }
+
+    fn range_bounds(arg: &EvalArg) -> Result<(usize, usize, usize, usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                Ok((*sheet_idx, *r0, *c0, *r1, *c1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn range_shape(arg: &EvalArg) -> Result<(usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
+                Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn eval_lookup_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
+        match name {
+            "INDEX" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[0]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let Some(row_arg) = scalar_arg(args, 1) else { return FVal::Err("#VALUE!"); };
+                let Ok(row_num) = row_arg.as_num() else { return FVal::Err("#VALUE!"); };
+                let col_num = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() {
+                        Ok(number) => number,
+                        Err(error) => return FVal::Err(error),
+                    },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1.0,
+                };
+                if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
+                let row = r0.saturating_add(row_num as usize - 1);
+                let col = c0.saturating_add(col_num as usize - 1);
+                if row > r1 || col > c1 { return FVal::Err("#REF!"); }
+                self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))
+            }
+            "MATCH" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
+                let match_type = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1,
+                };
+                if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
+                let length = if r0 == r1 { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if r0 == r1 { r0 } else { r0 + offset };
+                    let col = if r0 == r1 { c0 + offset } else { c0 };
+                    let value = self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if match_type == 0 {
+                        if criteria_matches(&value, &lookup) { return FVal::Num((offset + 1) as f64); }
+                        continue;
+                    }
+                    let ordering = compare_fvals(&value, &lookup);
+                    let eligible = match (match_type, ordering) {
+                        (1, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
+                        (-1, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
+                        _ => false,
+                    };
+                    if eligible {
+                        let replace = best.as_ref().is_none_or(|(_, current)| {
+                            match (match_type, compare_fvals(&value, current)) {
+                                (1, Some(std::cmp::Ordering::Greater)) => true,
+                                (-1, Some(std::cmp::Ordering::Less)) => true,
+                                _ => false,
+                            }
+                        });
+                        if replace { best = Some((offset + 1, value)); }
+                    }
+                }
+                best.map(|(position, _)| FVal::Num(position as f64)).unwrap_or(FVal::Err("#N/A"))
+            }
+            "VLOOKUP" | "HLOOKUP" => {
+                if !(3..=4).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let index = match scalar_arg(args, 2).and_then(|value| value.as_num().ok()) {
+                    Some(value) if value >= 1.0 => value as usize,
+                    _ => return FVal::Err("#VALUE!"),
+                };
+                let approximate = match args.get(3) {
+                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => true,
+                };
+                let vertical = name == "VLOOKUP";
+                let max_index = if vertical { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                if index > max_index { return FVal::Err("#REF!"); }
+                let length = if vertical { r1 - r0 + 1 } else { c1 - c0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if vertical { r0 + offset } else { r0 };
+                    let col = if vertical { c0 } else { c0 + offset };
+                    let candidate = self.eval_cell(sheet_idx, row, col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if criteria_matches(&candidate, &lookup) {
+                        let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                        let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                        return self.eval_cell(sheet_idx, result_row, result_col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col));
+                    }
+                    if approximate {
+                        let eligible = matches!(compare_fvals(&candidate, &lookup),
+                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
+                        if eligible {
+                            let replace = best.as_ref().is_none_or(|(_, current)| {
+                                matches!(compare_fvals(&candidate, current), Some(std::cmp::Ordering::Greater))
+                            });
+                            if replace { best = Some((offset, candidate)); }
+                        }
+                    }
+                }
+                if let Some((offset, _)) = best {
+                    let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                    let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                    self.eval_cell(sheet_idx, result_row, result_col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col))
+                } else { FVal::Err("#N/A") }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }
+    }
+
+    fn eval_sumproduct(&mut self, args: &[EvalArg]) -> FVal {
+        if args.is_empty() { return FVal::Err("#VALUE!"); }
+        let mut arrays: Vec<Vec<FVal>> = Vec::new();
+        let mut scalar_flags = Vec::new();
+        let mut range_length: Option<usize> = None;
+        let mut range_shape: Option<(usize, usize)> = None;
+        for arg in args {
+            match arg {
+                EvalArg::Range { .. } => {
+                    let shape = match Self::range_shape(arg) {
+                        Ok(shape) => shape,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if range_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_shape = Some(shape);
+                    let values = match self.values_for_range(arg) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if range_length.is_some_and(|length| length != values.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_length = Some(values.len());
+                    arrays.push(values);
+                    scalar_flags.push(false);
+                }
+                EvalArg::Val(value) => {
+                    arrays.push(vec![value.clone()]);
+                    scalar_flags.push(true);
+                }
+            }
+        }
+        let length = range_length.unwrap_or(1);
+        let mut total = 0.0;
+        for index in 0..length {
+            let mut product = 1.0;
+            for (values, scalar) in arrays.iter().zip(scalar_flags.iter()) {
+                let value = &values[if *scalar { 0 } else { index }];
+                match value {
+                    FVal::Num(number) => product *= number,
+                    FVal::Bool(boolean) => product *= if *boolean { 1.0 } else { 0.0 },
+                    FVal::Err(error) => return FVal::Err(error),
+                    _ => product = 0.0,
+                }
+            }
+            total += product;
+        }
+        FVal::Num(total)
+    }
+
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
         match name {
+            "DATE" => {
+                if args.len() != 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(year), Some(month), Some(day)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(mut year), Ok(month), Ok(day)) = (year.as_num(), month.as_num(), day.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                year = year.trunc();
+                if (0.0..1900.0).contains(&year) { year += 1900.0; }
+                Ok(excel_serial_from_date(year as i32, month.trunc() as i32, day.trunc() as i32)
+                    .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
+            }
+            "YEAR" | "MONTH" | "DAY" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num().ok().and_then(excel_date_parts) {
+                    Some((year, month, day)) => FVal::Num(match name {
+                        "YEAR" => year as f64,
+                        "MONTH" => month as f64,
+                        _ => day as f64,
+                    }),
+                    None => FVal::Err("#NUM!"),
+                })
+            }
+            "TIME" => {
+                if args.len() != 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(hour), Some(minute), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(hour), Ok(minute), Ok(second)) = (hour.as_num(), minute.as_num(), second.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                if hour < 0.0 || minute < 0.0 || second < 0.0 { return Ok(FVal::Err("#NUM!")); }
+                let seconds = (hour.trunc() * 3600.0 + minute.trunc() * 60.0 + second.trunc()).rem_euclid(86_400.0);
+                Ok(FVal::Num(seconds / 86_400.0))
+            }
+            "HOUR" | "MINUTE" | "SECOND" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num() {
+                    Ok(number) if number >= 0.0 && number.is_finite() => {
+                        let seconds = (number.fract() * 86_400.0).round() as i64;
+                        FVal::Num(match name {
+                            "HOUR" => (seconds / 3600) % 24,
+                            "MINUTE" => (seconds / 60) % 60,
+                            _ => seconds % 60,
+                        } as f64)
+                    }
+                    Ok(_) => FVal::Err("#NUM!"),
+                    Err(error) => FVal::Err(error),
+                })
+            }
+            "DAYS" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(end), Some(start)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match (end.as_num(), start.as_num()) {
+                    (Ok(end), Ok(start)) => FVal::Num((end - start).trunc()),
+                    (Err(error), _) | (_, Err(error)) => FVal::Err(error),
+                })
+            }
+            "WEEKDAY" | "WEEKNUM" => {
+                if args.is_empty() || args.len() > 2 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let Ok(serial) = value.as_num() else { return Ok(FVal::Err("#VALUE!")); };
+                let Some((year, _, _)) = excel_date_parts(serial) else { return Ok(FVal::Err("#NUM!")); };
+                let return_type = match args.get(1) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return Ok(FVal::Err(error)) },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => if name == "WEEKDAY" { 1 } else { 1 },
+                };
+                let day_serial = serial.floor() as i64;
+                let sunday_zero = excel_weekday_sunday_zero(day_serial) as i32;
+                if name == "WEEKDAY" {
+                    let result = match return_type {
+                        1 => sunday_zero + 1,
+                        2 => (sunday_zero + 6).rem_euclid(7) + 1,
+                        3 => (sunday_zero + 6).rem_euclid(7),
+                        11..=17 => (sunday_zero - (return_type - 10).rem_euclid(7)).rem_euclid(7) + 1,
+                        _ => return Ok(FVal::Err("#NUM!")),
+                    };
+                    Ok(FVal::Num(result as f64))
+                } else {
+                    if return_type != 1 && return_type != 2 { return Ok(FVal::Err("#NUM!")); }
+                    let jan1 = excel_serial_from_date(year, 1, 1).unwrap_or(1.0).floor() as i64;
+                    let jan1_sunday_zero = excel_weekday_sunday_zero(jan1);
+                    let jan1_weekday = if return_type == 1 { jan1_sunday_zero } else { (jan1_sunday_zero + 6).rem_euclid(7) };
+                    let day_of_year = day_serial - jan1 + 1;
+                    Ok(FVal::Num(((day_of_year + jan1_weekday - 1) / 7 + 1) as f64))
+                }
+            }
+            "DATEVALUE" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(parse_date_text(&value.as_text()).map(FVal::Num).unwrap_or(FVal::Err("#VALUE!")))
+            }
+            "EDATE" | "EOMONTH" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(start), Some(months)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(start), Ok(months)) = (start.as_num(), months.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(shift_excel_month(start, months.trunc() as i32, name == "EOMONTH")
+                    .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
+            }
+            "NETWORKDAYS" | "WORKDAY" => {
+                if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(first), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(first), Ok(second)) = (first.as_num(), second.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                let holidays: HashSet<i64> = if let Some(arg) = args.get(2) {
+                    self.collect_all_values(std::slice::from_ref(arg)).into_iter()
+                        .filter_map(|value| value.as_num().ok().map(|number| number.floor() as i64)).collect()
+                } else { HashSet::new() };
+                if name == "NETWORKDAYS" {
+                    let start = first.floor() as i64;
+                    let end = second.floor() as i64;
+                    let direction = if end < start { -1.0 } else { 1.0 };
+                    let (low, high) = if end < start { (end, start) } else { (start, end) };
+                    let total_days = high - low + 1;
+                    let full_weeks = total_days / 7;
+                    let mut count = full_weeks * 5;
+                    let remainder = total_days % 7;
+                    for offset in 0..remainder {
+                        if (1..=5).contains(&excel_weekday_sunday_zero(low + full_weeks * 7 + offset)) {
+                            count += 1;
+                        }
+                    }
+                    let holiday_weekdays = holidays.iter().filter(|day| {
+                        **day >= low && **day <= high && (1..=5).contains(&excel_weekday_sunday_zero(**day))
+                    }).count() as i64;
+                    count -= holiday_weekdays;
+                    Ok(FVal::Num(count as f64 * direction))
+                } else {
+                    let mut day = first.floor() as i64;
+                    let mut remaining = second.trunc() as i64;
+                    if remaining.abs() > 1_000_000 { return Ok(FVal::Err("#NUM!")); }
+                    let direction = if remaining < 0 { -1 } else { 1 };
+                    while remaining != 0 {
+                        day += direction;
+                        let weekday = excel_weekday_sunday_zero(day);
+                        if (1..=5).contains(&weekday) && !holidays.contains(&day) {
+                            remaining -= direction;
+                        }
+                    }
+                    if second == 0.0 {
+                        let weekday = excel_weekday_sunday_zero(day);
+                        if weekday == 0 || weekday == 6 || holidays.contains(&day) {
+                            loop {
+                                day += 1;
+                                let weekday = excel_weekday_sunday_zero(day);
+                                if (1..=5).contains(&weekday) && !holidays.contains(&day) { break; }
+                            }
+                        }
+                    }
+                    Ok(FVal::Num(day as f64))
+                }
+            }
+            "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
+            "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
+            "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
+            "ISERROR" | "ISERR" | "ISNA" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let result = match name {
+                    "ISERROR" => matches!(value, FVal::Err(_)),
+                    "ISERR" => matches!(value, FVal::Err(error) if *error != "#N/A"),
+                    "ISNA" => matches!(value, FVal::Err("#N/A")),
+                    "ISBLANK" => matches!(value, FVal::Empty),
+                    "ISNUMBER" => matches!(value, FVal::Num(_)),
+                    "ISTEXT" => matches!(value, FVal::Text(_)),
+                    "ISLOGICAL" => matches!(value, FVal::Bool(_)),
+                    _ => false,
+                };
+                Ok(FVal::Bool(result))
+            }
+            "PRODUCT" => Ok(match self.collect_numbers(&args) {
+                Ok(numbers) => FVal::Num(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
+                Err(error) => FVal::Err(error),
+            }),
+            "MEDIAN" => Ok(match self.collect_numbers(&args) {
+                Ok(numbers) if numbers.is_empty() => FVal::Err("#NUM!"),
+                Ok(mut numbers) => {
+                    numbers.sort_by(f64::total_cmp);
+                    let middle = numbers.len() / 2;
+                    FVal::Num(if numbers.len() % 2 == 0 {
+                        (numbers[middle - 1] + numbers[middle]) / 2.0
+                    } else { numbers[middle] })
+                }
+                Err(error) => FVal::Err(error),
+            }),
+            "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+                if args.is_empty() || args.len() > 2 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let digits = match args.get(1) {
+                    Some(EvalArg::Val(value)) => match value.as_num() {
+                        Ok(number) => number.trunc() as i32,
+                        Err(error) => return Ok(FVal::Err(error)),
+                    },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => 0,
+                };
+                match value.as_num() {
+                    Err(error) => Ok(FVal::Err(error)),
+                    Ok(number) => {
+                        if !(-308..=308).contains(&digits) { return Ok(FVal::Err("#NUM!")); }
+                        let factor = 10f64.powi(digits);
+                        let scaled = number * factor;
+                        if !scaled.is_finite() || !factor.is_finite() || factor == 0.0 {
+                            return Ok(FVal::Err("#NUM!"));
+                        }
+                        let rounded = match name {
+                            "ROUNDUP" => if scaled >= 0.0 { scaled.ceil() } else { scaled.floor() },
+                            "ROUNDDOWN" | "TRUNC" => scaled.trunc(),
+                            _ => scaled,
+                        };
+                        Ok(FVal::Num(rounded / factor))
+                    }
+                }
+            }
+            "SQRT" | "EXP" | "LN" | "LOG10" | "SIGN" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num() {
+                    Err(error) => FVal::Err(error),
+                    Ok(number) => match name {
+                        "SQRT" if number < 0.0 => FVal::Err("#NUM!"),
+                        "SQRT" => FVal::Num(number.sqrt()),
+                        "EXP" => {
+                            let result = number.exp();
+                            if result.is_finite() { FVal::Num(result) } else { FVal::Err("#NUM!") }
+                        }
+                        "LN" if number <= 0.0 => FVal::Err("#NUM!"),
+                        "LN" => FVal::Num(number.ln()),
+                        "LOG10" if number <= 0.0 => FVal::Err("#NUM!"),
+                        "LOG10" => FVal::Num(number.log10()),
+                        "SIGN" => FVal::Num(if number > 0.0 { 1.0 } else if number < 0.0 { -1.0 } else { 0.0 }),
+                        _ => FVal::Err("#VALUE!"),
+                    }
+                })
+            }
+            "POWER" | "LOG" => {
+                if args.len() < 1 || args.len() > 2 || (name == "POWER" && args.len() != 2) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let (Some(first), Some(second)) = (scalar_arg(&args, 0), if args.len() == 2 { scalar_arg(&args, 1) } else { None }) else {
+                    if name == "LOG" && args.len() == 1 {
+                        let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                        return Ok(match value.as_num() {
+                            Ok(number) if number > 0.0 => FVal::Num(number.log10()),
+                            Ok(_) => FVal::Err("#NUM!"),
+                            Err(error) => FVal::Err(error),
+                        });
+                    }
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                Ok(match (first.as_num(), second.as_num()) {
+                    (Ok(base), Ok(exponent)) if name == "POWER" => {
+                        let result = base.powf(exponent);
+                        if result.is_finite() { FVal::Num(result) } else { FVal::Err("#NUM!") }
+                    }
+                    (Ok(number), Ok(base)) if number > 0.0 && base > 0.0 && base != 1.0 => FVal::Num(number.log(base)),
+                    (Ok(_), Ok(_)) => FVal::Err("#NUM!"),
+                    (Err(error), _) | (_, Err(error)) => FVal::Err(error),
+                })
+            }
+            "PI" => Ok(if args.is_empty() { FVal::Num(std::f64::consts::PI) } else { FVal::Err("#VALUE!") }),
+            "LEFT" | "RIGHT" | "MID" => {
+                let valid = if name == "MID" { args.len() == 3 } else { (1..=2).contains(&args.len()) };
+                if !valid { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let chars: Vec<char> = value.as_text().chars().collect();
+                let (start, count) = if name == "MID" {
+                    let (Some(start), Some(count)) = (scalar_arg(&args, 1), scalar_arg(&args, 2)) else { return Ok(FVal::Err("#VALUE!")); };
+                    let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                    if start < 1.0 || count < 0.0 { return Ok(FVal::Err("#VALUE!")); }
+                    ((start as usize).saturating_sub(1), count as usize)
+                } else {
+                    let count = match args.get(1) {
+                        Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 0.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
+                        Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                        None => 1,
+                    };
+                    if name == "LEFT" { (0, count) } else { (chars.len().saturating_sub(count), count) }
+                };
+                Ok(FVal::Text(chars.into_iter().skip(start).take(count).collect()))
+            }
+            "REPT" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(value), Some(count)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                match count.as_num() {
+                    Ok(n) if n >= 0.0 && n <= 100_000.0 => {
+                        let text = value.as_text();
+                        if text.len().saturating_mul(n as usize) > 1_000_000 { Ok(FVal::Err("#VALUE!")) }
+                        else { Ok(FVal::Text(text.repeat(n as usize))) }
+                    }
+                    Ok(_) => Ok(FVal::Err("#VALUE!")),
+                    Err(error) => Ok(FVal::Err(error)),
+                }
+            }
+            "EXACT" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(a), Some(b)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(FVal::Bool(a.as_text() == b.as_text()))
+            }
+            "PROPER" | "CLEAN" | "VALUE" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let text = value.as_text();
+                match name {
+                    "PROPER" => {
+                        let mut new_word = true;
+                        let converted: String = text.chars().map(|ch| {
+                            if ch.is_alphanumeric() {
+                                let result = if new_word { ch.to_uppercase().to_string() } else { ch.to_lowercase().to_string() };
+                                new_word = false;
+                                result
+                            } else {
+                                new_word = true;
+                                ch.to_string()
+                            }
+                        }).collect();
+                        Ok(FVal::Text(converted))
+                    }
+                    "CLEAN" => Ok(FVal::Text(text.chars().filter(|ch| !(*ch as u32 <= 0x1f || (0x7f..=0x9f).contains(&(*ch as u32)))).collect())),
+                    _ => Ok(match text.trim().parse::<f64>() {
+                        Ok(number) => FVal::Num(number),
+                        Err(_) => FVal::Err("#VALUE!"),
+                    }),
+                }
+            }
+            "FIND" | "SEARCH" => {
+                if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(needle), Some(haystack)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let start = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 1.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => 1,
+                };
+                let source = haystack.as_text();
+                let target = needle.as_text();
+                let source_chars: Vec<char> = source.chars().collect();
+                if start > source_chars.len() + 1 { return Ok(FVal::Err("#VALUE!")); }
+                let remainder: String = source_chars.iter().skip(start - 1).collect();
+                let (source_cmp, target_cmp) = if name == "SEARCH" {
+                    (remainder.to_lowercase(), target.to_lowercase())
+                } else { (remainder, target) };
+                Ok(match source_cmp.find(&target_cmp) {
+                    Some(byte_index) => FVal::Num(start as f64 + source_cmp[..byte_index].chars().count() as f64),
+                    None => FVal::Err("#VALUE!"),
+                })
+            }
+            "SUBSTITUTE" => {
+                if args.len() < 3 || args.len() > 4 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(source), Some(old), Some(new)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else { return Ok(FVal::Err("#VALUE!")); };
+                let source = source.as_text();
+                let old = old.as_text();
+                let new = new.as_text();
+                if old.is_empty() { return Ok(FVal::Text(source)); }
+                if let Some(EvalArg::Val(instance)) = args.get(3) {
+                    let Ok(instance) = instance.as_num() else { return Ok(FVal::Err("#VALUE!")); };
+                    if instance < 1.0 { return Ok(FVal::Err("#VALUE!")); }
+                    let instance = instance.trunc() as usize;
+                    let mut count = 0usize;
+                    let mut output = String::new();
+                    let mut rest = source.as_str();
+                    while let Some(index) = rest.find(&old) {
+                        output.push_str(&rest[..index]);
+                        count += 1;
+                        if count == instance { output.push_str(&new); }
+                        else { output.push_str(&old); }
+                        rest = &rest[index + old.len()..];
+                    }
+                    output.push_str(rest);
+                    Ok(FVal::Text(output))
+                } else if args.len() == 4 { Ok(FVal::Err("#VALUE!")) }
+                else { Ok(FVal::Text(source.replace(&old, &new))) }
+            }
+            "REPLACE" => {
+                if args.len() != 4 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(source), Some(start), Some(count), Some(replacement)) =
+                    (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2), scalar_arg(&args, 3))
+                    else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                if start < 1.0 || count < 0.0 { return Ok(FVal::Err("#VALUE!")); }
+                let chars: Vec<char> = source.as_text().chars().collect();
+                let start = (start as usize).saturating_sub(1).min(chars.len());
+                let end = start.saturating_add(count as usize).min(chars.len());
+                let mut output: String = chars[..start].iter().collect();
+                output.push_str(&replacement.as_text());
+                output.extend(chars[end..].iter());
+                Ok(FVal::Text(output))
+            }
+            "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                Ok(self.eval_criteria_function(name, &args))
+            }
             "SUM" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().sum()),
                 Err(e) => FVal::Err(e),
@@ -726,6 +1557,12 @@ impl<'a> Evaluator<'a> {
                 let vals = self.collect_all_values(&args);
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
+            }
+            "COUNTBLANK" => {
+                let vals = self.collect_all_values(&args);
+                Ok(FVal::Num(vals.into_iter().filter(|value| {
+                    matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty())
+                }).count() as f64))
             }
             "MIN" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().reduce(f64::min).unwrap_or(0.0)),
@@ -823,10 +1660,10 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(v.as_text().to_lowercase()))
             }
             "TRIM" => {
-                let Some(EvalArg::Val(v)) = args.first() else {
-                    return Ok(FVal::Err("#VALUE!"));
-                };
-                Ok(FVal::Text(v.as_text().trim().to_string()))
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(v) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let normalized = v.as_text().split(' ').filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+                Ok(FVal::Text(normalized))
             }
             "CONCAT" | "CONCATENATE" => {
                 let vals = self.collect_all_values(&args);
@@ -881,6 +1718,193 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let year = year - if month <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = month as i32 + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * month_prime + 2) / 5 + day as i32 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era as i64 * 146_097 + day_of_era as i64 - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = (days - era * 146_097) as i32;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era as i32 * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += if month <= 2 { 1 } else { 0 };
+    (year, month as u32, day as u32)
+}
+
+fn excel_serial_from_date(year: i32, month: i32, day: i32) -> Option<f64> {
+    let month_index = month as i64 - 1;
+    let year = year as i64 + month_index.div_euclid(12);
+    let month = month_index.rem_euclid(12) as u32 + 1;
+    if !(1900..=9999).contains(&year) || day < -31 || day > 366 { return None; }
+    if year == 1900 && month == 2 && day == 29 { return Some(60.0); }
+    let base = days_from_civil(1899, 12, 31);
+    let target = days_from_civil(year as i32, month, 1) + day as i64 - 1;
+    let serial = target - base;
+    Some((serial + if target >= days_from_civil(1900, 3, 1) { 1 } else { 0 }) as f64)
+}
+
+fn excel_date_parts(serial: f64) -> Option<(i32, u32, u32)> {
+    if !serial.is_finite() || !(0.0..=2_958_465.0).contains(&serial) { return None; }
+    let whole = serial.floor() as i64;
+    if whole == 60 { return Some((1900, 2, 29)); }
+    let adjusted = if whole > 60 { whole - 1 } else { whole };
+    Some(civil_from_days(days_from_civil(1899, 12, 31) + adjusted))
+}
+
+fn excel_weekday_sunday_zero(serial: i64) -> i64 {
+    let corrected = serial - if serial > 60 { 1 } else { 0 };
+    corrected.rem_euclid(7)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn shift_excel_month(serial: f64, months: i32, end_of_month: bool) -> Option<f64> {
+    let (year, month, day) = excel_date_parts(serial)?;
+    let index = year.checked_mul(12)?.checked_add(month as i32 - 1)?.checked_add(months)?;
+    let target_year = index.div_euclid(12);
+    let target_month = index.rem_euclid(12) as u32 + 1;
+    let target_day = if end_of_month { days_in_month(target_year, target_month) } else { day.min(days_in_month(target_year, target_month)) };
+    excel_serial_from_date(target_year, target_month as i32, target_day as i32)
+}
+
+fn parse_date_text(value: &str) -> Option<f64> {
+    let parts: Vec<_> = value.trim().split(['-', '/', '.']).collect();
+    if parts.len() != 3 { return None; }
+    let (year, month, day) = if parts[0].len() >= 4 {
+        (parts[0].parse::<i32>().ok()?, parts[1].parse::<i32>().ok()?, parts[2].parse::<i32>().ok()?)
+    } else {
+        let month = parts[0].parse::<i32>().ok()?;
+        let day = parts[1].parse::<i32>().ok()?;
+        let mut year = parts[2].parse::<i32>().ok()?;
+        if year < 100 { year += if year < 30 { 2000 } else { 1900 }; }
+        (year, month, day)
+    };
+    excel_serial_from_date(year, month, day)
+}
+
+fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
+    match args.get(index) {
+        Some(EvalArg::Val(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
+    if let FVal::Err(_) = value { return false; }
+    let raw = criteria.as_text();
+    let (operator, expected) = if let Some(rest) = raw.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = raw.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = raw.strip_prefix("<>") {
+        ("<>", rest)
+    } else if let Some(rest) = raw.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = raw.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = raw.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("=", raw.as_str())
+    };
+
+    let expected_number = expected.trim().parse::<f64>().ok();
+    let actual_number = match value {
+        FVal::Num(number) => Some(*number),
+        FVal::Bool(boolean) => Some(if *boolean { 1.0 } else { 0.0 }),
+        FVal::Empty => Some(0.0),
+        FVal::Text(text) => text.trim().parse::<f64>().ok(),
+        FVal::Err(_) => None,
+    };
+    if let (Some(actual), Some(wanted)) = (actual_number, expected_number) {
+        return match operator {
+            "=" => actual == wanted,
+            "<>" => actual != wanted,
+            ">" => actual > wanted,
+            ">=" => actual >= wanted,
+            "<" => actual < wanted,
+            "<=" => actual <= wanted,
+            _ => false,
+        };
+    }
+
+    let actual = value.as_text().to_lowercase();
+    let wanted = expected.to_lowercase();
+    if wanted.contains('*') || wanted.contains('?') || wanted.contains('~') {
+        let matched = wildcard_match(&wanted, &actual);
+        return if operator == "<>" { !matched } else { matched };
+    }
+    let equal = actual == wanted;
+    match operator {
+        "=" => equal,
+        "<>" => !equal,
+        ">" => actual > wanted,
+        ">=" => actual >= wanted,
+        "<" => actual < wanted,
+        "<=" => actual <= wanted,
+        _ => false,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            tokens.push((chars.next().unwrap_or('~'), false));
+        } else {
+            tokens.push((ch, ch == '*' || ch == '?'));
+        }
+    }
+    let text: Vec<char> = text.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+    for (token, is_wildcard) in tokens {
+        let mut current = vec![false; text.len() + 1];
+        if is_wildcard && token == '*' {
+            current[0] = previous[0];
+            for index in 1..=text.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=text.len() {
+                current[index] = previous[index - 1]
+                    && (is_wildcard && token == '?' || token == text[index - 1]);
+            }
+        }
+        previous = current;
+    }
+    previous[text.len()]
+}
+
+fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (FVal::Num(left), FVal::Num(right)) => left.partial_cmp(right),
+        (FVal::Bool(left), FVal::Bool(right)) => Some(left.cmp(right)),
+        (FVal::Empty, FVal::Empty) => Some(std::cmp::Ordering::Equal),
+        _ => Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase())),
+    }
+}
+
 fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
     if let FVal::Err(e) = a {
         return FVal::Err(e);
@@ -924,7 +1948,7 @@ fn apply_formula_results(
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) => (clean_float(*n), CellKind::Number),
-                FVal::Text(s) => (s.clone(), if s.is_empty() { CellKind::Empty } else { CellKind::Text }),
+                FVal::Text(s) => (s.clone(), CellKind::Text),
                 FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
                 FVal::Empty => ("0".to_string(), CellKind::Number),
                 FVal::Err(e) => ((*e).to_string(), CellKind::Error),
@@ -1251,4 +2275,212 @@ mod ref_error_tests {
         assert_eq!(workbook.sheets[first].rows[0][0].text, "#CYCLE!");
         assert_eq!(workbook.sheets[second].rows[0][0].text, "#CYCLE!");
     }
+    #[test]
+    fn if_and_error_handlers_evaluate_only_the_selected_branch() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(1=1,10,1/0)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=IF(1=0,UNKNOWN_FUNCTION(1),5)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=IFERROR(1/0,42)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=IFERROR(10,UNKNOWN_FUNCTION(1))");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=IFNA(1/0,99)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=IFNA(NA(),99)");
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][0].text, "10");
+        assert_eq!(sheet.rows[0][1].text, "5");
+        assert_eq!(sheet.rows[0][2].text, "42");
+        assert_eq!(sheet.rows[0][3].text, "10");
+        assert_eq!(sheet.rows[0][4].text, "#DIV/0!");
+        assert_eq!(sheet.rows[0][5].text, "99");
+    }
+
+    #[test]
+    fn evaluates_if_aggregate_functions_with_comparison_and_wildcard_criteria() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, number, amount, label) in [
+                (0, "1", "10", "apple"),
+                (1, "2", "20", "apricot"),
+                (2, "2", "30", "berry"),
+                (3, "3", "40", "apple"),
+            ] {
+                set_value(sheet, row, 0, number);
+                set_value(sheet, row, 1, amount);
+                set_value(sheet, row, 2, label);
+            }
+            set_formula(sheet, 0, 3, "=SUMIF(A1:A4,\">1\",B1:B4)");
+            set_formula(sheet, 1, 3, "=COUNTIF(A1:A4,2)");
+            set_formula(sheet, 2, 3, "=AVERAGEIF(A1:A4,\">1\",B1:B4)");
+            set_formula(sheet, 3, 3, "=SUMIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 4, 3, "=COUNTIFS(A1:A4,\">=2\",C1:C4,\"a*\")");
+            set_formula(sheet, 5, 3, "=AVERAGEIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 6, 3, "=MAXIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 7, 3, "=MINIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 8, 3, "=COUNTIF(C1:C4,\"a*\")");
+        }
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][3].text, "90");
+        assert_eq!(sheet.rows[1][3].text, "2");
+        assert_eq!(sheet.rows[2][3].text, "30");
+        assert_eq!(sheet.rows[3][3].text, "60");
+        assert_eq!(sheet.rows[4][3].text, "2");
+        assert_eq!(sheet.rows[5][3].text, "30");
+        assert_eq!(sheet.rows[6][3].text, "40");
+        assert_eq!(sheet.rows[7][3].text, "20");
+        assert_eq!(sheet.rows[8][3].text, "3");
+    }
+
+    #[test]
+    fn evaluates_common_math_and_text_functions() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=ROUNDUP(1.231,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=ROUNDDOWN(-1.239,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=TRUNC(-1.239,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=SQRT(81)");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=POWER(2,8)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=LOG(1000)");
+        set_formula(&mut workbook.sheets[idx], 0, 6, "=LEFT(\"Spreadsheet\",5)");
+        set_formula(&mut workbook.sheets[idx], 0, 7, "=RIGHT(\"Spreadsheet\",4)");
+        set_formula(&mut workbook.sheets[idx], 0, 8, "=MID(\"Spreadsheet\",6,3)");
+        set_formula(&mut workbook.sheets[idx], 0, 9, "=PROPER(\"hello WORLD\")");
+        set_formula(&mut workbook.sheets[idx], 0, 10, "=FIND(\"sheet\",\"Spreadsheet\")");
+        set_formula(&mut workbook.sheets[idx], 0, 11, "=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)");
+        set_formula(&mut workbook.sheets[idx], 0, 12, "=ISNUMBER(123)");
+        set_formula(&mut workbook.sheets[idx], 0, 13, "=ISNA(NA())");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "1.24");
+        assert_eq!(row[1].text, "-1.23");
+        assert_eq!(row[2].text, "-1.23");
+        assert_eq!(row[3].text, "9");
+        assert_eq!(row[4].text, "256");
+        assert_eq!(row[5].text, "3");
+        assert_eq!(row[6].text, "Sprea");
+        assert_eq!(row[7].text, "heet");
+        assert_eq!(row[8].text, "dsh");
+        assert_eq!(row[9].text, "Hello World");
+        assert_eq!(row[10].text, "7");
+        assert_eq!(row[11].text, "a-b-x");
+        assert_eq!(row[12].text, "TRUE");
+        assert_eq!(row[13].text, "TRUE");
+    }
+
+    #[test]
+    fn evaluates_index_match_vlookup_hlookup_and_sumproduct() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, key, amount) in [(0, "A", "10"), (1, "B", "20"), (2, "C", "30")] {
+                set_value(sheet, row, 0, key);
+                set_value(sheet, row, 1, amount);
+            }
+            set_value(sheet, 3, 0, "1");
+            set_value(sheet, 3, 1, "2");
+            set_value(sheet, 4, 0, "3");
+            set_value(sheet, 4, 1, "4");
+            set_formula(sheet, 0, 3, "=INDEX(B1:B3,2)");
+            set_formula(sheet, 1, 3, "=MATCH(\"B\",A1:A3,0)");
+            set_formula(sheet, 2, 3, "=VLOOKUP(\"C\",A1:B3,2,FALSE)");
+            set_formula(sheet, 3, 3, "=HLOOKUP(2,A4:B5,2,FALSE)");
+            set_formula(sheet, 4, 3, "=SUMPRODUCT(A4:B5)");
+            set_formula(sheet, 5, 3, "=SUMPRODUCT(A4:A5,B4:B5)");
+        }
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][3].text, "20");
+        assert_eq!(sheet.rows[1][3].text, "2");
+        assert_eq!(sheet.rows[2][3].text, "30");
+        assert_eq!(sheet.rows[3][3].text, "4");
+        assert_eq!(sheet.rows[4][3].text, "10");
+        assert_eq!(sheet.rows[5][3].text, "14");
+    }
+
+    #[test]
+    fn counta_counts_formula_empty_text_while_countblank_counts_it_as_blank() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(TRUE,\"\",\"x\")");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=COUNTA(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=COUNTBLANK(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=TRIM(\"  a   b  \")");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].kind, CellKind::Text);
+        assert_eq!(row[1].text, "1");
+        assert_eq!(row[2].text, "1");
+        assert_eq!(row[3].text, "a b");
+    }
+
+    #[test]
+    fn evaluates_excel_date_and_workday_functions() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=DATE(2024,2,29)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=YEAR(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=MONTH(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=DAY(A1)");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=WEEKDAY(A1,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=DATE(1900,2,29)");
+        set_formula(&mut workbook.sheets[idx], 0, 6, "=DATEVALUE(\"2024-02-29\")");
+        set_formula(&mut workbook.sheets[idx], 0, 7, "=EOMONTH(DATE(2024,1,1),1)");
+        set_formula(&mut workbook.sheets[idx], 0, 8, "=NETWORKDAYS(DATE(2024,3,1),DATE(2024,3,4))");
+        set_formula(&mut workbook.sheets[idx], 0, 9, "=WORKDAY(DATE(2024,3,1),1)");
+        set_formula(&mut workbook.sheets[idx], 0, 10, "=HOUR(TIME(12,30,0))");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "45351");
+        assert_eq!(row[1].text, "2024");
+        assert_eq!(row[2].text, "2");
+        assert_eq!(row[3].text, "29");
+        assert_eq!(row[4].text, "4");
+        assert_eq!(row[5].text, "60");
+        assert_eq!(row[6].text, "45351");
+        assert_eq!(row[7].text, "45351");
+        assert_eq!(row[8].text, "2");
+        assert_eq!(row[9].text, "45355");
+        assert_eq!(row[10].text, "12");
+    }
+
+    #[test]
+    fn if_supports_omitted_true_and_false_arguments() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(TRUE,,9)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=IF(FALSE,9,)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=IF(FALSE,,9)");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "0");
+        assert_eq!(row[1].text, "FALSE");
+        assert_eq!(row[2].text, "9");
+    }
+
+    #[test]
+    fn wildcard_criteria_support_tilde_escaped_metacharacters() {
+        assert!(wildcard_match("a~*", "a*"));
+        assert!(!wildcard_match("a~*", "abc"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(wildcard_match("a*c", "abbbc"));
+    }
+
 }
