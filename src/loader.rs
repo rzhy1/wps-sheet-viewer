@@ -4537,7 +4537,9 @@ pub fn save_workbook_xlsx_safe(
                     .map_err(|e| format!("隐藏工作表 [{}] 第 {} 列失败: {e}", sheet.name, c + 1))?;
             }
             for (r, &px) in l.row_heights.iter().enumerate() {
-                if (px - 24.0).abs() > 1.0 && r < sheet.rows.len() {
+                // 行高元数据可能位于数据区域之外（例如 ET 中只有格式/高度的尾部空行）。
+                // 不应因 Calamine 的 used-range 截断而丢弃这些行的版式信息。
+                if (px - 24.0).abs() > 1.0 && r < 1_048_576 {
                     ws.set_row_height(r as u32, (px / 1.333) as f64)
                         .map_err(|e| format!("设置工作表 [{}] 第 {} 行行高失败: {e}", sheet.name, r + 1))?;
                 }
