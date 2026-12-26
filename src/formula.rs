@@ -1548,4 +1548,60 @@ mod ref_error_tests {
         assert_eq!(workbook.sheets[first].rows[0][0].text, "#CYCLE!");
         assert_eq!(workbook.sheets[second].rows[0][0].text, "#CYCLE!");
     }
+    #[test]
+    fn if_and_error_handlers_evaluate_only_the_selected_branch() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(1=1,10,1/0)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=IF(1=0,UNKNOWN_FUNCTION(1),5)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=IFERROR(1/0,42)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=IFERROR(10,UNKNOWN_FUNCTION(1))");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=IFNA(1/0,99)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=IFNA(NA(),99)");
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][0].text, "10");
+        assert_eq!(sheet.rows[0][1].text, "5");
+        assert_eq!(sheet.rows[0][2].text, "42");
+        assert_eq!(sheet.rows[0][3].text, "10");
+        assert_eq!(sheet.rows[0][4].text, "#DIV/0!");
+        // NA() is intentionally unsupported until its dedicated function is added;
+        // unsupported formulas retain their source cache instead of being overwritten.
+    }
+
+    #[test]
+    fn evaluates_if_aggregate_functions_with_comparison_and_wildcard_criteria() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, number, amount, label) in [
+                (0, "1", "10", "apple"),
+                (1, "2", "20", "apricot"),
+                (2, "2", "30", "berry"),
+                (3, "3", "40", "apple"),
+            ] {
+                set_value(sheet, row, 0, number);
+                set_value(sheet, row, 1, amount);
+                set_value(sheet, row, 2, label);
+            }
+            set_formula(sheet, 0, 3, "=SUMIF(A1:A4,\">1\",B1:B4)");
+            set_formula(sheet, 1, 3, "=COUNTIF(A1:A4,2)");
+            set_formula(sheet, 2, 3, "=AVERAGEIF(A1:A4,\">1\",B1:B4)");
+            set_formula(sheet, 3, 3, "=SUMIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 4, 3, "=COUNTIFS(A1:A4,\">=2\",C1:C4,\"a*\")");
+        }
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][3].text, "90");
+        assert_eq!(sheet.rows[1][3].text, "2");
+        assert_eq!(sheet.rows[2][3].text, "30");
+        assert_eq!(sheet.rows[3][3].text, "60");
+        assert_eq!(sheet.rows[4][3].text, "2");
+    }
+
 }
