@@ -1767,6 +1767,134 @@ impl<'a> Evaluator<'a> {
                     _=>Ok(FVal::Err("#VALUE!"))
                 }
             }
+            "TRUE" | "FALSE" => Ok(FVal::Bool(name=="TRUE" && args.is_empty()).or_else(|| if args.is_empty(){Ok(FVal::Bool(name=="TRUE"))}else{Ok(FVal::Err("#VALUE!"))})?),
+            "TYPE" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                Ok(FVal::Num(match v {FVal::Num(_)=>1.0,FVal::Text(_)=>2.0,FVal::Bool(_)=>4.0,FVal::Err(_)=>16.0,FVal::Empty=>1.0}))
+            }
+            "ERROR.TYPE" => {
+                if args.len()!=1 {return Ok(FVal::Err("#N/A"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#N/A"));};
+                let code=match v {FVal::Err(e)=>match *e {"#NULL!"=>1.0,"#DIV/0!"=>2.0,"#VALUE!"=>3.0,"#REF!"=>4.0,"#NAME?"=>5.0,"#NUM!"=>6.0,"#N/A"=>7.0,_=>return Ok(FVal::Err("#N/A"))},_=>return Ok(FVal::Err("#N/A"))};
+                Ok(FVal::Num(code))
+            }
+            "N" | "T" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                Ok(if name=="T" {match v {FVal::Text(t)=>FVal::Text(t.clone()),_=>FVal::Text(String::new())}}
+                    else {match v {FVal::Num(n)=>FVal::Num(*n),FVal::Bool(b)=>FVal::Num(if *b {1.0}else{0.0}),FVal::Err(e)=>FVal::Err(e),_=>FVal::Num(0.0)}})
+            }
+            "ISNONTEXT" | "ISEVEN" | "ISODD" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                Ok(match name {
+                    "ISNONTEXT"=>FVal::Bool(!matches!(v,FVal::Text(_))),
+                    _=>match v.as_num(){Ok(n)=>{let integer=n.trunc() as i128;FVal::Bool(if name=="ISEVEN" {integer%2==0}else{integer%2!=0})},Err(_)=>FVal::Bool(false)}
+                })
+            }
+            "TEXT" => {
+                if args.len()!=2 {return Ok(FVal::Err("#VALUE!"));}
+                let (Some(value),Some(fmt))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(number)=value.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                let format=fmt.as_text();
+                if format.eq_ignore_ascii_case("yyyy-mm-dd") {
+                    let Some((year,month,day))=excel_date_parts(number) else{return Ok(FVal::Err("#VALUE!"));};
+                    Ok(FVal::Text(format!("{year:04}-{month:02}-{day:02}")))
+                } else if format.eq_ignore_ascii_case("hh:mm:ss") {
+                    let seconds=(number.rem_euclid(1.0)*86400.0).round() as u32;
+                    Ok(FVal::Text(format!("{:02}:{:02}:{:02}",(seconds/3600)%24,(seconds/60)%60,seconds%60)))
+                } else {
+                    let percent=format.ends_with('%');
+                    let body=format.trim_end_matches('%');
+                    let decimals=body.split_once('.').map(|(_,d)|d.chars().filter(|c|*c=='0'||*c=='#').count()).unwrap_or(0).min(15);
+                    let scaled=if percent {number*100.0}else{number};
+                    let commas=body.contains(',');
+                    let text=format_grouped_number(scaled,decimals,commas);
+                    Ok(FVal::Text(if percent {format!("{text}%")}else{text}))
+                }
+            }
+            "TEXTJOIN" => {
+                if args.len()<3 {return Ok(FVal::Err("#VALUE!"));}
+                let (Some(delimiter),Some(ignore))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(ignore)=ignore.as_bool() else{return Ok(FVal::Err("#VALUE!"));};
+                let delimiter=delimiter.as_text();
+                let values=self.collect_all_values(&args[2..]);
+                let parts:Vec<String>=values.into_iter().filter_map(|v|{
+                    if matches!(v,FVal::Err(_)){None}
+                    else if ignore && (matches!(v,FVal::Empty)||matches!(v,FVal::Text(ref t) if t.is_empty())){None}
+                    else{Some(v.as_text())}
+                }).collect();
+                Ok(FVal::Text(parts.join(&delimiter)))
+            }
+            "NUMBERVALUE" => {
+                if !(1..=3).contains(&args.len()) {return Ok(FVal::Err("#VALUE!"));}
+                let Some(value)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let decimal=scalar_arg(&args,1).map(FVal::as_text).unwrap_or_else(||".".to_string());
+                let group=scalar_arg(&args,2).map(FVal::as_text).unwrap_or_else(||",".to_string());
+                if decimal==group || decimal.chars().count()!=1 || group.chars().count()>1 {return Ok(FVal::Err("#VALUE!"));}
+                let mut text=value.as_text().trim().to_string();
+                if !group.is_empty(){text=text.replace(&group,"");}
+                if decimal!="." {text=text.replace(&decimal,".");}
+                Ok(text.parse::<f64>().ok().filter(|v|v.is_finite()).map(FVal::Num).unwrap_or(FVal::Err("#VALUE!")))
+            }
+            "CHAR" | "UNICHAR" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                match v.as_num() {
+                    Ok(n) if n.fract()==0.0 && n>=1.0 && n<=if name=="CHAR" {255.0}else{1_114_111.0} => {
+                        if let Some(ch)=char::from_u32(n as u32) {Ok(FVal::Text(ch.to_string()))} else {Ok(FVal::Err("#VALUE!"))}
+                    }
+                    _=>Ok(FVal::Err("#VALUE!"))
+                }
+            }
+            "CODE" | "UNICODE" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                Ok(v.as_text().chars().next().map(|ch|FVal::Num(ch as u32 as f64)).unwrap_or(FVal::Err("#VALUE!")))
+            }
+            "FIXED" => {
+                if args.is_empty() || args.len()>3 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(number)=v.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                let decimals=match args.get(1){Some(EvalArg::Val(v))=>v.as_num().unwrap_or(2.0).trunc() as i32,None=>2,Some(_)=>return Ok(FVal::Err("#VALUE!"))};
+                let commas=match args.get(2){Some(EvalArg::Val(v))=>!v.as_bool().unwrap_or(false),None=>true,Some(_)=>return Ok(FVal::Err("#VALUE!"))};
+                if !(-15..=15).contains(&decimals){return Ok(FVal::Err("#VALUE!"));}
+                let factor=10f64.powi(decimals.abs());
+                let rounded=if decimals>=0 {(number*factor).round()/factor}else{(number/factor).round()*factor};
+                Ok(FVal::Text(format_grouped_number(rounded,decimals.max(0) as usize,commas)))
+            }
+            "ASC" | "DBCS" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let converted:String=v.as_text().chars().map(|ch|{
+                    if name=="DBCS" && ch==' ' {'\u{3000}'}
+                    else if name=="DBCS" && ('!'..='~').contains(&ch) {char::from_u32(ch as u32+0xFEE0).unwrap_or(ch)}
+                    else if name=="ASC" && ch=='\u{3000}' {' '}
+                    else if name=="ASC" && ('\u{FF01}'..='\u{FF5E}').contains(&ch) {char::from_u32(ch as u32-0xFEE0).unwrap_or(ch)}
+                    else {ch}
+                }).collect();
+                Ok(FVal::Text(converted))
+            }
+            "TODAY" | "NOW" => {
+                if !args.is_empty(){return Ok(FVal::Err("#VALUE!"));}
+                let unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.0);
+                let serial=unix/86400.0+25569.0;
+                Ok(FVal::Num(if name=="TODAY" {serial.floor()} else {serial}))
+            }
+            "ISOWEEKNUM" => {
+                if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(v)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(serial)=v.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                let Some((year,_,_))=excel_date_parts(serial) else{return Ok(FVal::Err("#NUM!"));};
+                let day=serial.floor() as i64;
+                let weekday=(excel_weekday_sunday_zero(day)+6).rem_euclid(7);
+                let thursday=day+(3-weekday as i64);
+                let week_year=excel_date_parts(thursday as f64).map(|p|p.0).unwrap_or(year);
+                let jan4=excel_serial_from_date(week_year,1,4).unwrap_or(1.0).floor() as i64;
+                let jan4weekday=(excel_weekday_sunday_zero(jan4)+6).rem_euclid(7);
+                Ok(FVal::Num(((day-jan4+jan4weekday)/7+1) as f64))
+            }
             "PRODUCT" => Ok(match self.collect_numbers(&args) {
                 Ok(numbers) => FVal::Num(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
                 Err(error) => FVal::Err(error),
@@ -2163,6 +2291,20 @@ impl<'a> Evaluator<'a> {
             _ => Err(()),
         }
     }
+}
+
+fn format_grouped_number(value: f64, decimals: usize, commas: bool) -> String {
+    let raw=format!("{:.*}",decimals,value);
+    if !commas {return raw;}
+    let (sign,body)=if let Some(rest)=raw.strip_prefix('-'){("-",rest)}else{("",raw.as_str())};
+    let (integer,fraction)=body.split_once('.').unwrap_or((body,""));
+    let mut grouped=String::new();
+    for (i,ch) in integer.chars().rev().enumerate() {
+        if i>0 && i%3==0 {grouped.push(',');}
+        grouped.push(ch);
+    }
+    let integer:String=grouped.chars().rev().collect();
+    if fraction.is_empty(){format!("{sign}{integer}")}else{format!("{sign}{integer}.{fraction}")}
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
