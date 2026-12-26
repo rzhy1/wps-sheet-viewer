@@ -4086,3 +4086,70 @@ mod formula_change_kind_tests {
         assert!(matches!(w.sheets[i].rows[0][0].text.as_str(),"#NUM!"|"10000"));
     }
 }
+
+
+#[cfg(test)]
+mod extended_formula_function_tests {
+    use super::recalculate_workbook;
+    use crate::model::{SheetData,WorkbookData};
+    fn make_sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
+    fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
+    fn formula(s:&mut SheetData,r:usize,c:usize,v:&str){val(s,r,c,v);s.formulas.insert((r,c),v.into());}
+    #[test]
+    fn text_information_and_logical_functions_work(){
+        let mut w=WorkbookData::default();let s=make_sheet(&mut w);
+        formula(&mut w.sheets[s],0,0,"=TRUE()");
+        formula(&mut w.sheets[s],0,1,"=FALSE()");
+        formula(&mut w.sheets[s],0,2,"=TYPE(\"x\")");
+        formula(&mut w.sheets[s],0,3,"=ERROR.TYPE(NA())");
+        formula(&mut w.sheets[s],0,4,"=N(TRUE)");
+        formula(&mut w.sheets[s],0,5,"=T(123)");
+        formula(&mut w.sheets[s],0,6,"=TEXT(0.125,\"0.00%\")");
+        formula(&mut w.sheets[s],0,7,"=TEXTJOIN(\"-\",TRUE,\"a\",\"\",\"b\")");
+        formula(&mut w.sheets[s],0,8,"=NUMBERVALUE(\"1.234,56\",\",\",\".\")");
+        formula(&mut w.sheets[s],0,9,"=CHAR(65)");
+        formula(&mut w.sheets[s],0,10,"=UNICODE(\"😀\")");
+        formula(&mut w.sheets[s],0,11,"=FIXED(1234.567,2,TRUE)");
+        formula(&mut w.sheets[s],0,12,"=DBCS(\"ABC 123\")");
+        formula(&mut w.sheets[s],0,13,"=ASC(\"ＡＢＣ　１２３\")");
+        formula(&mut w.sheets[s],0,14,"=ISNONTEXT(42)");
+        formula(&mut w.sheets[s],0,15,"=ISEVEN(4)");
+        formula(&mut w.sheets[s],0,16,"=ISODD(5)");
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1,234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE"];
+        for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
+    }
+    #[test]
+    fn date_functions_and_international_weekends_work(){
+        let mut w=WorkbookData::default();let s=make_sheet(&mut w);
+        formula(&mut w.sheets[s],0,0,"=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),1)");
+        formula(&mut w.sheets[s],0,1,"=TEXT(WORKDAY.INTL(DATE(2026,1,2),1,1),\"yyyy-mm-dd\")");
+        formula(&mut w.sheets[s],0,2,"=DATEDIF(DATE(2020,1,1),DATE(2022,2,1),\"Y\")");
+        formula(&mut w.sheets[s],0,3,"=DAYS360(DATE(2020,1,1),DATE(2020,2,1),FALSE)");
+        formula(&mut w.sheets[s],0,4,"=YEARFRAC(DATE(2020,1,1),DATE(2021,1,1),3)");
+        formula(&mut w.sheets[s],0,5,"=ISOWEEKNUM(DATE(2021,1,4))");
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        assert_eq!(row[0].text,"2");
+        assert_eq!(row[1].text,"2026-01-05");
+        assert_eq!(row[2].text,"2");
+        assert_eq!(row[3].text,"30");
+        assert!((row[4].text.parse::<f64>().unwrap()-1.002739726).abs()<1e-8);
+        assert_eq!(row[5].text,"1");
+    }
+    #[test]
+    fn xlookup_xmatch_and_lookup_handle_exact_and_approximate_matches(){
+        let mut w=WorkbookData::default();let s=make_sheet(&mut w);
+        for (r,key,value) in [(0,"1","one"),(1,"2","two"),(2,"3","three")] {val(&mut w.sheets[s],r,0,key);val(&mut w.sheets[s],r,1,value);}
+        formula(&mut w.sheets[s],0,2,"=XLOOKUP(2,A1:A3,B1:B3,\"missing\")");
+        formula(&mut w.sheets[s],1,2,"=XMATCH(3,A1:A3)");
+        formula(&mut w.sheets[s],2,2,"=LOOKUP(2.5,A1:A3,B1:B3)");
+        formula(&mut w.sheets[s],3,2,"=XLOOKUP(4,A1:A3,B1:B3,\"missing\")");
+        recalculate_workbook(&mut w);
+        assert_eq!(w.sheets[s].rows[0][2].text,"two");
+        assert_eq!(w.sheets[s].rows[1][2].text,"3");
+        assert_eq!(w.sheets[s].rows[2][2].text,"two");
+        assert_eq!(w.sheets[s].rows[3][2].text,"missing");
+    }
+}
