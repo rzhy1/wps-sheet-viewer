@@ -2980,9 +2980,6 @@ mod static_dependency_tests {
         let mut workbook = WorkbookData::default();
         let sheet = add_sheet(&mut workbook, "S");
         set_bool(&mut workbook.sheets[sheet], 0, 0, true);
-        for (row, value) in [(0, "TRUE"), (0, "TRUE")] {
-            let _ = (row, value);
-        }
         set_value(&mut workbook.sheets[sheet], 0, 1, "1");
         set_value(&mut workbook.sheets[sheet], 1, 1, "2");
         set_value(&mut workbook.sheets[sheet], 2, 1, "3");
