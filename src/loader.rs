@@ -3920,14 +3920,13 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                         if style_id != 0 && (style_id as usize) < sheet.styles.len() {
                             if let Some((r, c)) = coord {
                                 let st = &sheet.styles[style_id as usize];
-                                let has_visible_box = st.bg_color.is_some()
-                                    || st.border_left.style != BorderStyle::None
-                                    || st.border_right.style != BorderStyle::None
-                                    || st.border_top.style != BorderStyle::None
-                                    || st.border_bottom.style != BorderStyle::None;
+                                // Explicit styled blank cells may carry font, alignment, or
+                                // number-format semantics even without a fill or border. Restore
+                                // every bounded OOXML cell record so trailing formatted rows survive
+                                // Calamine's used-range truncation.
                                 if r < sheet.rows.len() && c < sheet.rows[r].len() {
                                     sheet.rows[r][c].style_idx = style_id;
-                                } else if has_visible_box && r < 20_000 && c < 500 {
+                                } else if r < 20_000 && c < 500 {
                                     if sheet.rows.len() <= r {
                                         sheet.rows.resize_with(r + 1, Vec::new);
                                     }
