@@ -568,7 +568,10 @@ impl<'a> Evaluator<'a> {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
                     if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA") {
-                        return self.parse_lazy_function(&upper, t, p);
+                        let value = self.parse_lazy_function(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                        *p += 1;
+                        return Ok(value);
                     }
                     let mut args = Vec::new();
                     if t.get(*p) != Some(&Tok::RParen) {
