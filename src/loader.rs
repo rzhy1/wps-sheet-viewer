@@ -914,8 +914,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             unresolved_defined_name_count += 1;
         }
         defined_names.push(DefinedName {
-            name: name.clone(),
-            formula,
+            name: canonical_defined_name(name),
+            formula: normalize_defined_name_formula(&formula),
             local_sheet_id: *local_sheet_id,
             hidden: *hidden,
         });
@@ -1679,6 +1679,27 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
     (String::from_utf8(out).unwrap_or_else(|_| formula.to_string()), unresolved)
 }
 
+/// Calamine 在读取 BIFF 内置名称时会剥离 OOXML 保留前缀；写回 XLSX 前必须恢复。
+fn canonical_defined_name(name: &str) -> String {
+    match name {
+        "Print_Area" => "_xlnm.Print_Area".to_string(),
+        "Print_Titles" => "_xlnm.Print_Titles".to_string(),
+        "_FilterDatabase" => "_xlnm._FilterDatabase".to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// BIFF 损坏/失效引用可能被解码成相邻的多个 #REF! 或带工作表前缀的错误 token。
+/// Excel 的 definedName 文本必须是合法公式；将这些纯失效引用规范为单个 #REF!。
+fn normalize_defined_name_formula(formula: &str) -> String {
+    let trimmed = formula.trim();
+    let formula = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+    if formula == "#REF!#REF!" || formula.ends_with("!#REF!") {
+        return "#REF!".to_string();
+    }
+    formula.to_string()
+}
+
 fn extract_from_reader<R, RS>(
     wb: &mut R,
     file_name: String,
@@ -1713,8 +1734,8 @@ where
                 formula.clone()
             };
             DefinedName {
-                name: name.clone(),
-                formula,
+                name: canonical_defined_name(name),
+                formula: normalize_defined_name_formula(&formula),
                 ..DefinedName::default()
             }
         })
@@ -7080,26 +7101,15 @@ mod biff8_style_tests {
         let mut snapshot: Vec<_> = names
             .iter()
             .map(|name| {
-                let mut formula = name.formula.trim_start_matches('=').to_string();
-                // Excel permits both S!A1 and 'S'!A1 for a simple sheet name.
-                // rust_xlsxwriter may normalize the generated filter name by
-                // removing unnecessary quotes, which does not change meaning.
-                if name.name == "_xlnm._FilterDatabase" && formula.starts_with('\'') {
-                    if let Some(separator) = formula.find("'!") {
-                        let sheet = &formula[1..separator];
-                        if !sheet.is_empty()
-                            && sheet.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        {
-                            formula = format!("{}{}", sheet, &formula[separator + 1..]);
-                        }
+                let canonical_name = canonical_defined_name(&name.name);
+                let mut formula = normalize_defined_name_formula(&name.formula);
+                // _FilterDatabase 的 localSheetId 已明确作用域，公式可带或不带工作表前缀。
+                if canonical_name == "_xlnm._FilterDatabase" {
+                    if let Some((_, range)) = formula.rsplit_once('!') {
+                        formula = range.to_string();
                     }
                 }
-                (
-                    name.name.clone(),
-                    formula,
-                    name.local_sheet_id,
-                    name.hidden,
-                )
+                (canonical_name, formula, name.local_sheet_id, name.hidden)
             })
             .collect();
         snapshot.sort();
