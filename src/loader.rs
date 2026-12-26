@@ -2897,6 +2897,13 @@ fn parse_defined_name_attrs(e: &quick_xml::events::BytesStart<'_>) -> DefinedNam
     defined
 }
 
+fn excel_column_width_to_pixels(width: f64) -> f64 {
+    // Excel stores widths in character units. rust_xlsxwriter's Calibri 11
+    // conversion is 7 px per digit plus 5 px cell padding.
+    let pixels = if width < 1.0 { width * 12.0 } else { width * 7.0 + 5.0 };
+    pixels.clamp(16.0, 480.0)
+}
+
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
     let (start, end) = reference.split_once(':').unwrap_or((reference, reference));
     let (r0, c0) = parse_excel_coord(start.trim())?;
@@ -3819,7 +3826,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                     sheet.hidden_cols_hint.insert(c - 1);
                                 }
                                 if let Some(w) = width {
-                                    let px = (w * 7.6 + 10.0).clamp(16.0, 480.0);
+                                    let px = excel_column_width_to_pixels(f64::from(w)) as f32;
                                     sheet.col_widths_hint.insert(c - 1, px);
                                 }
                             }
@@ -4146,9 +4153,270 @@ fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
     }
 }
 
+fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
+    // Excel/XlsxWriter 的格式语义：缩进会覆盖不兼容的水平对齐；同时设置 wrapText 与
+    // shrinkToFit 时，写入器优先保留自动换行。此两种冲突组合按实际生效属性校验。
+    expected.bold == actual.bold
+        && expected.italic == actual.italic
+        && expected.underline == actual.underline
+        && expected.strikeout == actual.strikeout
+        && expected.font_name.as_ref().is_none_or(|value| actual.font_name.as_ref() == Some(value))
+        && expected.font_size.is_none_or(|value| actual.font_size.is_some_and(|got| (value - got).abs() < 0.02))
+        && expected.font_color.is_none_or(|value| actual.font_color == Some(value))
+        && expected.text_rotation.is_none_or(|value| actual.text_rotation == Some(value))
+        && (expected.indent == 0 || expected.indent == actual.indent)
+        && (!expected.shrink_to_fit || actual.shrink_to_fit || expected.wrap_text)
+        && expected.bg_color.is_none_or(|value| actual.bg_color == Some(value))
+        && expected.border_top.style == actual.border_top.style
+        && expected.border_bottom.style == actual.border_bottom.style
+        && expected.border_left.style == actual.border_left.style
+        && expected.border_right.style == actual.border_right.style
+        && expected.border_top.color.is_none_or(|value| actual.border_top.color == Some(value))
+        && expected.border_bottom.color.is_none_or(|value| actual.border_bottom.color == Some(value))
+        && expected.border_left.color.is_none_or(|value| actual.border_left.color == Some(value))
+        && expected.border_right.color.is_none_or(|value| actual.border_right.color == Some(value))
+        && (expected.h_align == HAlign::General || expected.indent > 0 || expected.h_align == actual.h_align)
+        && (expected.v_align == VAlign::Center || expected.v_align == actual.v_align)
+        && (!expected.wrap_text || actual.wrap_text)
+        && expected.num_fmt.as_ref().is_none_or(|value| actual.num_fmt.as_ref() == Some(value))
+}
+
+/// 对每个源文件中显式使用的单元格样式做语义往返校验。
+/// Calamine 不暴露样式，因此直接读取导出 XLSX 的 worksheet XML 与 styles.xml。
+fn verify_saved_styles(
+    tmp_path: &Path,
+    expected: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let file = File::open(tmp_path).map_err(|e| format!("样式校验失败：重新打开 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("样式校验失败：读取 XLSX ZIP 失败: {e}"))?;
+    let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
+        .filter(|xml| is_well_formed_xml(xml))
+        .map(|xml| parse_theme_colors(&xml))
+        .unwrap_or_else(default_office_theme);
+    let styles_xml = read_zip_string(&mut archive, "xl/styles.xml")
+        .ok_or_else(|| "样式校验失败：导出文件缺少 xl/styles.xml".to_string())?;
+    if !is_well_formed_xml(&styles_xml) {
+        return Err("样式校验失败：导出 styles.xml 不是合法 XML".to_string());
+    }
+    let actual_styles = parse_styles_xml(&styles_xml, &theme);
+    let meta = parse_workbook_xml_meta(&mut archive);
+
+    for (sheet_index, sheet) in expected.sheets.iter().enumerate() {
+        let sheet_name = written_names.get(sheet_index)
+            .ok_or_else(|| "样式校验失败：工作表名称映射缺失".to_string())?;
+        let sheet_path = meta.sheet_paths.get(sheet_name)
+            .ok_or_else(|| format!("样式校验失败：找不到工作表 [{sheet_name}] 的 XML 路径"))?;
+        let xml = read_zip_string(&mut archive, sheet_path)
+            .ok_or_else(|| format!("样式校验失败：无法读取工作表 [{sheet_name}] XML"))?;
+        let mut actual_cell_styles = HashMap::new();
+        let mut reader = XmlReader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) if element.name().as_ref() == "c" => {
+                    let mut coordinate = None;
+                    let mut style_id = 0usize;
+                    for attribute in element.attributes().flatten() {
+                        let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                        match attribute.key.as_ref() {
+                            "r" => coordinate = parse_excel_coord(value),
+                            "s" => style_id = value.parse::<usize>().unwrap_or(usize::MAX),
+                            _ => {}
+                        }
+                    }
+                    if let Some(coordinate) = coordinate {
+                        actual_cell_styles.insert(coordinate, style_id);
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => return Err(format!("样式校验失败：解析工作表 [{sheet_name}] XML 失败: {error}")),
+                _ => {}
+            }
+        }
+
+        for (row_index, row) in sheet.rows.iter().enumerate() {
+            for (col_index, cell) in row.iter().enumerate() {
+                if cell.style_idx == 0 { continue; }
+                let expected_style = sheet.styles.get(cell.style_idx as usize)
+                    .ok_or_else(|| format!("样式校验失败：源工作表 [{}] 单元格 {}{} 引用了不存在的样式索引 {}",
+                        sheet.name, col_to_excel_name(col_index), row_index + 1, cell.style_idx))?;
+                let actual_id = actual_cell_styles.get(&(row_index, col_index))
+                    .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的样式记录丢失",
+                        col_to_excel_name(col_index), row_index + 1))?;
+                let actual_style = actual_styles.get(*actual_id)
+                    .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 引用了不存在的 XLSX 样式 {}",
+                        col_to_excel_name(col_index), row_index + 1, actual_id))?;
+                if !style_is_preserved(expected_style, actual_style) {
+                    return Err(format!(
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
+                        col_to_excel_name(col_index), row_index + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 验证工作表可见性、冻结窗格、筛选范围及隐藏行列等关键 ET 元数据。
+fn verify_saved_sheet_metadata(
+    tmp_path: &Path,
+    expected: &WorkbookData,
+    layouts: &[SheetLayoutState],
+    written_names: &[String],
+) -> Result<(), String> {
+    let file = File::open(tmp_path).map_err(|e| format!("工作表元数据校验失败：打开 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("工作表元数据校验失败：读取 XLSX ZIP 失败: {e}"))?;
+    let meta = parse_workbook_xml_meta(&mut archive);
+
+    for (index, sheet) in expected.sheets.iter().enumerate() {
+        let name = written_names.get(index).ok_or_else(|| "工作表元数据校验失败：工作表名称映射缺失".to_string())?;
+        if sheet.hidden != meta.hidden_sheets.contains(name) {
+            return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏状态发生变化"));
+        }
+        let path = meta.sheet_paths.get(name)
+            .ok_or_else(|| format!("工作表元数据校验失败：找不到工作表 [{name}] 的 XML 路径"))?;
+        let xml = read_zip_string(&mut archive, path)
+            .ok_or_else(|| format!("工作表元数据校验失败：无法读取工作表 [{name}] XML"))?;
+
+        let mut pane: Option<(usize, usize)> = None;
+        let mut auto_filter = None;
+        let mut hidden_rows = HashSet::new();
+        let mut hidden_cols = HashSet::new();
+        let mut row_heights: HashMap<usize, f64> = HashMap::new();
+        let mut col_widths: HashMap<usize, f64> = HashMap::new();
+        let mut reader = XmlReader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                    match element.name().as_ref() {
+                        "pane" => {
+                            let mut state = None;
+                            let mut x_split = 0usize;
+                            let mut y_split = 0usize;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    "state" => state = Some(value.to_string()),
+                                    "xSplit" => x_split = value.parse().unwrap_or(0),
+                                    "ySplit" => y_split = value.parse().unwrap_or(0),
+                                    _ => {}
+                                }
+                            }
+                            if matches!(state.as_deref(), Some("frozen" | "frozenSplit")) {
+                                pane = Some((y_split, x_split));
+                            }
+                        }
+                        "autoFilter" => {
+                            for attribute in element.attributes().flatten() {
+                                if attribute.key.as_ref() == "ref" {
+                                    if let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) {
+                                        auto_filter = parse_auto_filter_range(value);
+                                    }
+                                }
+                            }
+                        }
+                        "row" => {
+                            let mut row = None;
+                            let mut height = None;
+                            let mut hidden = false;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    "r" => row = value.parse::<usize>().ok(),
+                                    "ht" => height = value.parse::<f64>().ok(),
+                                    "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(row) = row.filter(|row| *row > 0) {
+                                if hidden { hidden_rows.insert(row - 1); }
+                                if let Some(height) = height { row_heights.insert(row - 1, height); }
+                            }
+                        }
+                        "col" => {
+                            let mut first = None;
+                            let mut last = None;
+                            let mut width = None;
+                            let mut hidden = false;
+                            for attribute in element.attributes().flatten() {
+                                let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                                match attribute.key.as_ref() {
+                                    "min" => first = value.parse::<usize>().ok(),
+                                    "max" => last = value.parse::<usize>().ok(),
+                                    "width" => width = value.parse::<f64>().ok(),
+                                    "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
+                                    _ => {}
+                                }
+                            }
+                            if let (Some(first), Some(last)) = (first, last) {
+                                if first > 0 && last >= first && last - first <= 16_384 {
+                                    if hidden { hidden_cols.extend((first - 1)..last); }
+                                    if let Some(width) = width {
+                                        for column in (first - 1)..last { col_widths.insert(column, width); }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => return Err(format!("工作表元数据校验失败：解析工作表 [{name}] XML 失败: {error}")),
+                _ => {}
+            }
+        }
+
+        if sheet.auto_filter_range != auto_filter {
+            return Err(format!("工作表元数据校验失败：工作表 [{name}] 的自动筛选范围发生变化"));
+        }
+        if let Some(layout) = layouts.get(index) {
+            if (layout.freeze_rows > 0 || layout.freeze_cols > 0)
+                && pane != Some((layout.freeze_rows, layout.freeze_cols))
+            {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的冻结窗格发生变化"));
+            }
+            if layout.freeze_rows == 0 && layout.freeze_cols == 0 && pane.is_some() {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 意外增加了冻结窗格"));
+            }
+            if hidden_rows != sheet.hidden_rows_hint {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏行集合发生变化"));
+            }
+            if hidden_cols != layout.hidden_cols {
+                return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏列集合发生变化"));
+            }
+            for (row_index, expected_px) in layout.row_heights.iter().enumerate() {
+                if (*expected_px - 24.0).abs() <= 1.0 { continue; }
+                let expected_points = f64::from(*expected_px) / 1.333;
+                let actual_points = row_heights.get(&row_index).copied().ok_or_else(|| {
+                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高记录丢失", row_index + 1)
+                })?;
+                if (actual_points - expected_points).abs() > 0.15 {
+                    return Err(format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化", row_index + 1));
+                }
+            }
+            for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
+                if layout.hidden_cols.contains(&column_index) { continue; }
+                let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
+                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
+                })?;
+                let actual_px = excel_column_width_to_pixels(actual_width);
+                if (actual_px - f64::from(*expected_px)).abs() > 1.5 {
+                    return Err(format!(
+                        "工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽发生变化（源像素={expected_px:.2}，导出像素={actual_px:.2}）",
+                        column_index + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_saved_xlsx(
     tmp_path: &Path,
     expected: &WorkbookData,
+    layouts: &[SheetLayoutState],
     written_names: &[String],
 ) -> Result<(), String> {
     let mut wb: Xlsx<_> =
@@ -4264,17 +4532,27 @@ fn verify_saved_xlsx(
             }
         }
 
-        let expected_merge_count = orig_sheet.merges.len();
-        let actual_merge_count = wb
+        let mut expected_merges: Vec<_> = orig_sheet.merges.iter()
+            .map(|merge| (merge.r0, merge.c0, merge.r1, merge.c1))
+            .collect();
+        let actual_merge_dims = wb
             .merge_cells_by_sheet_name(got_name)
-            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 合并区域失败: {e}"))?
-            .len();
-        if expected_merge_count != actual_merge_count {
+            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 合并区域失败: {e}"))?;
+        let mut actual_merges: Vec<_> = convert_dims(actual_merge_dims).into_iter()
+            .map(|merge| (merge.r0, merge.c0, merge.r1, merge.c1))
+            .collect();
+        expected_merges.sort_unstable();
+        actual_merges.sort_unstable();
+        if expected_merges != actual_merges {
             return Err(format!(
-                "保存校验失败：工作表 [{got_name}] 合并区域数量不一致（预期 {expected_merge_count}，实际 {actual_merge_count}）"
+                "保存校验失败：工作表 [{got_name}] 合并区域坐标发生变化；已阻止导出不完整文件"
             ));
         }
     }
+
+    // 样式是 ET→XLSX 保真度的核心数据，必须逐单元格验证，不能只比较样式表条目数。
+    verify_saved_styles(tmp_path, expected, written_names)?;
+    verify_saved_sheet_metadata(tmp_path, expected, layouts, written_names)?;
 
     // 不能只校验 ZIP/XML 语法：Excel 会在加载时修复或删除语义非法的
     // definedNames。重新解析 workbook.xml，并逐项核对名称、公式、作用域和 hidden。
@@ -4525,8 +4803,10 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                let excel_chars = ((px - 10.0) / 7.6).max(1.0) as f64;
-                ws.set_column_width(c as u16, excel_chars)
+                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
+                // Subtract that padding here so the displayed width matches the model's pixel width.
+                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
+                ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
             for &c in &l.hidden_cols {
@@ -4537,7 +4817,9 @@ pub fn save_workbook_xlsx_safe(
                     .map_err(|e| format!("隐藏工作表 [{}] 第 {} 列失败: {e}", sheet.name, c + 1))?;
             }
             for (r, &px) in l.row_heights.iter().enumerate() {
-                if (px - 24.0).abs() > 1.0 && r < sheet.rows.len() {
+                // 行高元数据可能位于数据区域之外（例如 ET 中只有格式/高度的尾部空行）。
+                // 不应因 Calamine 的 used-range 截断而丢弃这些行的版式信息。
+                if (px - 24.0).abs() > 1.0 && r < 1_048_576 {
                     ws.set_row_height(r as u32, (px / 1.333) as f64)
                         .map_err(|e| format!("设置工作表 [{}] 第 {} 行行高失败: {e}", sheet.name, r + 1))?;
                 }
@@ -4795,7 +5077,7 @@ pub fn save_workbook_xlsx_safe(
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_external_workbook_links(&tmp_path, &wb.risk_info.external_workbook_links)?;
     verify_xlsx_package_integrity(&tmp_path)?;
-    verify_saved_xlsx(&tmp_path, wb, &written_names)?;
+    verify_saved_xlsx(&tmp_path, wb, layouts, &written_names)?;
 
     // 3. 若目标已存在且需要备份，先生成 .bak 备份
     if backup_first && path.exists() {
@@ -4961,6 +5243,29 @@ mod tests {
             assert_eq!(sheet.freeze_rows_hint, expected_rows, "{}", name);
             assert_eq!(sheet.freeze_cols_hint, expected_cols, "{}", name);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preserves_row_height_metadata_beyond_used_cell_range() {
+        let path = temp_test_path("tail_row_height.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
+        sheet.col_count = 1;
+        sheet.row_heights_hint.insert(10, 48.0);
+        let workbook = WorkbookData {
+            file_name: "tail_row_height.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let actual = reopened.sheets[0].row_heights_hint.get(&10).copied();
+        assert!(actual.is_some_and(|height| (height - 48.0).abs() < 0.1), "tail row height was not preserved: {actual:?}");
         let _ = std::fs::remove_file(&path);
     }
 
