@@ -2591,6 +2591,11 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                         &custom_num_fmts,
                     ));
                 }
+                "alignment" if sec == Section::CellXfs => {
+                    if let Some(ref mut st) = cur_xf {
+                        apply_alignment_attrs(&e, st);
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.name().as_ref() {
@@ -5495,6 +5500,25 @@ mod tests {
         let loaded = load_spreadsheet(&path).unwrap();
         assert_eq!(loaded.sheets[0].auto_filter_xml.as_deref(), Some(raw_filter));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_non_empty_alignment_elements_are_parsed() {
+        let xml = r#"<styleSheet>
+            <fonts count="1"><font><name val="Arial"/></font></fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="1">
+                <xf fontId="0" fillId="0" borderId="0" numFmtId="0">
+                    <alignment horizontal="right" vertical="bottom" wrapText="1"></alignment>
+                </xf>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &[]);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].h_align, HAlign::Right);
+        assert_eq!(styles[0].v_align, VAlign::Bottom);
+        assert!(styles[0].wrap_text);
     }
 
     #[test]
