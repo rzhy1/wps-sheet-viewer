@@ -364,14 +364,17 @@ impl ViewerApp {
                                 .focus_cell()
                                 .and_then(|(r, c)| self.workbook.as_ref()?.sheets.get(self.active_sheet)?.rows.get(r)?.get(c))
                                 .and_then(|cell| self.workbook.as_ref()?.sheets.get(self.active_sheet)?.style_of(cell.style_idx).num_fmt.as_deref())
-                                .map(|code| match code {
-                                    "#,##0.####" => NumFormatMode::Thousands,
-                                    "#,##0.00" => NumFormatMode::TwoDecimals,
-                                    "0.00%" => NumFormatMode::Percent,
-                                    _ => NumFormatMode::Auto,
+                                .map(|code| {
+                                    if code == "0.00%" {
+                                        NumFormatMode::Percent
+                                    } else {
+                                        NumFormatMode::Auto
+                                    }
                                 })
                                 .unwrap_or(NumFormatMode::Auto);
                             let mut set_fmt: Option<NumFormatMode> = None;
+                            let mut increase_decimal_places = false;
+                            let mut decrease_decimal_places = false;
                             if ui
                                 .add_enabled(
                                     has_wb,
@@ -383,24 +386,18 @@ impl ViewerApp {
                                 set_fmt = Some(NumFormatMode::Auto);
                             }
                             if ui
-                                .add_enabled(
-                                    has_wb,
-                                    egui::Button::new("千分位 ,")
-                                        .selected(cur_fmt == NumFormatMode::Thousands),
-                                )
+                                .add_enabled(has_wb, egui::Button::new("← .0"))
+                                .on_hover_text("增加小数位数")
                                 .clicked()
                             {
-                                set_fmt = Some(NumFormatMode::Thousands);
+                                increase_decimal_places = true;
                             }
                             if ui
-                                .add_enabled(
-                                    has_wb,
-                                    egui::Button::new(".00")
-                                        .selected(cur_fmt == NumFormatMode::TwoDecimals),
-                                )
+                                .add_enabled(has_wb, egui::Button::new(".0 →"))
+                                .on_hover_text("减少小数位数")
                                 .clicked()
                             {
-                                set_fmt = Some(NumFormatMode::TwoDecimals);
+                                decrease_decimal_places = true;
                             }
                             if ui
                                 .add_enabled(
@@ -414,6 +411,11 @@ impl ViewerApp {
                             }
                             if let Some(fmt) = set_fmt {
                                 self.apply_selection_number_format(fmt);
+                            }
+                            if increase_decimal_places {
+                                self.adjust_selection_decimal_places(true);
+                            } else if decrease_decimal_places {
+                                self.adjust_selection_decimal_places(false);
                             }
                         }
 
