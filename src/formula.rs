@@ -802,6 +802,8 @@ impl<'a> Evaluator<'a> {
 
     fn eval_criteria_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
         match name {
+            "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
+            "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
             "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
             "ISERROR" | "ISERR" | "ISNA" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" => {
                 if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
@@ -1138,6 +1140,182 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn range_bounds(arg: &EvalArg) -> Result<(usize, usize, usize, usize, usize), &'static str> {
+        match arg {
+            EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                Ok((*sheet_idx, *r0, *c0, *r1, *c1))
+            }
+            EvalArg::Val(_) => Err("#VALUE!"),
+        }
+    }
+
+    fn eval_lookup_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
+        match name {
+            "INDEX" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[0]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let Some(row_arg) = scalar_arg(args, 1) else { return FVal::Err("#VALUE!"); };
+                let Ok(row_num) = row_arg.as_num() else { return FVal::Err("#VALUE!"); };
+                let col_num = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() {
+                        Ok(number) => number,
+                        Err(error) => return FVal::Err(error),
+                    },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1.0,
+                };
+                if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
+                let row = r0.saturating_add(row_num as usize - 1);
+                let col = c0.saturating_add(col_num as usize - 1);
+                if row > r1 || col > c1 { return FVal::Err("#REF!"); }
+                self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))
+            }
+            "MATCH" => {
+                if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
+                let match_type = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => 1,
+                };
+                if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
+                let length = if r0 == r1 { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if r0 == r1 { r0 } else { r0 + offset };
+                    let col = if r0 == r1 { c0 + offset } else { c0 };
+                    let value = self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if match_type == 0 {
+                        if criteria_matches(&value, &lookup) { return FVal::Num((offset + 1) as f64); }
+                        continue;
+                    }
+                    let ordering = compare_fvals(&value, &lookup);
+                    let eligible = match (match_type, ordering) {
+                        (1, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
+                        (-1, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
+                        _ => false,
+                    };
+                    if eligible {
+                        let replace = best.as_ref().is_none_or(|(_, current)| {
+                            match (match_type, compare_fvals(&value, current)) {
+                                (1, Some(std::cmp::Ordering::Greater)) => true,
+                                (-1, Some(std::cmp::Ordering::Less)) => true,
+                                _ => false,
+                            }
+                        });
+                        if replace { best = Some((offset + 1, value)); }
+                    }
+                }
+                best.map(|(position, _)| FVal::Num(position as f64)).unwrap_or(FVal::Err("#N/A"))
+            }
+            "VLOOKUP" | "HLOOKUP" => {
+                if !(3..=4).contains(&args.len()) { return FVal::Err("#VALUE!"); }
+                let lookup = match scalar_arg(args, 0) {
+                    Some(value) => value.clone(),
+                    None => return FVal::Err("#VALUE!"),
+                };
+                let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
+                    Ok(bounds) => bounds,
+                    Err(error) => return FVal::Err(error),
+                };
+                let index = match scalar_arg(args, 2).and_then(|value| value.as_num().ok()) {
+                    Some(value) if value >= 1.0 => value as usize,
+                    _ => return FVal::Err("#VALUE!"),
+                };
+                let approximate = match args.get(3) {
+                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
+                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    None => true,
+                };
+                let vertical = name == "VLOOKUP";
+                let max_index = if vertical { c1 - c0 + 1 } else { r1 - r0 + 1 };
+                if index > max_index { return FVal::Err("#REF!"); }
+                let length = if vertical { r1 - r0 + 1 } else { c1 - c0 + 1 };
+                let mut best: Option<(usize, FVal)> = None;
+                for offset in 0..length {
+                    let row = if vertical { r0 + offset } else { r0 };
+                    let col = if vertical { c0 } else { c0 + offset };
+                    let candidate = self.eval_cell(sheet_idx, row, col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    if criteria_matches(&candidate, &lookup) {
+                        let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                        let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                        return self.eval_cell(sheet_idx, result_row, result_col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col));
+                    }
+                    if approximate {
+                        let eligible = matches!(compare_fvals(&candidate, &lookup),
+                            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
+                        if eligible {
+                            let replace = best.as_ref().is_none_or(|(_, current)| {
+                                matches!(compare_fvals(&candidate, current), Some(std::cmp::Ordering::Greater))
+                            });
+                            if replace { best = Some((offset, candidate)); }
+                        }
+                    }
+                }
+                if let Some((offset, _)) = best {
+                    let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
+                    let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
+                    self.eval_cell(sheet_idx, result_row, result_col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col))
+                } else { FVal::Err("#N/A") }
+            }
+            _ => FVal::Err("#VALUE!"),
+        }
+    }
+
+    fn eval_sumproduct(&mut self, args: &[EvalArg]) -> FVal {
+        if args.is_empty() { return FVal::Err("#VALUE!"); }
+        let mut arrays: Vec<Vec<FVal>> = Vec::new();
+        let mut scalar_flags = Vec::new();
+        let mut length = 1usize;
+        for arg in args {
+            match arg {
+                EvalArg::Range { .. } => {
+                    let values = match self.values_for_range(arg) {
+                        Ok(values) => values,
+                        Err(error) => return FVal::Err(error),
+                    };
+                    if length != 1 && length != values.len() { return FVal::Err("#VALUE!"); }
+                    length = values.len();
+                    arrays.push(values);
+                    scalar_flags.push(false);
+                }
+                EvalArg::Val(value) => {
+                    arrays.push(vec![value.clone()]);
+                    scalar_flags.push(true);
+                }
+            }
+        }
+        let mut total = 0.0;
+        for index in 0..length {
+            let mut product = 1.0;
+            for (values, scalar) in arrays.iter().zip(scalar_flags.iter()) {
+                let value = &values[if *scalar { 0 } else { index }];
+                match value {
+                    FVal::Num(number) => product *= number,
+                    FVal::Bool(boolean) => product *= if *boolean { 1.0 } else { 0.0 },
+                    FVal::Err(error) => return FVal::Err(error),
+                    _ => product = 0.0,
+                }
+            }
+            total += product;
+        }
+        FVal::Num(total)
+    }
+
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
         match name {
             "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
@@ -1413,6 +1591,15 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         previous = current;
     }
     previous[text.len()]
+}
+
+fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (FVal::Num(left), FVal::Num(right)) => left.partial_cmp(right),
+        (FVal::Bool(left), FVal::Bool(right)) => Some(left.cmp(right)),
+        (FVal::Empty, FVal::Empty) => Some(std::cmp::Ordering::Equal),
+        _ => Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase())),
+    }
 }
 
 fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
