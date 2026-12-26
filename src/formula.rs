@@ -671,7 +671,7 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
-                    if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA") {
+                    if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE") {
                         let value = self.parse_lazy_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
                         *p += 1;
@@ -703,6 +703,30 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+        while t.get(*p) != Some(&Tok::RParen) {
+            self.skip_fn_argument(t, p)?;
+            if t.get(*p) == Some(&Tok::Comma) { *p += 1; }
+            else { break; }
+        }
+        Ok(())
+    }
+
+    fn has_top_level_comma(&self, t: &[Tok], mut p: usize) -> bool {
+        let mut depth=0usize;
+        while let Some(token)=t.get(p) {
+            match token {
+                Tok::LParen=>depth+=1,
+                Tok::RParen if depth==0=>return false,
+                Tok::RParen=>depth-=1,
+                Tok::Comma if depth==0=>return true,
+                _=>{}
+            }
+            p+=1;
+        }
+        false
+    }
+
     /// 跳过当前函数参数而不求值；用于 IF/IFERROR/IFNA 的惰性分支。
     fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
         let start = *p;
@@ -725,6 +749,66 @@ impl<'a> Evaluator<'a> {
         if t.get(*p) != Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
         *p += 1;
         match name {
+            "IFS" => {
+                loop {
+                    if t.get(*p)==Some(&Tok::RParen) { return Ok(FVal::Err("#N/A")); }
+                    let condition=match self.parse_fn_arg(t,p)? {
+                        EvalArg::Val(v)=>v.as_bool(),
+                        EvalArg::Range{..}=>Err("#VALUE!"),
+                    };
+                    if t.get(*p)!=Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
+                    *p+=1;
+                    if condition==Ok(true) {
+                        let selected=if t.get(*p)==Some(&Tok::Comma|&Tok::RParen) {FVal::Err("#VALUE!")}
+                            else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")}};
+                        self.skip_remaining_fn_args(t,p)?;
+                        return Ok(selected);
+                    }
+                    self.skip_fn_argument(t,p)?;
+                    if t.get(*p)==Some(&Tok::Comma) { *p+=1; }
+                    else { return Ok(match condition {Err(e)=>FVal::Err(e),_=>FVal::Err("#N/A")}); }
+                }
+            }
+            "CHOOSE" => {
+                let index=match first {EvalArg::Val(v)=>v.as_num(),_=>Err("#VALUE!")};
+                if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
+                *p+=1;
+                let index=match index {Ok(n) if n.is_finite() && n.fract()==0.0 && n>=1.0=>n as usize,_=>{self.skip_remaining_fn_args(t,p)?;return Ok(FVal::Err("#VALUE!"));}};
+                for _ in 1..index {
+                    if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#VALUE!"));}
+                    self.skip_fn_argument(t,p)?;
+                    if t.get(*p)==Some(&Tok::Comma) {*p+=1;} else {return Ok(FVal::Err("#VALUE!"));}
+                }
+                let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                self.skip_remaining_fn_args(t,p)?;
+                Ok(selected)
+            }
+            "SWITCH" => {
+                let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..}=>return Ok(FVal::Err("#VALUE!"))};
+                if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
+                *p+=1;
+                loop {
+                    if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#N/A"));}
+                    let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                    if t.get(*p)==Some(&Tok::RParen) {return Ok(candidate);}
+                    if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
+                    *p+=1;
+                    let matched=compare_fvals(&expression,&candidate)==Some(std::cmp::Ordering::Equal);
+                    if matched {
+                        let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        self.skip_remaining_fn_args(t,p)?;
+                        return Ok(selected);
+                    }
+                    self.skip_fn_argument(t,p)?;
+                    if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#N/A"));}
+                    if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
+                    *p+=1;
+                    if !self.has_top_level_comma(t,*p) {
+                        let default=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        return Ok(default);
+                    }
+                }
+            }
             "IF" => {
                 let condition = match first {
                     EvalArg::Val(value) => value.as_bool(),
