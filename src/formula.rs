@@ -845,13 +845,13 @@ impl<'a> Evaluator<'a> {
                                 if !matches!(value, FVal::Empty)
                                     && !matches!(value, FVal::Text(ref text) if text.is_empty())
                                 {
-                                    non_blank = non_blank.checked_add(1).ok_or("#NUM!")?;
+                                    non_blank = non_blank.checked_add(1).ok_or(())?;
                                 }
                             }
                         }
                     }
                     let range_blanks = total_cells.saturating_sub(non_blank);
-                    blank_count = blank_count.checked_add(range_blanks).ok_or("#NUM!")?;
+                    blank_count = blank_count.checked_add(range_blanks).ok_or(())?;
                 }
             }
         }
@@ -2126,7 +2126,7 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
 mod ref_error_tests {
     use super::recalculate_workbook;
     use super::wildcard_match;
-    use crate::model::{CellKind, SheetData, WorkbookData};
+    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
 
     fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
         let mut sheet = SheetData::default();
@@ -2548,7 +2548,7 @@ mod ref_error_tests {
 #[cfg(test)]
 mod formula_conformance_matrix_tests {
     use super::recalculate_workbook;
-    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+    use crate::model::{CellKind, SheetData, WorkbookData};
 
     fn new_sheet() -> (WorkbookData, usize) {
         let mut workbook = WorkbookData::default();
