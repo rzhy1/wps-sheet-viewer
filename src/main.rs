@@ -830,6 +830,34 @@ impl ViewerApp {
         );
     }
 
+    pub fn toggle_selection_percent_format(&mut self) {
+        let ranges = self.selected_ranges();
+        if ranges.is_empty() {
+            return;
+        }
+        let all_percent = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(self.active_sheet))
+            .is_some_and(|sheet| {
+                ranges.iter().all(|range| {
+                    (range.r0..=range.r1).all(|row| {
+                        (range.c0..=range.c1).all(|col| {
+                            sheet.rows.get(row).and_then(|cells| cells.get(col))
+                                .is_some_and(|cell| {
+                                    sheet.style_of(cell.style_idx).num_fmt.as_deref()
+                                        .is_some_and(|fmt| fmt.contains('%'))
+                                })
+                        })
+                    })
+                })
+            });
+        self.apply_selection_style_update(
+            |style, _, _, _| {
+                style.num_fmt = if all_percent { None } else { Some("0.00%".to_string()) };
+            },
+            if all_percent { "取消百分比格式" } else { "百分比格式" },
+        );
+    }
+
     pub fn adjust_selection_decimal_places(&mut self, increase: bool) {
         self.apply_selection_style_update(
             |style, _, _, _| {
