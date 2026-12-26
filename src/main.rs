@@ -11,7 +11,7 @@ use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph,
 use grid::{draw_spreadsheet_grid, GridCommand};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
-    add_selection_range, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
+    add_selection_range, adjust_num_format_decimal_places, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
     SelectionKind, SelectionRange, SelectionStats, SheetData, SheetLayoutState, SheetSnapshot, SourceFormat, UndoAction, VAlign,
     WorkbookData, WorkbookRiskInfo,
 };
@@ -102,8 +102,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([760.0, 500.0])
+            .with_inner_size([1000.0, 650.0])
+            .with_min_inner_size([480.0, 360.0])
             .with_title("WPS 表格查看器")
             .with_icon(std::sync::Arc::new(egui::IconData {
                 rgba: app_icon_rgba(),
@@ -132,6 +132,7 @@ fn main() -> eframe::Result<()> {
 
 pub struct ViewerApp {
     pub has_bold_font: bool,
+    initial_window_placement_done: bool,
     pub current_path: Option<PathBuf>,
     pub recent_files: Vec<PathBuf>,
     pub workbook: Option<WorkbookData>,
@@ -209,6 +210,7 @@ impl ViewerApp {
     pub fn new(has_bold_font: bool) -> Self {
         Self {
             has_bold_font,
+            initial_window_placement_done: false,
             current_path: None,
             recent_files: Vec::new(),
             workbook: None,
@@ -825,6 +827,15 @@ impl ViewerApp {
         self.apply_selection_style_update(
             |style, _, _, _| style.num_fmt = code.map(str::to_string),
             "数字格式",
+        );
+    }
+
+    pub fn adjust_selection_decimal_places(&mut self, increase: bool) {
+        self.apply_selection_style_update(
+            |style, _, _, _| {
+                style.num_fmt = adjust_num_format_decimal_places(style.num_fmt.as_deref(), increase);
+            },
+            if increase { "增加小数位数" } else { "减少小数位数" },
         );
     }
 
@@ -1955,8 +1966,33 @@ fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> Opti
     Some(text.replace(needle, replacement))
 }
 
+fn initial_window_size(monitor_size: Option<egui::Vec2>) -> egui::Vec2 {
+    let Some(monitor) = monitor_size.filter(|size| size.x > 0.0 && size.y > 0.0) else {
+        return egui::vec2(1000.0, 650.0);
+    };
+    egui::vec2(
+        (monitor.x * 0.92).clamp(480.0, 1280.0),
+        (monitor.y * 0.88).clamp(360.0, 820.0),
+    )
+}
+
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.initial_window_placement_done {
+            let ctx = ui.ctx();
+            let monitor_size = ctx.input(|input| input.viewport().monitor_size);
+            let window_size = initial_window_size(monitor_size);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(window_size));
+            if let Some(monitor) = monitor_size {
+                let position = egui::pos2(
+                    ((monitor.x - window_size.x) * 0.5).max(0.0),
+                    ((monitor.y - window_size.y) * 0.5).max(0.0),
+                );
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            }
+            self.initial_window_placement_done = true;
+        }
+
         self.poll_async_loader(ui.ctx());
 
         if self.search_dirty_at.is_some() {
@@ -2618,3 +2654,50 @@ mod multi_selection_app_regression_tests {
     }
 
 }
+#[cfg(test)]
+mod window_and_decimal_toolbar_regression_tests {
+    use super::{initial_window_size, ViewerApp};
+    use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn initial_window_is_scaled_to_monitor_work_area() {
+        let size = initial_window_size(Some(egui::vec2(1092.0, 614.0)));
+        assert!(size.x <= 1092.0 && size.y <= 614.0);
+        assert!(size.x >= 480.0 && size.y >= 360.0);
+        assert_eq!(initial_window_size(None), egui::vec2(1000.0, 650.0));
+    }
+
+    #[test]
+    fn decimal_adjustment_updates_selected_cells_and_supports_undo() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::infer_from_text("12.345".into())]];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "decimal-adjustment.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(&app.workbook.as_ref().unwrap().sheets[0])];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((0, 0));
+
+        app.adjust_selection_decimal_places(true);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.00"));
+
+        app.adjust_selection_decimal_places(true);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.000"));
+
+        app.adjust_selection_decimal_places(false);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.00"));
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.000"));
+    }
+}
+
