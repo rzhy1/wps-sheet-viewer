@@ -5639,6 +5639,39 @@ mod tests {
     }
 
     #[test]
+    fn fractional_biff_row_height_is_preserved_exactly_in_xlsx_xml() {
+        let path = temp_test_path("fractional_row_height_roundtrip.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
+        sheet.col_count = 1;
+        // BIFF 444 twips = 22.2 pt = 29.6 px；不能被量化成 22.5 pt。
+        sheet.row_heights_hint.insert(0, 29.6);
+        let workbook = WorkbookData {
+            file_name: "fractional_row_height.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
+            .expect("fractional row height must survive XLSX export");
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml")
+            .expect("worksheet XML must exist");
+        assert!(
+            xml.contains("ht=\"22.2000\""),
+            "fractional row height was quantized instead of preserved: {xml}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn test_1904_date_serial_is_normalized_for_xlsx_output() {
         let date = CellValue {
             text: "1905-03-24".to_string(),
