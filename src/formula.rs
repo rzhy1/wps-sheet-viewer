@@ -1570,6 +1570,46 @@ impl<'a> Evaluator<'a> {
                 Ok(shift_excel_month(start, months.trunc() as i32, name == "EOMONTH")
                     .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
             }
+            "NETWORKDAYS.INTL" | "WORKDAY.INTL" => {
+                let workday=name=="WORKDAY.INTL";
+                if args.len()<2 || args.len()>4 {return Ok(FVal::Err("#VALUE!"));}
+                let (Some(first),Some(second))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
+                let (Ok(first),Ok(second))=(first.as_num(),second.as_num()) else{return Ok(FVal::Err("#VALUE!"));};
+                let valid=|n:f64|n.is_finite()&&n>=0.0&&n.floor()<=2_958_465.0;
+                if !valid(first) {return Ok(FVal::Err("#NUM!"));}
+                let weekend=parse_weekend_mask(args.get(2).and_then(|a|if let EvalArg::Val(v)=a{Some(v)}else{None}));
+                let Ok(weekend)=weekend else{return Ok(FVal::Err(weekend.err().unwrap_or("#VALUE!")));};
+                let holiday_arg=args.get(3);
+                let holidays:HashSet<i64>=if let Some(arg)=holiday_arg {
+                    self.collect_all_values(std::slice::from_ref(arg)).into_iter().filter_map(|v|v.as_num().ok().filter(|n|valid(*n)).map(|n|n.floor() as i64)).collect()
+                }else{HashSet::new()};
+                let is_workday=|day:i64|!weekend[excel_weekday_sunday_zero(day) as usize]&&!holidays.contains(&day);
+                if workday {
+                    if !second.is_finite()||second.trunc().abs()>1_000_000.0{return Ok(FVal::Err("#NUM!"));}
+                    let mut day=first.floor() as i64;
+                    let mut remaining=second.trunc() as i64;
+                    let direction=if remaining<0 {-1} else {1};
+                    if remaining==0 && !is_workday(day) {
+                        for _ in 0..1_000_000 {day+=1;if is_workday(day){break;}}
+                    } else {
+                        let mut steps=0usize;
+                        while remaining!=0 {
+                            day+=direction;steps+=1;
+                            if steps>1_000_000{return Ok(FVal::Err("#NUM!"));}
+                            if is_workday(day){remaining-=direction;}
+                        }
+                    }
+                    if !(0..=2_958_465).contains(&day){Ok(FVal::Err("#NUM!"))}else{Ok(FVal::Num(day as f64))}
+                } else {
+                    if !valid(second){return Ok(FVal::Err("#NUM!"));}
+                    let start=first.floor() as i64;let end=second.floor() as i64;
+                    let direction=if end<start {-1.0}else{1.0};
+                    let (low,high)=if end<start {(end,start)}else{(start,end)};
+                    if high-low>1_000_000{return Ok(FVal::Err("#NUM!"));}
+                    let count=(low..=high).filter(|day|is_workday(*day)).count() as f64;
+                    Ok(FVal::Num(count*direction))
+                }
+            }
             "NETWORKDAYS" | "WORKDAY" => {
                 if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
                 let (Some(first), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
@@ -2362,6 +2402,35 @@ fn format_grouped_number(value: f64, decimals: usize, commas: bool) -> String {
     }
     let integer:String=grouped.chars().rev().collect();
     if fraction.is_empty(){format!("{sign}{integer}")}else{format!("{sign}{integer}.{fraction}")}
+}
+
+fn parse_weekend_mask(value: Option<&FVal>) -> Result<[bool; 7], &'static str> {
+    let mut mask=[false;7];
+    match value {
+        None => {mask[0]=true;mask[6]=true;}
+        Some(FVal::Text(pattern)) => {
+            if pattern.chars().count()!=7 || !pattern.chars().all(|c|c=='0'||c=='1') {return Err("#VALUE!");}
+            for (index,ch) in pattern.chars().enumerate() {
+                if ch=='1' {let weekday=(index+1)%7;mask[weekday]=true;}
+            }
+        }
+        Some(v) => {
+            let code=v.as_num().map_err(|_|"#VALUE!")?;
+            if code.fract()!=0.0 {return Err("#VALUE!");}
+            match code as i32 {
+                1=>{mask[0]=true;mask[6]=true;},
+                2=>{mask[0]=true;mask[1]=true;},
+                3=>{mask[1]=true;mask[2]=true;},
+                4=>{mask[2]=true;mask[3]=true;},
+                5=>{mask[3]=true;mask[4]=true;},
+                6=>{mask[4]=true;mask[5]=true;},
+                7=>{mask[5]=true;mask[6]=true;},
+                11..=17=>mask[(code as usize-11)]=true,
+                _=>return Err("#NUM!"),
+            }
+        }
+    }
+    Ok(mask)
 }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
