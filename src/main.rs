@@ -69,6 +69,34 @@ fn validate_xlsx_save_path(
     Ok(())
 }
 
+/// 运行时绘制 64×64 的表格应用图标，避免依赖仓库中缺失的二进制 RGBA 资源。
+fn app_icon_rgba() -> Vec<u8> {
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let inside = (5..59).contains(&x) && (5..59).contains(&y);
+            let border = inside && (x == 5 || x == 58 || y == 5 || y == 58);
+            let header = inside && (9..55).contains(&x) && (9..20).contains(&y);
+            let grid = inside && (9..55).contains(&x) && (22..55).contains(&y)
+                && ((x == 23 || x == 39) || (y == 32 || y == 44));
+            let (r, g, b, a) = if border {
+                (20, 91, 61, 255)
+            } else if header {
+                (31, 145, 91, 255)
+            } else if grid {
+                (255, 255, 255, 255)
+            } else if inside {
+                (224, 243, 232, 255)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let offset = (y * 64 + x) * 4;
+            rgba[offset..offset + 4].copy_from_slice(&[r, g, b, a]);
+        }
+    }
+    rgba
+}
+
 fn main() -> eframe::Result<()> {
     let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
 
@@ -78,7 +106,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([760.0, 500.0])
             .with_title("WPS 表格查看器")
             .with_icon(std::sync::Arc::new(egui::IconData {
-                rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+                rgba: app_icon_rgba(),
                 width: 64,
                 height: 64,
             })),
