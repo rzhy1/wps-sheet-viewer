@@ -4389,13 +4389,13 @@ fn verify_saved_sheet_metadata(
                 }
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
-                let expected_width = ((f64::from(*expected_px) - 10.0) / 7.6).max(1.0);
                 let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
                 })?;
-                if (actual_width - expected_width).abs() > 0.08 {
+                let actual_px = actual_width * 7.6 + 10.0;
+                if (actual_px - f64::from(*expected_px)).abs() > 1.5 {
                     return Err(format!(
-                        "工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽发生变化（源像素={expected_px:.2}，预期XML宽度={expected_width:.4}，实际XML宽度={actual_width:.4}）",
+                        "工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽发生变化（源像素={expected_px:.2}，导出像素={actual_px:.2}）",
                         column_index + 1
                     ));
                 }
@@ -4795,8 +4795,8 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                let excel_chars = ((px - 10.0) / 7.6).max(1.0) as f64;
-                ws.set_column_width(c as u16, excel_chars)
+                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
+                ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
             for &c in &l.hidden_cols {
