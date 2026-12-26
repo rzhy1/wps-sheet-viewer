@@ -4267,8 +4267,12 @@ fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String 
         .is_some_and(|value| actual.border_right.color != Some(value)));
     compare!("horizontal_alignment", expected.h_align != HAlign::General
         && expected.indent == 0 && expected.h_align != actual.h_align);
-    compare!("vertical_alignment", expected.v_align != VAlign::Center
-        && expected.v_align != actual.v_align);
+    if expected.v_align != VAlign::Center && expected.v_align != actual.v_align {
+        differences.push(format!(
+            "vertical_alignment(source={:?}, exported={:?})",
+            expected.v_align, actual.v_align
+        ));
+    }
     compare!("wrap_text", expected.wrap_text && !actual.wrap_text);
     compare!("number_format", expected.num_fmt.as_ref()
         .is_some_and(|value| actual.num_fmt.as_ref() != Some(value)));
