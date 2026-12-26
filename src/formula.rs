@@ -441,7 +441,8 @@ fn is_known_function_name(name: &str) -> bool {
         "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
         "CLEAN"|"CONCAT"|"CONCATENATE"|"TEXT"|"TEXTJOIN"|"VALUE"|"NUMBERVALUE"|"CHAR"|"CODE"|"UNICHAR"|
         "UNICODE"|"FIXED"|"ASC"|"DBCS"|"ISERROR"|"ISERR"|"ISNA"|"ISBLANK"|"ISNUMBER"|"ISTEXT"|"ISLOGICAL"|
-        "ISNONTEXT"|"ISEVEN"|"ISODD"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
+        "ISNONTEXT"|"ISEVEN"|"ISODD"|"ISREF"|"ISFORMULA"|"ROW"|"COLUMN"|"ROWS"|"COLUMNS"|
+        "OFFSET"|"INDIRECT"|"ADDRESS"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
 }
 
 fn diagnose_unsupported_formula(formula: &str) -> FormulaError {
