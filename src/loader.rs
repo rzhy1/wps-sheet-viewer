@@ -2897,6 +2897,13 @@ fn parse_defined_name_attrs(e: &quick_xml::events::BytesStart<'_>) -> DefinedNam
     defined
 }
 
+fn excel_column_width_to_pixels(width: f64) -> f64 {
+    // Excel stores widths in character units. rust_xlsxwriter's Calibri 11
+    // conversion is 7 px per digit plus 5 px cell padding.
+    let pixels = if width < 1.0 { width * 12.0 } else { width * 7.0 + 5.0 };
+    pixels.clamp(16.0, 480.0)
+}
+
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
     let (start, end) = reference.split_once(':').unwrap_or((reference, reference));
     let (r0, c0) = parse_excel_coord(start.trim())?;
@@ -3819,7 +3826,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                                     sheet.hidden_cols_hint.insert(c - 1);
                                 }
                                 if let Some(w) = width {
-                                    let px = (w * 7.6 + 10.0).clamp(16.0, 480.0);
+                                    let px = excel_column_width_to_pixels(f64::from(w)) as f32;
                                     sheet.col_widths_hint.insert(c - 1, px);
                                 }
                             }
@@ -4392,7 +4399,7 @@ fn verify_saved_sheet_metadata(
                 let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
                 })?;
-                let actual_px = actual_width * 7.6 + 10.0;
+                let actual_px = excel_column_width_to_pixels(actual_width);
                 if (actual_px - f64::from(*expected_px)).abs() > 1.5 {
                     return Err(format!(
                         "工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽发生变化（源像素={expected_px:.2}，导出像素={actual_px:.2}）",
