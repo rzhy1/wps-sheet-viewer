@@ -1263,12 +1263,12 @@ impl<'a> Evaluator<'a> {
                     let mut count = full_weeks * 5;
                     let remainder = total_days % 7;
                     for offset in 0..remainder {
-                        if excel_weekday_sunday_zero(low + full_weeks * 7 + offset) < 5 {
+                        if (1..=5).contains(&excel_weekday_sunday_zero(low + full_weeks * 7 + offset)) {
                             count += 1;
                         }
                     }
                     let holiday_weekdays = holidays.iter().filter(|day| {
-                        **day >= low && **day <= high && excel_weekday_sunday_zero(**day) < 5
+                        **day >= low && **day <= high && (1..=5).contains(&excel_weekday_sunday_zero(**day))
                     }).count() as i64;
                     count -= holiday_weekdays;
                     Ok(FVal::Num(count as f64 * direction))
@@ -1280,17 +1280,17 @@ impl<'a> Evaluator<'a> {
                     while remaining != 0 {
                         day += direction;
                         let weekday = excel_weekday_sunday_zero(day);
-                        if weekday < 5 && !holidays.contains(&day) {
+                        if (1..=5).contains(&weekday) && !holidays.contains(&day) {
                             remaining -= direction;
                         }
                     }
                     if second == 0.0 {
-                        let weekday = (day + 6).rem_euclid(7);
-                        if weekday >= 5 || holidays.contains(&day) {
+                        let weekday = excel_weekday_sunday_zero(day);
+                        if weekday == 0 || weekday == 6 || holidays.contains(&day) {
                             loop {
                                 day += 1;
                                 let weekday = (day + 6).rem_euclid(7);
-                                if weekday < 5 && !holidays.contains(&day) { break; }
+                                if (1..=5).contains(&weekday) && !holidays.contains(&day) { break; }
                             }
                         }
                     }
