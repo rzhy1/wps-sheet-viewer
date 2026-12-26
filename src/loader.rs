@@ -7145,7 +7145,9 @@ mod export_fallback_regression_tests {
             .unwrap();
         workbook.save(&path).unwrap();
 
-        let xml = read_zip_string_from_path(&path, "xl/styles.xml")
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/styles.xml")
             .expect("generated XLSX must contain styles.xml");
         let parsed = parse_styles_xml(&xml, &default_office_theme());
         assert!(
