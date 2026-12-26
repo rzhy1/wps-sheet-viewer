@@ -2049,6 +2049,18 @@ impl<'a> Evaluator<'a> {
                     _=>Ok(FVal::Err("#VALUE!"))
                 }
             }
+            "XOR" => {
+                if args.is_empty() {return Ok(FVal::Err("#VALUE!"));}
+                let values=self.collect_all_values(&args);
+                let mut parity=false;
+                for value in values {
+                    match value.as_bool() {
+                        Ok(flag)=>parity^=flag,
+                        Err(e)=>return Ok(FVal::Err(e)),
+                    }
+                }
+                Ok(FVal::Bool(parity))
+            }
             "TRUE" | "FALSE" => Ok(if args.is_empty() { FVal::Bool(name=="TRUE") } else { FVal::Err("#VALUE!") }),
             "TYPE" => {
                 if args.len()!=1 {return Ok(FVal::Err("#VALUE!"));}
@@ -4203,9 +4215,11 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s],0,14,"=ISNONTEXT(42)");
         formula(&mut w.sheets[s],0,15,"=ISEVEN(4)");
         formula(&mut w.sheets[s],0,16,"=ISODD(5)");
+        formula(&mut w.sheets[s],0,17,"=XOR(TRUE,FALSE,TRUE)");
+        formula(&mut w.sheets[s],0,18,"=XOR(TRUE,FALSE,FALSE)");
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE"];
+        let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE","FALSE","TRUE"];
         for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
     }
     #[test]
