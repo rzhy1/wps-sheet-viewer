@@ -399,6 +399,87 @@ fn extract_static_dependencies(
 }
 
 
+/// 公式引擎对外可见的诊断类型。当前 parser 内部仍保留兼容用的单位错误，
+/// 此类型先用于重算后的可诊断结果，后续可逐步替换词法/语法内部错误。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormulaError {
+    Lex { pos: usize, ch: char },
+    Parse { pos: usize, expected: String },
+    UnknownFunction { name: String },
+    Unsupported { feature: String },
+    Arity { name: String, expected: String, got: usize },
+}
+impl std::fmt::Display for FormulaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lex { pos, ch } => write!(f, "词法错误：位置 {pos} 的字符 {ch:?} 不受支持"),
+            Self::Parse { pos, expected } => write!(f, "语法错误：位置 {pos}，预期 {expected}"),
+            Self::UnknownFunction { name } => write!(f, "未知函数：{name}"),
+            Self::Unsupported { feature } => write!(f, "暂不支持：{feature}"),
+            Self::Arity { name, expected, got } => write!(f, "函数 {name} 参数数量错误：预期 {expected}，实际 {got}"),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormulaDiagnostic {
+    pub sheet_idx: usize,
+    pub row: usize,
+    pub col: usize,
+    pub error: FormulaError,
+}
+
+fn is_known_function_name(name: &str) -> bool {
+    matches!(name,
+        "IF"|"IFERROR"|"IFNA"|"IFS"|"SWITCH"|"CHOOSE"|"SUM"|"AVERAGE"|"COUNT"|"COUNTA"|"COUNTBLANK"|
+        "MIN"|"MAX"|"PRODUCT"|"SUMIF"|"SUMIFS"|"COUNTIF"|"COUNTIFS"|"AVERAGEIF"|"AVERAGEIFS"|"SUMPRODUCT"|
+        "ABS"|"SQRT"|"EXP"|"LN"|"LOG"|"LOG10"|"POWER"|"MOD"|"PI"|"INT"|"ROUND"|"ROUNDUP"|"ROUNDDOWN"|
+        "TRUNC"|"CEILING"|"FLOOR"|"MROUND"|"GCD"|"LCM"|"FACT"|"COMBIN"|"PERMUT"|"EVEN"|"ODD"|"SUMSQ"|
+        "RAND"|"RANDBETWEEN"|"STDEV.S"|"STDEV.P"|"VAR.S"|"VAR.P"|"LARGE"|"SMALL"|"RANK.EQ"|
+        "PERCENTILE.INC"|"QUARTILE.INC"|"AVERAGEA"|"SUBTOTAL"|"XLOOKUP"|"XMATCH"|"LOOKUP"|"INDEX"|"MATCH"|
+        "VLOOKUP"|"HLOOKUP"|"DATE"|"DATEVALUE"|"YEAR"|"MONTH"|"DAY"|"HOUR"|"MINUTE"|"SECOND"|"TODAY"|"NOW"|
+        "DATEDIF"|"DAYS360"|"YEARFRAC"|"ISOWEEKNUM"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|
+        "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
+        "CLEAN"|"CONCAT"|"CONCATENATE"|"TEXT"|"TEXTJOIN"|"VALUE"|"NUMBERVALUE"|"CHAR"|"CODE"|"UNICHAR"|
+        "UNICODE"|"FIXED"|"ASC"|"DBCS"|"ISERROR"|"ISERR"|"ISNA"|"ISBLANK"|"ISNUMBER"|"ISTEXT"|"ISLOGICAL"|
+        "ISNONTEXT"|"ISEVEN"|"ISODD"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
+}
+
+fn diagnose_unsupported_formula(formula: &str) -> FormulaError {
+    let expression=formula.trim().trim_start_matches('=');
+    if let Ok(tokens)=tokenize(expression) {
+        for pair in tokens.windows(2) {
+            if let [Tok::Ident(name),Tok::LParen]=pair {
+                let upper=name.to_ascii_uppercase();
+                if !is_known_function_name(&upper) {
+                    return FormulaError::UnknownFunction{name:upper};
+                }
+            }
+        }
+    }
+    FormulaError::Unsupported{feature:"公式语法、引用形式或函数参数尚未实现".to_string()}
+}
+
+/// 完整重算并返回未计算公式的诊断。Unsupported 公式仍保留原缓存单元格，不会被错误文本覆盖。
+pub fn recalculate_workbook_with_diagnostics(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+) -> Vec<FormulaDiagnostic> {
+    recalculate_workbook_with_graph(workbook,graph);
+    let mut diagnostics=Vec::new();
+    for (key,result) in &graph.cache {
+        if result.is_err() {
+            if let Some(formula)=workbook.sheets.get(key.0).and_then(|sheet|sheet.formulas.get(&(key.1,key.2))) {
+                diagnostics.push(FormulaDiagnostic{
+                    sheet_idx:key.0,row:key.1,col:key.2,
+                    error:diagnose_unsupported_formula(formula),
+                });
+            }
+        }
+    }
+    diagnostics.sort_by_key(|d|(d.sheet_idx,d.row,d.col));
+    diagnostics
+}
+
 /// 增量重算的变更类型。公式文本或工作表结构变化时必须重建依赖图。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChangeKind { Value, Formula, Structure }
@@ -4157,5 +4238,25 @@ mod extended_formula_function_tests {
         assert_eq!(w.sheets[s].rows[1][2].text,"3");
         assert_eq!(w.sheets[s].rows[2][2].text,"two");
         assert_eq!(w.sheets[s].rows[3][2].text,"missing");
+    }
+}
+
+
+#[cfg(test)]
+mod formula_diagnostic_tests {
+    use super::{recalculate_workbook_with_diagnostics,FormulaDependencyGraph,FormulaError};
+    use crate::model::{SheetData,WorkbookData};
+    #[test]
+    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache(){
+        let mut workbook=WorkbookData::default();
+        let mut sheet=SheetData::default();sheet.name="S".into();
+        sheet.set_cell_text_preserve_style(0,0,"cached-value".into());
+        sheet.formulas.insert((0,0),"=UNKNOWN_FUNCTION(1)".into());
+        workbook.sheets.push(sheet);
+        let mut graph=FormulaDependencyGraph::default();
+        let diagnostics=recalculate_workbook_with_diagnostics(&mut workbook,&mut graph);
+        assert_eq!(diagnostics.len(),1);
+        assert!(matches!(&diagnostics[0].error,FormulaError::UnknownFunction{name} if name=="UNKNOWN_FUNCTION"));
+        assert_eq!(workbook.sheets[0].rows[0][0].text,"cached-value");
     }
 }
