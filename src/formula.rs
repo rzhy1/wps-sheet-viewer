@@ -824,9 +824,14 @@ impl<'a> Evaluator<'a> {
                         _ => {}
                     }
                 }
-                *p = first_pos + consumed;
-                return Ok(EvalArg::Val(self.eval_cell(sheet_idx, row, col)
-                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))));
+                // A lone cell argument can use the fast path. If an operator follows,
+                // parse the complete expression (for example A1>0 or A1+1).
+                if matches!(t.get(colon_pos), None | Some(Tok::Comma | Tok::RParen)) {
+                    *p = first_pos + consumed;
+                    return Ok(EvalArg::Val(self.eval_cell(sheet_idx, row, col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col))));
+                }
+                return Ok(EvalArg::Val(self.parse_cmp(t, p)?));
             }
             RefParse::MissingSheet { consumed } => {
                 *p = first_pos + consumed;
