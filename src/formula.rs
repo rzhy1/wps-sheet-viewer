@@ -284,6 +284,105 @@ enum RefParse {
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
 
+/// 与解析器共用的引用识别逻辑，确保静态依赖扫描和运行时求值对引用语法的理解一致。
+fn parse_reference_tokens(
+    workbook: &WorkbookData,
+    tokens: &[Tok],
+    pos: usize,
+    default_sheet: usize,
+) -> RefParse {
+    match (tokens.get(pos), tokens.get(pos + 1), tokens.get(pos + 2)) {
+        (Some(Tok::Ident(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord)))
+        | (Some(Tok::QuotedIdent(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord))) => {
+            let Some((row, col)) = parse_excel_coord(coord) else {
+                return RefParse::NotRef;
+            };
+            let target = sheet_name.to_lowercase();
+            match workbook.sheets.iter().position(|sheet| sheet.name.to_lowercase() == target) {
+                Some(sheet_idx) => RefParse::Valid { sheet_idx, row, col, consumed: 3 },
+                None => RefParse::MissingSheet { consumed: 3 },
+            }
+        }
+        (Some(Tok::Ident(coord)), _, _) => match parse_excel_coord(coord) {
+            Some((row, col)) => RefParse::Valid { sheet_idx: default_sheet, row, col, consumed: 1 },
+            None => RefParse::NotRef,
+        },
+        _ => RefParse::NotRef,
+    }
+}
+
+/// Excel 中 LOG10 等标识符也可能符合 A1 地址的词法形状；紧跟左括号时必须视为函数名。
+fn is_function_call(tokens: &[Tok], pos: usize) -> bool {
+    matches!(
+        (tokens.get(pos), tokens.get(pos + 1)),
+        (Some(Tok::Ident(_)), Some(Tok::LParen))
+    )
+}
+
+/// 扫描完整 token 流，为公式建立静态依赖。惰性分支不会执行，但其中的引用仍必须参与失效传播。
+fn extract_static_dependencies(
+    workbook: &WorkbookData,
+    formula_key: CellKey,
+    formula: &str,
+    dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: &mut HashSet<RangeDependency>,
+) {
+    let expr = formula.trim().trim_start_matches('=');
+    let Ok(tokens) = tokenize(expr) else {
+        return;
+    };
+
+    let mut pos = 0usize;
+    while pos < tokens.len() {
+        if is_function_call(&tokens, pos) {
+            pos += 1;
+            continue;
+        }
+
+        match parse_reference_tokens(workbook, &tokens, pos, formula_key.0) {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let end_pos = pos + consumed;
+                if tokens.get(end_pos) == Some(&Tok::Colon) {
+                    match parse_reference_tokens(workbook, &tokens, end_pos + 1, sheet_idx) {
+                        RefParse::Valid {
+                            sheet_idx: end_sheet,
+                            row: end_row,
+                            col: end_col,
+                            consumed: end_consumed,
+                        } if end_sheet == sheet_idx => {
+                            let start = (row.min(end_row), col.min(end_col));
+                            let end = (row.max(end_row), col.max(end_col));
+                            range_dependents.insert((
+                                formula_key,
+                                sheet_idx,
+                                start.0,
+                                start.1,
+                                end.0,
+                                end.1,
+                            ));
+                            pos = end_pos + 1 + end_consumed;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
+                dependents
+                    .entry((sheet_idx, row, col))
+                    .or_default()
+                    .insert(formula_key);
+                pos += consumed;
+            }
+            RefParse::MissingSheet { consumed } => {
+                // 不存在的工作表引用在求值时会得到 #REF!，但不对应任何可失效的单元格。
+                pos += consumed;
+            }
+            RefParse::NotRef => pos += 1,
+        }
+    }
+}
+
+
 /// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
 #[derive(Default)]
 pub struct FormulaDependencyGraph {
@@ -311,21 +410,7 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_reference_at(&self, tokens: &[Tok], pos: usize, default_sheet: usize) -> RefParse {
-        match (tokens.get(pos), tokens.get(pos + 1), tokens.get(pos + 2)) {
-            (Some(Tok::Ident(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord)))
-            | (Some(Tok::QuotedIdent(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord))) => {
-                let Some((row, col)) = parse_excel_coord(coord) else { return RefParse::NotRef; };
-                match self.find_sheet(sheet_name) {
-                    Some(sheet_idx) => RefParse::Valid { sheet_idx, row, col, consumed: 3 },
-                    None => RefParse::MissingSheet { consumed: 3 },
-                }
-            }
-            (Some(Tok::Ident(coord)), _, _) => match parse_excel_coord(coord) {
-                Some((row, col)) => RefParse::Valid { sheet_idx: default_sheet, row, col, consumed: 1 },
-                None => RefParse::NotRef,
-            },
-            _ => RefParse::NotRef,
-        }
+        parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
 
     fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, ()> {
@@ -533,10 +618,7 @@ impl<'a> Evaluator<'a> {
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
         // Function names such as LOG10 also match Excel A1-style cell references.
         // Prefer a function call when an identifier is immediately followed by '('.
-        let is_function_call = matches!(
-            (t.get(*p), t.get(*p + 1)),
-            (Some(Tok::Ident(_)), Some(Tok::LParen))
-        );
+        let is_function_call = is_function_call(t, *p);
         if !is_function_call {
             match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
@@ -2043,6 +2125,23 @@ pub fn recalculate_workbook_with_graph(
     graph.cache.clear();
     graph.dependents.clear();
     graph.range_dependents.clear();
+
+    // 先按公式文本静态建图，不依赖 IF/IFERROR/IFNA 本次实际执行了哪个分支。
+    for &(sheet_idx, row, col) in &coords {
+        if let Some(formula) = workbook.sheets
+            .get(sheet_idx)
+            .and_then(|sheet| sheet.formulas.get(&(row, col)))
+        {
+            extract_static_dependencies(
+                workbook,
+                (sheet_idx, row, col),
+                formula,
+                &mut graph.dependents,
+                &mut graph.range_dependents,
+            );
+        }
+    }
+
     graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
@@ -2823,5 +2922,210 @@ mod formula_conformance_matrix_tests {
         }
         assert_eq!(sheet.rows[2][3].kind, CellKind::Error);
         assert_eq!(sheet.rows[2][3].text, "#REF!", "INDEX out-of-range should return #REF!");
+    }
+}
+
+
+#[cfg(test)]
+mod static_dependency_tests {
+    use super::{
+        recalculate_workbook_incremental, recalculate_workbook_with_graph,
+        recalculate_workbook, FormulaDependencyGraph,
+    };
+    use crate::model::{CellKind, SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_bool(sheet: &mut SheetData, row: usize, col: usize, value: bool) {
+        set_value(sheet, row, col, if value { "TRUE" } else { "FALSE" });
+        sheet.rows[row][col].kind = CellKind::Bool;
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn if_unselected_scalar_branch_is_a_static_dependency() {
+        let mut workbook = WorkbookData::default();
+        let sheet = add_sheet(&mut workbook, "S");
+        set_value(&mut workbook.sheets[sheet], 0, 0, "1");
+        set_value(&mut workbook.sheets[sheet], 0, 1, "2");
+        set_value(&mut workbook.sheets[sheet], 0, 2, "3");
+        set_formula(&mut workbook.sheets[sheet], 0, 3, "=IF(A1>0,B1,C1)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "2");
+
+        set_value(&mut workbook.sheets[sheet], 0, 2, "99");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 0, 2);
+
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "2");
+        assert_eq!(graph.last_recalculated_count, 1, "C1 must invalidate D1 although IF selected B1");
+    }
+
+    #[test]
+    fn if_range_dependency_survives_both_true_and_false_branches() {
+        let mut workbook = WorkbookData::default();
+        let sheet = add_sheet(&mut workbook, "S");
+        set_bool(&mut workbook.sheets[sheet], 0, 0, true);
+        for (row, value) in [(0, "TRUE"), (0, "TRUE")] {
+            let _ = (row, value);
+        }
+        set_value(&mut workbook.sheets[sheet], 0, 1, "1");
+        set_value(&mut workbook.sheets[sheet], 1, 1, "2");
+        set_value(&mut workbook.sheets[sheet], 2, 1, "3");
+        set_formula(&mut workbook.sheets[sheet], 0, 3, "=IF(A1,SUM(B1:B3),0)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "6");
+
+        set_value(&mut workbook.sheets[sheet], 1, 1, "20");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 1, 1);
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "24");
+        assert_eq!(graph.last_recalculated_count, 1);
+
+        set_bool(&mut workbook.sheets[sheet], 0, 0, false);
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 0, 0);
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "0");
+
+        set_value(&mut workbook.sheets[sheet], 1, 1, "30");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 1, 1);
+        assert_eq!(workbook.sheets[sheet].rows[0][3].text, "0");
+        assert_eq!(graph.last_recalculated_count, 1, "range dependency must remain active after switching to FALSE");
+    }
+
+    #[test]
+    fn iferror_and_ifna_fallback_references_are_static_dependencies() {
+        let mut workbook = WorkbookData::default();
+        let sheet = add_sheet(&mut workbook, "S");
+        set_value(&mut workbook.sheets[sheet], 0, 0, "10");
+        set_value(&mut workbook.sheets[sheet], 0, 1, "20");
+        set_formula(&mut workbook.sheets[sheet], 0, 2, "=IFERROR(A1,B1)");
+        set_formula(&mut workbook.sheets[sheet], 1, 2, "=IFNA(A2,B2)");
+        set_value(&mut workbook.sheets[sheet], 1, 0, "11");
+        set_value(&mut workbook.sheets[sheet], 1, 1, "21");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[sheet].rows[0][2].text, "10");
+        assert_eq!(workbook.sheets[sheet].rows[1][2].text, "11");
+
+        set_value(&mut workbook.sheets[sheet], 0, 1, "99");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 0, 1);
+        assert_eq!(workbook.sheets[sheet].rows[0][2].text, "10");
+        assert_eq!(graph.last_recalculated_count, 1);
+
+        set_value(&mut workbook.sheets[sheet], 1, 1, "88");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sheet, 1, 1);
+        assert_eq!(workbook.sheets[sheet].rows[1][2].text, "11");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
+    fn static_scanner_handles_absolute_cross_sheet_and_quoted_sheet_ranges() {
+        let mut workbook = WorkbookData::default();
+        let main = add_sheet(&mut workbook, "Main");
+        let sales = add_sheet(&mut workbook, "销售 数据");
+        set_value(&mut workbook.sheets[main], 0, 0, "1");
+        set_value(&mut workbook.sheets[sales], 0, 0, "2");
+        set_value(&mut workbook.sheets[sales], 1, 1, "3");
+        set_formula(&mut workbook.sheets[main], 0, 2, "=IF(A1>0,$A$1,SUM('销售 数据'!$A$1:$B$2))");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[main].rows[0][2].text, "1");
+
+        set_value(&mut workbook.sheets[sales], 1, 1, "30");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, sales, 1, 1);
+        assert_eq!(workbook.sheets[main].rows[0][2].text, "1");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
+    fn scanner_does_not_treat_log10_as_a_cell_or_referror_as_a_dependency() {
+        let mut workbook = WorkbookData::default();
+        let sheet = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[sheet], 0, 0, "=LOG10(100)");
+        set_formula(&mut workbook.sheets[sheet], 1, 0, "=#REF!");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let (log_row, log_col) = crate::theme::parse_excel_coord("LOG10").unwrap();
+        assert!(!graph.dependents.contains_key(&(sheet, log_row, log_col)));
+        assert!(graph.dependents.is_empty());
+        assert!(graph.range_dependents.is_empty());
+        assert_eq!(workbook.sheets[sheet].rows[0][0].text, "2");
+    }
+
+    #[test]
+    fn incremental_and_full_recalculation_match_across_deterministic_random_changes() {
+        let mut initial = WorkbookData::default();
+        let sheet = add_sheet(&mut initial, "S");
+        let other = add_sheet(&mut initial, "销售 数据");
+        for (row, col, value) in [
+            (0, 0, "1"), (0, 1, "2"), (1, 1, "3"), (2, 1, "4"),
+            (0, 2, "5"), (0, 4, "6"), (0, 5, "7"), (0, 6, "8"),
+        ] {
+            set_value(&mut initial.sheets[sheet], row, col, value);
+        }
+        set_value(&mut initial.sheets[other], 0, 0, "9");
+        set_formula(&mut initial.sheets[sheet], 0, 7, "=IF(A1>0,B1,C1)");
+        set_formula(&mut initial.sheets[sheet], 1, 7, "=IF(A1,SUM(B1:B3),0)");
+        set_formula(&mut initial.sheets[sheet], 2, 7, "=IFERROR(E1,F1)");
+        set_formula(&mut initial.sheets[sheet], 3, 7, "=IFNA(G1,C1)");
+        set_formula(&mut initial.sheets[sheet], 4, 7, "=IF(A1>0,'销售 数据'!$A$1,0)");
+        set_formula(&mut initial.sheets[sheet], 5, 7, "=LOG10(100)+A1");
+
+        let mut incremental = initial.clone();
+        let mut full = initial;
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut incremental, &mut graph);
+        recalculate_workbook(&mut full);
+
+        let inputs = [
+            (sheet, 0, 0), (sheet, 0, 1), (sheet, 1, 1), (sheet, 2, 1),
+            (sheet, 0, 2), (sheet, 0, 4), (sheet, 0, 5), (sheet, 0, 6),
+            (other, 0, 0),
+        ];
+        let formulas = [(sheet, 0, 7), (sheet, 1, 7), (sheet, 2, 7),
+            (sheet, 3, 7), (sheet, 4, 7), (sheet, 5, 7)];
+
+        let mut seed = 0x5EED_u64;
+        for _ in 0..128 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let input_index = (seed as usize) % inputs.len();
+            let (changed_sheet, row, col) = inputs[input_index];
+            let value = ((seed >> 32) % 97 + 1).to_string();
+            set_value(&mut incremental.sheets[changed_sheet], row, col, &value);
+            set_value(&mut full.sheets[changed_sheet], row, col, &value);
+
+            recalculate_workbook_incremental(
+                &mut incremental, &mut graph, changed_sheet, row, col,
+            );
+            recalculate_workbook(&mut full);
+
+            for &(formula_sheet, formula_row, formula_col) in &formulas {
+                let actual = &incremental.sheets[formula_sheet].rows[formula_row][formula_col];
+                let expected = &full.sheets[formula_sheet].rows[formula_row][formula_col];
+                assert_eq!(
+                    (actual.kind, actual.text.as_str()),
+                    (expected.kind, expected.text.as_str()),
+                    "incremental/full mismatch at ({formula_sheet},{formula_row},{formula_col}) after changing ({changed_sheet},{row},{col})"
+                );
+            }
+        }
     }
 }
