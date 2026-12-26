@@ -531,7 +531,14 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
-        match self.parse_reference_at(t, *p, self.current_sheet_idx) {
+        // Function names such as LOG10 also match Excel A1-style cell references.
+        // Prefer a function call when an identifier is immediately followed by '('.
+        let is_function_call = matches!(
+            (t.get(*p), t.get(*p + 1)),
+            (Some(Tok::Ident(_)), Some(Tok::LParen))
+        );
+        if !is_function_call {
+            match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
                 return self.eval_cell(sheet_idx, row, col)
@@ -541,7 +548,8 @@ impl<'a> Evaluator<'a> {
                 *p += consumed;
                 return Ok(FVal::Err("#REF!"));
             }
-            RefParse::NotRef => {}
+                RefParse::NotRef => {}
+            }
         }
 
         let Some(tok) = t.get(*p).cloned() else { return Err(()); };
@@ -2677,7 +2685,8 @@ mod formula_conformance_matrix_tests {
 
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
-        let expected = ["9", "7", "5", "45356", "0.0416666667", "34", "56"];
+        // Friday + two workdays, skipping the Monday holiday, is Wednesday 2024-03-06.
+        let expected = ["9", "7", "5", "45357", "0.0416666667", "34", "56"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
