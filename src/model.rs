@@ -931,6 +931,157 @@ impl NumFormatMode {
     }
 }
 
+/// 按 Excel/WPS“常规”格式的有效数字上限收敛浮点显示，避免把二进制浮点尾数原样展示。
+fn format_general_number(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+
+    let exponent = value.abs().log10().floor() as i32;
+    if !( -10..11).contains(&exponent) {
+        let scientific = format!("{value:.10e}");
+        let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        let exponent = exponent.parse::<i32>().unwrap_or(0);
+        return format!("{mantissa}E{exponent:+}");
+    }
+
+    // 保留 11 位有效数字；小于 1 的数相应增加小数位数。
+    let decimals = (10 - exponent).clamp(0, 20) as usize;
+    let formatted = format!("{value:.decimals$}");
+    if formatted.contains('.') {
+        formatted.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        formatted
+    }
+}
+
+fn adjust_one_num_format_section(section: &str, increase: bool) -> String {
+    let chars: Vec<char> = section.chars().collect();
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut escaped = false;
+    let mut decimal_dot = None;
+    let mut last_placeholder = None;
+
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_bracket {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if in_bracket {
+            continue;
+        }
+        if ch == '.' && decimal_dot.is_none() {
+            decimal_dot = Some(index);
+        }
+        if matches!(ch, '0' | '#' | '?') {
+            last_placeholder = Some(index);
+        }
+    }
+
+    if let Some(dot) = decimal_dot {
+        let mut end = dot + 1;
+        while end < chars.len() && matches!(chars[end], '0' | '#' | '?') {
+            end += 1;
+        }
+        let count = end - dot - 1;
+        if count == 0 {
+            return section.to_string();
+        }
+        if increase {
+            if count >= 10 {
+                return section.to_string();
+            }
+            let placeholder = chars[end - 1];
+            let mut out = chars;
+            out.insert(end, placeholder);
+            out.into_iter().collect()
+        } else if count == 1 {
+            let mut out = chars;
+            out.drain(dot..end);
+            out.into_iter().collect()
+        } else {
+            let mut out = chars;
+            out.remove(end - 1);
+            out.into_iter().collect()
+        }
+    } else if increase {
+        if let Some(index) = last_placeholder {
+            let mut out = chars;
+            out.splice(index + 1..index + 1, ['.', '0']);
+            out.into_iter().collect()
+        } else {
+            "0.00".to_string()
+        }
+    } else {
+        section.to_string()
+    }
+}
+
+/// 增减选中单元格的显示小数位数，保留千分位、百分比、货币等原格式属性。
+pub fn adjust_num_format_decimal_places(format: Option<&str>, increase: bool) -> Option<String> {
+    let Some(format) = format else {
+        return increase.then(|| "0.00".to_string());
+    };
+    if format.trim().eq_ignore_ascii_case("general") {
+        return increase.then(|| "0.00".to_string());
+    }
+
+    let mut sections = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut escaped = false;
+    for (index, ch) in format.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_bracket {
+            in_quote = !in_quote;
+        } else if !in_quote {
+            match ch {
+                '[' => in_bracket = true,
+                ']' => in_bracket = false,
+                ';' if !in_bracket => {
+                    sections.push(adjust_one_num_format_section(&format[start..index], increase));
+                    start = index + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+    }
+    sections.push(adjust_one_num_format_section(&format[start..], increase));
+    Some(sections.join(";"))
+}
+
 /// 综合列级临时格式与原表自带的 numFmt，格式化展示数字（百分比/货币/千分位等）
 pub fn format_cell_display(
     cell: &CellValue,
@@ -943,12 +1094,17 @@ pub fn format_cell_display(
     if cell.kind != CellKind::Number {
         return cell.text.clone();
     }
-    let Some(raw_fmt) = &style.num_fmt else {
-        return cell.text.clone();
-    };
     let Ok(v) = cell.text.parse::<f64>() else {
         return cell.text.clone();
     };
+    let Some(raw_fmt) = &style.num_fmt else {
+        return format_general_number(v);
+    };
+
+    // “常规”格式不应直接显示底层 f64 的冗长十进制尾数。
+    if raw_fmt.trim().eq_ignore_ascii_case("general") {
+        return format_general_number(v);
+    }
 
     // 取正数分支格式串（分号分隔正/负/零/文本）
     let pos_fmt = raw_fmt.split(';').next().unwrap_or(raw_fmt);
@@ -1652,3 +1808,30 @@ mod row_column_metadata_shift_tests {
         assert!(sheet.hidden_cols_hint.contains(&3));
     }
 }
+#[cfg(test)]
+mod number_format_display_regression_tests {
+    use super::{adjust_num_format_decimal_places, format_cell_display, CellKind, CellStyle, CellValue};
+
+    #[test]
+    fn general_number_display_uses_excel_like_significant_digits() {
+        let cell = CellValue {
+            text: "123.45678901234567".into(),
+            kind: CellKind::Number,
+            ..CellValue::default()
+        };
+        assert_eq!(format_cell_display(&cell, &CellStyle::default(), super::NumFormatMode::Auto), "123.45678901");
+    }
+
+    #[test]
+    fn decimal_buttons_preserve_grouping_percent_and_format_sections() {
+        assert_eq!(adjust_num_format_decimal_places(None, true).as_deref(), Some("0.00"));
+        assert_eq!(adjust_num_format_decimal_places(None, false), None);
+        assert_eq!(adjust_num_format_decimal_places(Some("#,##0.00"), true).as_deref(), Some("#,##0.000"));
+        assert_eq!(adjust_num_format_decimal_places(Some("#,##0.00"), false).as_deref(), Some("#,##0.0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("#,##0.0"), false).as_deref(), Some("#,##0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("0.00%"), true).as_deref(), Some("0.000%"));
+        assert_eq!(adjust_num_format_decimal_places(Some("$#,##0"), true).as_deref(), Some("$#,##0.0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("#,##0.00;[Red](#,##0.00)"), false).as_deref(), Some("#,##0.0;[Red](#,##0.0)"));
+    }
+}
+
