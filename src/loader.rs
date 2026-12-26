@@ -5192,10 +5192,9 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                // set_column_width_pixels() accepts the final pixel width. The library
-                // performs the Excel character-width/padding conversion when serializing OOXML.
-                // Subtracting 5 px here applies the cell-padding adjustment twice.
-                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
+                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
+                // Subtract that padding here so the displayed width matches the model's pixel width.
+                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
