@@ -486,7 +486,8 @@ impl<'a> Evaluator<'a> {
         match cell.kind {
             CellKind::Empty => FVal::Empty,
             CellKind::Number => match cell.text.trim().parse::<f64>() {
-                Ok(n) => FVal::Num(n),
+                Ok(n) if n.is_finite() => FVal::Num(n),
+                Ok(_) => FVal::Err("#NUM!"),
                 Err(_) => FVal::Text(cell.text.clone()),
             },
             CellKind::Bool => FVal::Bool(cell.text.eq_ignore_ascii_case("true")),
