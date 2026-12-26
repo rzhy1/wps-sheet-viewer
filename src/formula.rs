@@ -1216,8 +1216,8 @@ impl<'a> Evaluator<'a> {
                 match name {
                     "COUNTIF" => FVal::Num(count as f64),
                     "AVERAGEIF" if count == 0 => FVal::Err("#DIV/0!"),
-                    "AVERAGEIF" => FVal::Num(sum / count as f64),
-                    _ => FVal::Num(sum),
+                    "AVERAGEIF" => number_result(sum / count as f64),
+                    _ => number_result(sum),
                 }
             }
             "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
@@ -1294,9 +1294,9 @@ impl<'a> Evaluator<'a> {
                 match name {
                     "COUNTIFS" => FVal::Num(count as f64),
                     "AVERAGEIFS" if count == 0 => FVal::Err("#DIV/0!"),
-                    "AVERAGEIFS" => FVal::Num(sum / count as f64),
+                    "AVERAGEIFS" => number_result(sum / count as f64),
                     "MAXIFS" | "MINIFS" => FVal::Num(extrema.unwrap_or(0.0)),
-                    _ => FVal::Num(sum),
+                    _ => number_result(sum),
                 }
             }
             _ => FVal::Err("#VALUE!"),
@@ -1497,7 +1497,7 @@ impl<'a> Evaluator<'a> {
             }
             total += product;
         }
-        FVal::Num(total)
+        number_result(total)
     }
 
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
@@ -2191,7 +2191,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Num(((day-jan4+jan4weekday)/7+1) as f64))
             }
             "PRODUCT" => Ok(match self.collect_numbers(&args) {
-                Ok(numbers) => FVal::Num(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
+                Ok(numbers) => number_result(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
                 Err(error) => FVal::Err(error),
             }),
             "MEDIAN" => Ok(match self.collect_numbers(&args) {
@@ -2411,7 +2411,7 @@ impl<'a> Evaluator<'a> {
                 Ok(self.eval_criteria_function(name, &args))
             }
             "SUM" => Ok(match self.collect_numbers(&args) {
-                Ok(nums) => FVal::Num(nums.into_iter().sum()),
+                Ok(nums) => number_result(nums.into_iter().sum()),
                 Err(e) => FVal::Err(e),
             }),
             "AVERAGE" => Ok(match self.collect_numbers(&args) {
