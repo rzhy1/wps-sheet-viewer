@@ -4276,6 +4276,8 @@ fn verify_saved_sheet_metadata(
         let mut auto_filter = None;
         let mut hidden_rows = HashSet::new();
         let mut hidden_cols = HashSet::new();
+        let mut row_heights: HashMap<usize, f64> = HashMap::new();
+        let mut col_widths: HashMap<usize, f64> = HashMap::new();
         let mut reader = XmlReader::from_str(&xml);
         loop {
             match reader.read_event() {
@@ -4309,36 +4311,42 @@ fn verify_saved_sheet_metadata(
                         }
                         "row" => {
                             let mut row = None;
+                            let mut height = None;
                             let mut hidden = false;
                             for attribute in element.attributes().flatten() {
                                 let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                                 match attribute.key.as_ref() {
                                     "r" => row = value.parse::<usize>().ok(),
+                                    "ht" => height = value.parse::<f64>().ok(),
                                     "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
                                     _ => {}
                                 }
                             }
-                            if hidden {
-                                if let Some(row) = row.filter(|row| *row > 0) { hidden_rows.insert(row - 1); }
+                            if let Some(row) = row.filter(|row| *row > 0) {
+                                if hidden { hidden_rows.insert(row - 1); }
+                                if let Some(height) = height { row_heights.insert(row - 1, height); }
                             }
                         }
                         "col" => {
                             let mut first = None;
                             let mut last = None;
+                            let mut width = None;
                             let mut hidden = false;
                             for attribute in element.attributes().flatten() {
                                 let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
                                 match attribute.key.as_ref() {
                                     "min" => first = value.parse::<usize>().ok(),
                                     "max" => last = value.parse::<usize>().ok(),
+                                    "width" => width = value.parse::<f64>().ok(),
                                     "hidden" => hidden = value == "1" || value.eq_ignore_ascii_case("true"),
                                     _ => {}
                                 }
                             }
-                            if hidden {
-                                if let (Some(first), Some(last)) = (first, last) {
-                                    if first > 0 && last >= first && last - first <= 16_384 {
-                                        hidden_cols.extend((first - 1)..last);
+                            if let (Some(first), Some(last)) = (first, last) {
+                                if first > 0 && last >= first && last - first <= 16_384 {
+                                    if hidden { hidden_cols.extend((first - 1)..last); }
+                                    if let Some(width) = width {
+                                        for column in (first - 1)..last { col_widths.insert(column, width); }
                                     }
                                 }
                             }
@@ -4369,6 +4377,25 @@ fn verify_saved_sheet_metadata(
             }
             if hidden_cols != layout.hidden_cols {
                 return Err(format!("工作表元数据校验失败：工作表 [{name}] 的隐藏列集合发生变化"));
+            }
+            for (row_index, expected_px) in layout.row_heights.iter().enumerate() {
+                if (*expected_px - 24.0).abs() <= 1.0 { continue; }
+                let expected_points = *expected_px / 1.333;
+                let actual_points = row_heights.get(&row_index).copied().ok_or_else(|| {
+                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高记录丢失", row_index + 1)
+                })?;
+                if (actual_points - expected_points).abs() > 0.15 {
+                    return Err(format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化", row_index + 1));
+                }
+            }
+            for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
+                let expected_width = ((*expected_px - 10.0) / 7.6).max(1.0);
+                let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
+                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
+                })?;
+                if (actual_width - expected_width).abs() > 0.08 {
+                    return Err(format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽发生变化", column_index + 1));
+                }
             }
         }
     }
