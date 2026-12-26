@@ -2719,6 +2719,12 @@ mod window_and_decimal_toolbar_regression_tests {
         app.toggle_selection_percent_format();
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
         assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt, None);
+
+        // 回归用户实际操作顺序：百分比开启 -> 关闭 -> 减少小数位。
+        // 取消百分比回到常规格式后，减少小数位必须落到整数格式，而不是空操作。
+        app.adjust_selection_decimal_places(false);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0"));
     }
 
     #[test]

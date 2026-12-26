@@ -1044,10 +1044,12 @@ fn adjust_one_num_format_section(section: &str, increase: bool) -> String {
 /// 增减选中单元格的显示小数位数，保留千分位、百分比、货币等原格式属性。
 pub fn adjust_num_format_decimal_places(format: Option<&str>, increase: bool) -> Option<String> {
     let Some(format) = format else {
-        return increase.then(|| "0.00".to_string());
+        // 从“常规”格式减少小数位时，显式切换为整数显示；
+        // 否则取消百分比后再点击“减少小数位”会因 None -> None 而看起来无响应。
+        return Some(if increase { "0.00" } else { "0" }.to_string());
     };
     if format.trim().eq_ignore_ascii_case("general") {
-        return increase.then(|| "0.00".to_string());
+        return Some(if increase { "0.00" } else { "0" }.to_string());
     }
 
     let mut sections = Vec::new();
@@ -1848,7 +1850,8 @@ mod number_format_display_regression_tests {
     #[test]
     fn decimal_buttons_preserve_grouping_percent_and_format_sections() {
         assert_eq!(adjust_num_format_decimal_places(None, true).as_deref(), Some("0.00"));
-        assert_eq!(adjust_num_format_decimal_places(None, false), None);
+        assert_eq!(adjust_num_format_decimal_places(None, false).as_deref(), Some("0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("General"), false).as_deref(), Some("0"));
         assert_eq!(adjust_num_format_decimal_places(Some("#,##0.00"), true).as_deref(), Some("#,##0.000"));
         assert_eq!(adjust_num_format_decimal_places(Some("#,##0.00"), false).as_deref(), Some("#,##0.0"));
         assert_eq!(adjust_num_format_decimal_places(Some("#,##0.0"), false).as_deref(), Some("#,##0"));
