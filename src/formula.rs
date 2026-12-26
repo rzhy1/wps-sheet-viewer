@@ -1320,7 +1320,7 @@ impl<'a> Evaluator<'a> {
                 Err(error) => FVal::Err(error),
             }),
             "MEDIAN" => Ok(match self.collect_numbers(&args) {
-                Ok(mut numbers) if numbers.is_empty() => FVal::Err("#NUM!"),
+                Ok(numbers) if numbers.is_empty() => FVal::Err("#NUM!"),
                 Ok(mut numbers) => {
                     numbers.sort_by(f64::total_cmp);
                     let middle = numbers.len() / 2;
