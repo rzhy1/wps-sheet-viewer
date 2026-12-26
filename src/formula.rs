@@ -1225,13 +1225,6 @@ impl<'a> Evaluator<'a> {
                 Ok(shift_excel_month(start, months.trunc() as i32, name == "EOMONTH")
                     .map(FVal::Num).unwrap_or(FVal::Err("#NUM!")))
             }
-            "TODAY" | "NOW" => {
-                if !args.is_empty() { return Ok(FVal::Err("#VALUE!")); }
-                let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs_f64()).unwrap_or(0.0);
-                let serial = 25_569.0 + seconds / 86_400.0;
-                Ok(FVal::Num(if name == "TODAY" { serial.floor() } else { serial }))
-            }
             "NETWORKDAYS" | "WORKDAY" => {
                 if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
                 let (Some(first), Some(second)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
@@ -1245,14 +1238,24 @@ impl<'a> Evaluator<'a> {
                     let end = second.floor() as i64;
                     let direction = if end < start { -1.0 } else { 1.0 };
                     let (low, high) = if end < start { (end, start) } else { (start, end) };
-                    let count = (low..=high).filter(|day| {
-                        let weekday = excel_weekday_sunday_zero(*day);
-                        weekday < 5 && !holidays.contains(day)
-                    }).count() as f64;
-                    Ok(FVal::Num(count * direction))
+                    let total_days = high - low + 1;
+                    let full_weeks = total_days / 7;
+                    let mut count = full_weeks * 5;
+                    let remainder = total_days % 7;
+                    for offset in 0..remainder {
+                        if excel_weekday_sunday_zero(low + full_weeks * 7 + offset) < 5 {
+                            count += 1;
+                        }
+                    }
+                    let holiday_weekdays = holidays.iter().filter(|day| {
+                        **day >= low && **day <= high && excel_weekday_sunday_zero(**day) < 5
+                    }).count() as i64;
+                    count -= holiday_weekdays;
+                    Ok(FVal::Num(count as f64 * direction))
                 } else {
                     let mut day = first.floor() as i64;
                     let mut remaining = second.trunc() as i64;
+                    if remaining.abs() > 1_000_000 { return Ok(FVal::Err("#NUM!")); }
                     let direction = if remaining < 0 { -1 } else { 1 };
                     while remaining != 0 {
                         day += direction;
