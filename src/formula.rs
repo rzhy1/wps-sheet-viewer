@@ -1508,6 +1508,169 @@ impl<'a> Evaluator<'a> {
                 };
                 Ok(FVal::Bool(result))
             }
+            "CEILING" | "FLOOR" | "MROUND" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(number), Some(significance)) = (scalar_arg(&args,0), scalar_arg(&args,1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(number), Ok(significance)) = (number.as_num(), significance.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                if significance == 0.0 { return Ok(FVal::Num(0.0)); }
+                if number != 0.0 && number.is_sign_positive() != significance.is_sign_positive() { return Ok(FVal::Err("#NUM!")); }
+                let unit = significance.abs();
+                let magnitude = number.abs() / unit;
+                let rounded = match name {
+                    "CEILING" => magnitude.ceil(),
+                    "FLOOR" => magnitude.floor(),
+                    _ => magnitude.round(),
+                } * unit * number.signum();
+                Ok(number_result(rounded))
+            }
+            "GCD" | "LCM" => {
+                let values = match self.collect_numbers(&args) { Ok(v) if !v.is_empty() => v, Ok(_) => return Ok(FVal::Num(0.0)), Err(e) => return Ok(FVal::Err(e)) };
+                let mut result: u128 = if name == "GCD" { 0 } else { 1 };
+                for value in values {
+                    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 { return Ok(FVal::Err("#NUM!")); }
+                    let mut n = value as u128;
+                    if name == "GCD" {
+                        let mut a=result; while n!=0 { let r=a%n; a=n; n=r; } result=a;
+                    } else {
+                        let mut a=result; let mut b=n; while b!=0 { let r=a%b; a=b; b=r; }
+                        if a==0 { result=0; } else { result=result.checked_div(a).and_then(|v|v.checked_mul(n)).unwrap_or(u128::MAX); }
+                    }
+                    if result > 9_007_199_254_740_991u128 { return Ok(FVal::Err("#NUM!")); }
+                }
+                Ok(FVal::Num(result as f64))
+            }
+            "FACT" | "COMBIN" | "PERMUT" => {
+                let expected = if name == "FACT" { 1 } else { 2 };
+                if args.len() != expected { return Ok(FVal::Err("#VALUE!")); }
+                let Some(first) = scalar_arg(&args,0) else { return Ok(FVal::Err("#VALUE!")); };
+                let Ok(nf) = first.as_num() else { return Ok(FVal::Err("#VALUE!")); };
+                let kf = if expected == 2 {
+                    let Some(k) = scalar_arg(&args,1) else { return Ok(FVal::Err("#VALUE!")); };
+                    match k.as_num() { Ok(v)=>v, Err(e)=>return Ok(FVal::Err(e)) }
+                } else { 0.0 };
+                if !nf.is_finite() || nf < 0.0 || nf.fract()!=0.0 || nf>170.0
+                    || (expected==2 && (!kf.is_finite() || kf<0.0 || kf.fract()!=0.0 || kf>nf)) {
+                    return Ok(FVal::Err("#NUM!"));
+                }
+                let n=nf as u32; let k=kf as u32;
+                let mut result=1.0;
+                match name {
+                    "FACT" => for x in 2..=n { result*=x as f64; },
+                    "PERMUT" => for x in (n-k+1)..=n { result*=x as f64; },
+                    _ => { let m=k.min(n-k); for x in 1..=m { result=result*(n-m+x) as f64/x as f64; } }
+                }
+                Ok(number_result(result))
+            }
+            "EVEN" | "ODD" => {
+                if args.len()!=1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(v)=scalar_arg(&args,0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match v.as_num() {
+                    Ok(n) => { let a=n.abs(); let rounded=if name=="EVEN" { (a/2.0).ceil()*2.0 } else { ((a-1.0)/2.0).ceil().max(0.0)*2.0+1.0 }; number_result(rounded*n.signum()) },
+                    Err(e)=>FVal::Err(e)
+                })
+            }
+            "SUMSQ" => Ok(match self.collect_numbers(&args) {
+                Ok(values) => number_result(values.iter().map(|v|v*v).sum()),
+                Err(e) => FVal::Err(e),
+            }),
+            "RAND" => {
+                if !args.is_empty() { return Ok(FVal::Err("#VALUE!")); }
+                let nanos=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(0);
+                let mut x=nanos ^ ((std::process::id() as u64)<<32) ^ (&args as *const _ as usize as u64);
+                x^=x>>12; x^=x<<25; x^=x>>27;
+                Ok(FVal::Num((x.wrapping_mul(0x2545F4914F6CDD1D)>>11) as f64 / ((1u64<<53) as f64)))
+            }
+            "RANDBETWEEN" => {
+                if args.len()!=2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(lo),Some(hi))=(scalar_arg(&args,0),scalar_arg(&args,1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(lo),Ok(hi))=(lo.as_num(),hi.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                if !lo.is_finite() || !hi.is_finite() || lo.ceil()>hi.floor() { return Ok(FVal::Err("#NUM!")); }
+                let low=lo.ceil() as i64; let high=hi.floor() as i64;
+                let seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos() as u64).unwrap_or(0);
+                let mut x=seed ^ (low as u64).rotate_left(17) ^ (high as u64);
+                x^=x>>12; x^=x<<25; x^=x>>27;
+                let span=(high as i128-low as i128+1) as u64;
+                Ok(FVal::Num((low as i128+(x.wrapping_mul(0x2545F4914F6CDD1D) % span) as i128) as f64))
+            }
+            "STDEV.S" | "STDEV.P" | "VAR.S" | "VAR.P" => {
+                let values=match self.collect_numbers(&args) {Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let sample=name.ends_with(".S");
+                if values.is_empty() || (sample && values.len()<2) { return Ok(FVal::Err("#DIV/0!")); }
+                let mean=values.iter().sum::<f64>()/values.len() as f64;
+                let divisor=if sample {(values.len()-1) as f64} else {values.len() as f64};
+                let variance=values.iter().map(|v|(v-mean).powi(2)).sum::<f64>()/divisor;
+                Ok(number_result(if name.starts_with("STDEV") {variance.sqrt()} else {variance}))
+            }
+            "LARGE" | "SMALL" => {
+                if args.len()!=2 { return Ok(FVal::Err("#VALUE!")); }
+                let mut values=match self.collect_numbers(std::slice::from_ref(&args[0])) {Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let Some(karg)=scalar_arg(&args,1) else {return Ok(FVal::Err("#VALUE!"));};
+                let Ok(k)=karg.as_num() else {return Ok(FVal::Err("#VALUE!"));};
+                if k<1.0 || k.fract()!=0.0 || k>values.len() as f64 {return Ok(FVal::Err("#NUM!"));}
+                values.sort_by(f64::total_cmp);
+                let index=k as usize-1;
+                Ok(FVal::Num(if name=="SMALL" {values[index]} else {values[values.len()-1-index]}))
+            }
+            "RANK.EQ" => {
+                if !(2..=3).contains(&args.len()) {return Ok(FVal::Err("#VALUE!"));}
+                let Some(number)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(number)=number.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                let values=match self.collect_numbers(std::slice::from_ref(&args[1])) {Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                let order=match args.get(2) {Some(EvalArg::Val(v))=>v.as_num().unwrap_or(0.0),Some(_)=>return Ok(FVal::Err("#VALUE!")),None=>0.0};
+                if order!=0.0 && order!=1.0 {return Ok(FVal::Err("#VALUE!"));}
+                let rank=1+values.iter().filter(|v|if order==0.0 {**v>number} else {**v<number}).count();
+                Ok(FVal::Num(rank as f64))
+            }
+            "PERCENTILE.INC" | "QUARTILE.INC" => {
+                let expected=if name=="PERCENTILE.INC" {2} else {2};
+                if args.len()!=expected {return Ok(FVal::Err("#VALUE!"));}
+                let mut values=match self.collect_numbers(std::slice::from_ref(&args[0])) {Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                if values.is_empty() {return Ok(FVal::Err("#NUM!"));}
+                let Some(karg)=scalar_arg(&args,1) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(mut k)=karg.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                if name=="QUARTILE.INC" {if k<0.0||k>4.0||k.fract()!=0.0{return Ok(FVal::Err("#NUM!"));} k/=4.0;}
+                if !(0.0..=1.0).contains(&k) {return Ok(FVal::Err("#NUM!"));}
+                values.sort_by(f64::total_cmp);
+                let position=k*(values.len()-1) as f64;
+                let low=position.floor() as usize; let high=position.ceil() as usize;
+                Ok(FVal::Num(values[low]+(values[high]-values[low])*(position-low as f64)))
+            }
+            "AVERAGEA" => {
+                let values=self.collect_all_values(&args);
+                let mut sum=0.0; let mut count=0usize;
+                for value in values {match value {
+                    FVal::Num(n)=>{sum+=n;count+=1;}
+                    FVal::Bool(b)=>{sum+=if b {1.0}else{0.0};count+=1;}
+                    FVal::Text(_)=>count+=1,
+                    FVal::Err(e)=>return Ok(FVal::Err(e)),
+                    FVal::Empty=>{}
+                }}
+                Ok(if count==0 {FVal::Err("#DIV/0!")} else {number_result(sum/count as f64)})
+            }
+            "SUBTOTAL" => {
+                if args.len()<2 {return Ok(FVal::Err("#VALUE!"));}
+                let Some(codearg)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
+                let Ok(code)=codearg.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                let code=code as u16;
+                let code=if code>=101 {code-100} else {code};
+                let data=&args[1..];
+                match code {
+                    1|7|10 => {
+                        let vals=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                        if vals.is_empty(){return Ok(FVal::Err("#DIV/0!"));}
+                        let mean=vals.iter().sum::<f64>()/vals.len() as f64;
+                        let variance=vals.iter().map(|v|(v-mean).powi(2)).sum::<f64>()/(if code==1 {if vals.len()<2{return Ok(FVal::Err("#DIV/0!"));}(vals.len()-1) as f64}else{vals.len() as f64});
+                        Ok(FVal::Num(if code==1||code==7 {variance.sqrt()} else {variance}))
+                    }
+                    2=>Ok(FVal::Num(self.collect_numbers(data).map_err(|e|e).unwrap_or_default().len() as f64)),
+                    3=>Ok(FVal::Num(self.collect_all_values(data).len() as f64)),
+                    4|5=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(FVal::Num(if code==4 {v.into_iter().reduce(f64::max).unwrap_or(0.0)}else{v.into_iter().reduce(f64::min).unwrap_or(0.0)}))},
+                    6=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().product()))},
+                    9=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().sum()))},
+                    11=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};if v.len()<2{return Ok(FVal::Err("#DIV/0!"));}let mean=v.iter().sum::<f64>()/v.len() as f64;Ok(number_result(v.iter().map(|x|(x-mean).powi(2)).sum::<f64>()/(v.len()-1) as f64))},
+                    _=>Ok(FVal::Err("#VALUE!"))
+                }
+            }
             "PRODUCT" => Ok(match self.collect_numbers(&args) {
                 Ok(numbers) => FVal::Num(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
                 Err(error) => FVal::Err(error),
