@@ -17,7 +17,7 @@ impl FVal {
             FVal::Num(n) => Ok(*n),
             FVal::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             FVal::Empty => Ok(0.0),
-            FVal::Text(s) => s.trim().parse::<f64>().map_err(|_| "#VALUE!"),
+            FVal::Text(s) => parse_excel_number(s).ok_or("#VALUE!"),
             FVal::Err(e) => Err(e),
         }
     }
@@ -28,13 +28,10 @@ impl FVal {
             FVal::Num(n) => Ok(*n != 0.0),
             FVal::Empty => Ok(false),
             FVal::Text(s) => {
-                if s.eq_ignore_ascii_case("true") {
-                    Ok(true)
-                } else if s.eq_ignore_ascii_case("false") {
-                    Ok(false)
-                } else {
-                    Err("#VALUE!")
-                }
+                if s.trim().eq_ignore_ascii_case("true") { Ok(true) }
+                else if s.trim().eq_ignore_ascii_case("false") { Ok(false) }
+                else if let Some(number) = parse_excel_number(s) { Ok(number != 0.0) }
+                else { Err("#VALUE!") }
             }
             FVal::Err(e) => Err(e),
         }
@@ -55,24 +52,25 @@ impl FVal {
     }
 }
 
+fn parse_excel_number(input: &str) -> Option<f64> {
+    let mut text = input.trim().replace("$", "").replace("€", "").replace("£", "").replace("¥", "");
+    if text.is_empty() { return None; }
+    let percent = text.ends_with('%');
+    if percent { text.pop(); }
+    text.retain(|ch| ch != ',' && !ch.is_whitespace());
+    let value = text.parse::<f64>().ok()?;
+    if !value.is_finite() { return None; }
+    let value = if percent { value / 100.0 } else { value };
+    value.is_finite().then_some(value)
+}
+fn number_result(value: f64) -> FVal {
+    if !value.is_finite() { FVal::Err("#NUM!") } else { FVal::Num(value) }
+}
 fn clean_float(f: f64) -> String {
-    if f.is_nan() {
-        return "#NUM!".to_string();
-    }
-    if f.is_infinite() {
-        return "#DIV/0!".to_string();
-    }
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{:.0}", f)
-    } else {
-        let s = format!("{:.10}", f);
-        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" {
-            "0".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    }
+    debug_assert!(f.is_finite());
+    if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.0}", f) }
+    else if f == 0.0 { "0".to_string() }
+    else { format!("{}", f) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,9 +100,14 @@ enum Tok {
 }
 
 fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
+    const MAX_FORMULA_BYTES: usize = 64 * 1024;
+    const MAX_TOKENS: usize = 10_000;
+    const MAX_PAREN_DEPTH: usize = 128;
+    if expr.len() > MAX_FORMULA_BYTES { return Err(()); }
     let mut tokens = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
+    let mut paren_depth = 0usize;
 
     while i < chars.len() {
         let c = chars[i];
@@ -260,6 +263,14 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 tokens.push(Tok::Ident(s));
             }
             _ => return Err(()),
+        }
+        if let Some(last) = tokens.last() {
+            if tokens.len() > MAX_TOKENS { return Err(()); }
+            match last {
+                Tok::LParen => { paren_depth += 1; if paren_depth > MAX_PAREN_DEPTH { return Err(()); } }
+                Tok::RParen => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
         }
     }
     Ok(tokens)
@@ -431,9 +442,9 @@ impl<'a> Evaluator<'a> {
             return Ok(FVal::Err("#REF!"));
         };
         if let Some(formula) = sheet.formulas.get(&(r, c)).cloned() {
-            if !self.visiting.insert(key) {
-                return Ok(FVal::Err("#CYCLE!"));
-            }
+            if self.visiting.contains(&key) { return Ok(FVal::Err("#CYCLE!")); }
+            if self.visiting.len() >= 512 { return Ok(FVal::Err("#NUM!")); }
+            self.visiting.insert(key);
             let previous_sheet = self.current_sheet_idx;
             let previous_formula = self.current_formula;
             self.current_sheet_idx = sheet_idx;
@@ -555,7 +566,7 @@ impl<'a> Evaluator<'a> {
             *p += 1;
             let right = self.parse_mul_div(t, p)?;
             left = match (left.as_num(), right.as_num()) {
-                (Ok(a), Ok(b)) => FVal::Num(if is_add { a + b } else { a - b }),
+                (Ok(a), Ok(b)) => number_result(if is_add { a + b } else { a - b }),
                 (Err(e), _) | (_, Err(e)) => FVal::Err(e),
             };
         }
@@ -574,13 +585,9 @@ impl<'a> Evaluator<'a> {
             let right = self.parse_pow(t, p)?;
             left = match (left.as_num(), right.as_num()) {
                 (Ok(a), Ok(b)) => {
-                    if is_mul {
-                        FVal::Num(a * b)
-                    } else if b == 0.0 {
-                        FVal::Err("#DIV/0!")
-                    } else {
-                        FVal::Num(a / b)
-                    }
+                    if is_mul { number_result(a * b) }
+                    else if b == 0.0 { FVal::Err("#DIV/0!") }
+                    else { number_result(a / b) }
                 }
                 (Err(e), _) | (_, Err(e)) => FVal::Err(e),
             };
@@ -594,7 +601,7 @@ impl<'a> Evaluator<'a> {
             *p += 1;
             let right = self.parse_pow(t, p)?;
             return match (left.as_num(), right.as_num()) {
-                (Ok(a), Ok(b)) => Ok(FVal::Num(a.powf(b))),
+                (Ok(a), Ok(b)) => Ok(number_result(a.powf(b))),
                 (Err(e), _) | (_, Err(e)) => Ok(FVal::Err(e)),
             };
         }
@@ -1971,6 +1978,9 @@ fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
 }
 
 fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
+    if let FVal::Err(expected) = criteria {
+        return matches!(value, FVal::Err(actual) if actual.eq_ignore_ascii_case(expected));
+    }
     if let FVal::Err(_) = value { return false; }
     let raw = criteria.as_text();
     let (operator, expected) = if let Some(rest) = raw.strip_prefix(">=") {
@@ -1989,12 +1999,12 @@ fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
         ("=", raw.as_str())
     };
 
-    let expected_number = expected.trim().parse::<f64>().ok();
+    let expected_number = parse_excel_number(expected);
     let actual_number = match value {
         FVal::Num(number) => Some(*number),
         FVal::Bool(boolean) => Some(if *boolean { 1.0 } else { 0.0 }),
         FVal::Empty => Some(0.0),
-        FVal::Text(text) => text.trim().parse::<f64>().ok(),
+        FVal::Text(text) => parse_excel_number(text),
         FVal::Err(_) => None,
     };
     if let (Some(actual), Some(wanted)) = (actual_number, expected_number) {
@@ -2059,29 +2069,24 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
-    match (a, b) {
-        (FVal::Num(left), FVal::Num(right)) => left.partial_cmp(right),
-        (FVal::Bool(left), FVal::Bool(right)) => Some(left.cmp(right)),
-        (FVal::Empty, FVal::Empty) => Some(std::cmp::Ordering::Equal),
-        _ => Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase())),
+    use std::cmp::Ordering;
+    let rank = |v: &FVal| match v { FVal::Num(_) | FVal::Empty => 0, FVal::Text(_) => 1, FVal::Bool(_) => 2, FVal::Err(_) => 3 };
+    match (a,b) {
+        (FVal::Num(x),FVal::Num(y)) => x.partial_cmp(y),
+        (FVal::Num(x),FVal::Empty) => x.partial_cmp(&0.0),
+        (FVal::Empty,FVal::Num(y)) => 0.0f64.partial_cmp(y),
+        (FVal::Empty,FVal::Empty) => Some(Ordering::Equal),
+        (FVal::Text(x),FVal::Text(y)) => Some(x.to_lowercase().cmp(&y.to_lowercase())),
+        (FVal::Bool(x),FVal::Bool(y)) => Some(x.cmp(y)),
+        _ => { let (ra,rb)=(rank(a),rank(b)); if ra!=rb {Some(ra.cmp(&rb))}
+            else if ra==0 { let x=match a {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; let y=match b {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; x.partial_cmp(&y) }
+            else {Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase()))} }
     }
 }
-
 fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
-    if let FVal::Err(e) = a {
-        return FVal::Err(e);
-    }
-    if let FVal::Err(e) = b {
-        return FVal::Err(e);
-    }
-    let ord = match (a, b) {
-        (FVal::Num(na), FVal::Num(nb)) => na.partial_cmp(nb),
-        (FVal::Num(na), FVal::Empty) => na.partial_cmp(&0.0),
-        (FVal::Empty, FVal::Num(nb)) => 0.0f64.partial_cmp(nb),
-        (FVal::Empty, FVal::Empty) => Some(std::cmp::Ordering::Equal),
-        (FVal::Bool(ba), FVal::Bool(bb)) => Some(ba.cmp(bb)),
-        _ => Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase())),
-    };
+    if let FVal::Err(e)=a {return FVal::Err(e);}
+    if let FVal::Err(e)=b {return FVal::Err(e);}
+    let ord = compare_fvals(a,b);
     let Some(o) = ord else {
         return FVal::Bool(false);
     };
@@ -2109,10 +2114,11 @@ fn apply_formula_results(
             if sheet.rows[r].len() <= c { sheet.rows[r].resize_with(c + 1, CellValue::default); }
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
+                FVal::Num(n) if !n.is_finite() => ("#NUM!".to_string(), CellKind::Error),
                 FVal::Num(n) => (clean_float(*n), CellKind::Number),
                 FVal::Text(s) => (s.clone(), CellKind::Text),
                 FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
-                FVal::Empty => ("0".to_string(), CellKind::Number),
+                FVal::Empty => (String::new(), CellKind::Empty),
                 FVal::Err(e) => ((*e).to_string(), CellKind::Error),
             };
             sheet.rows[r][c] = CellValue { text, kind, style_idx, date_serial: None };
