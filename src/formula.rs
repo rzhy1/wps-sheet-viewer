@@ -67,10 +67,14 @@ fn number_result(value: f64) -> FVal {
     if !value.is_finite() { FVal::Err("#NUM!") } else { FVal::Num(value) }
 }
 fn clean_float(f: f64) -> String {
-    debug_assert!(f.is_finite());
-    if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.0}", f) }
-    else if f == 0.0 { "0".to_string() }
-    else { format!("{}", f) }
+    debug_assert!(f.is_finite(), "non-finite values must be represented by FVal::Err");
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{:.0}", f)
+    } else {
+        let formatted = format!("{:.10}", f);
+        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" { "0".to_string() } else { trimmed.to_string() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -756,8 +760,6 @@ impl<'a> Evaluator<'a> {
                     EvalArg::Range{..}=>Err("#VALUE!"),
                 };
                 loop {
-                    if t.get(*p)!=Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
-                    *p+=1;
                     if condition==Ok(true) {
                         let selected=if matches!(t.get(*p),Some(Tok::Comma|Tok::RParen)) {FVal::Err("#VALUE!")}
                             else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")}};
@@ -782,8 +784,6 @@ impl<'a> Evaluator<'a> {
             }
             "CHOOSE" => {
                 let index=match first {EvalArg::Val(v)=>v.as_num(),_=>Err("#VALUE!")};
-                if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
-                *p+=1;
                 let index=match index {Ok(n) if n.is_finite() && n.fract()==0.0 && n>=1.0=>n as usize,_=>{self.skip_remaining_fn_args(t,p)?;return Ok(FVal::Err("#VALUE!"));}};
                 for _ in 1..index {
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#VALUE!"));}
@@ -796,8 +796,6 @@ impl<'a> Evaluator<'a> {
             }
             "SWITCH" => {
                 let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..}=>return Ok(FVal::Err("#VALUE!"))};
-                if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
-                *p+=1;
                 loop {
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#N/A"));}
                     let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
