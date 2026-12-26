@@ -1840,4 +1840,42 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[4][3].text, "2");
     }
 
+    #[test]
+    fn evaluates_common_math_and_text_functions() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=ROUNDUP(1.231,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=ROUNDDOWN(-1.239,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=TRUNC(-1.239,2)");
+        set_formula(&mut workbook.sheets[idx], 0, 3, "=SQRT(81)");
+        set_formula(&mut workbook.sheets[idx], 0, 4, "=POWER(2,8)");
+        set_formula(&mut workbook.sheets[idx], 0, 5, "=LOG(1000)");
+        set_formula(&mut workbook.sheets[idx], 0, 6, "=LEFT(\"Spreadsheet\",5)");
+        set_formula(&mut workbook.sheets[idx], 0, 7, "=RIGHT(\"Spreadsheet\",4)");
+        set_formula(&mut workbook.sheets[idx], 0, 8, "=MID(\"Spreadsheet\",6,3)");
+        set_formula(&mut workbook.sheets[idx], 0, 9, "=PROPER(\"hello WORLD\")");
+        set_formula(&mut workbook.sheets[idx], 0, 10, "=FIND(\"sheet\",\"Spreadsheet\")");
+        set_formula(&mut workbook.sheets[idx], 0, 11, "=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)");
+        set_formula(&mut workbook.sheets[idx], 0, 12, "=ISNUMBER(123)");
+        set_formula(&mut workbook.sheets[idx], 0, 13, "=ISNA(NA())");
+
+        recalculate_workbook(&mut workbook);
+
+        let row = &workbook.sheets[idx].rows[0];
+        assert_eq!(row[0].text, "1.24");
+        assert_eq!(row[1].text, "-1.23");
+        assert_eq!(row[2].text, "-1.23");
+        assert_eq!(row[3].text, "9");
+        assert_eq!(row[4].text, "256");
+        assert_eq!(row[5].text, "3");
+        assert_eq!(row[6].text, "Sprea");
+        assert_eq!(row[7].text, "heet");
+        assert_eq!(row[8].text, "she");
+        assert_eq!(row[9].text, "Hello World");
+        assert_eq!(row[10].text, "2");
+        assert_eq!(row[11].text, "a-b-x");
+        assert_eq!(row[12].text, "TRUE");
+        assert_eq!(row[13].text, "TRUE");
+    }
+
 }
