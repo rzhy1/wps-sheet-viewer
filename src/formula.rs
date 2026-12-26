@@ -750,23 +750,31 @@ impl<'a> Evaluator<'a> {
         *p += 1;
         match name {
             "IFS" => {
+                let mut condition=match first {
+                    EvalArg::Val(v)=>v.as_bool(),
+                    EvalArg::Range{..}=>Err("#VALUE!"),
+                };
                 loop {
-                    if t.get(*p)==Some(&Tok::RParen) { return Ok(FVal::Err("#N/A")); }
-                    let condition=match self.parse_fn_arg(t,p)? {
-                        EvalArg::Val(v)=>v.as_bool(),
-                        EvalArg::Range{..}=>Err("#VALUE!"),
-                    };
                     if t.get(*p)!=Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
                     *p+=1;
                     if condition==Ok(true) {
-                        let selected=if t.get(*p)==Some(&Tok::Comma|&Tok::RParen) {FVal::Err("#VALUE!")}
+                        let selected=if matches!(t.get(*p),Some(Tok::Comma|Tok::RParen)) {FVal::Err("#VALUE!")}
                             else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")}};
                         self.skip_remaining_fn_args(t,p)?;
                         return Ok(selected);
                     }
+                    if condition.is_err() {
+                        let error=condition.err().unwrap_or("#VALUE!");
+                        self.skip_fn_argument(t,p)?;
+                        self.skip_remaining_fn_args(t,p)?;
+                        return Ok(FVal::Err(error));
+                    }
                     self.skip_fn_argument(t,p)?;
-                    if t.get(*p)==Some(&Tok::Comma) { *p+=1; }
-                    else { return Ok(match condition {Err(e)=>FVal::Err(e),_=>FVal::Err("#N/A")}); }
+                    if t.get(*p)==Some(&Tok::RParen) { return Ok(FVal::Err("#N/A")); }
+                    condition=match self.parse_fn_arg(t,p)? {
+                        EvalArg::Val(v)=>v.as_bool(),
+                        EvalArg::Range{..}=>Err("#VALUE!"),
+                    };
                 }
             }
             "CHOOSE" => {
