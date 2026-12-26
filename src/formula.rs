@@ -2318,6 +2318,10 @@ mod ref_error_tests {
             set_formula(sheet, 2, 3, "=AVERAGEIF(A1:A4,\">1\",B1:B4)");
             set_formula(sheet, 3, 3, "=SUMIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
             set_formula(sheet, 4, 3, "=COUNTIFS(A1:A4,\">=2\",C1:C4,\"a*\")");
+            set_formula(sheet, 5, 3, "=AVERAGEIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 6, 3, "=MAXIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 7, 3, "=MINIFS(B1:B4,A1:A4,\">1\",C1:C4,\"a*\")");
+            set_formula(sheet, 8, 3, "=COUNTIF(C1:C4,\"a*\")");
         }
 
         recalculate_workbook(&mut workbook);
@@ -2328,6 +2332,10 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[2][3].text, "30");
         assert_eq!(sheet.rows[3][3].text, "60");
         assert_eq!(sheet.rows[4][3].text, "2");
+        assert_eq!(sheet.rows[5][3].text, "30");
+        assert_eq!(sheet.rows[6][3].text, "40");
+        assert_eq!(sheet.rows[7][3].text, "20");
+        assert_eq!(sheet.rows[8][3].text, "3");
     }
 
     #[test]
