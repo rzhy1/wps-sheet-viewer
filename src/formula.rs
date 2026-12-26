@@ -2485,3 +2485,165 @@ mod ref_error_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod formula_conformance_matrix_tests {
+    use super::recalculate_workbook;
+    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+
+    fn new_sheet() -> (WorkbookData, usize) {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Conformance".to_string();
+        workbook.sheets.push(sheet);
+        (workbook, 0)
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn aggregation_functions_handle_numbers_text_and_blank_cells() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "2");
+            set_value(sheet, 1, 0, "3");
+            sheet.rows[1][0].kind = CellKind::Text;
+            set_value(sheet, 3, 0, "4");
+
+            for (row, formula) in [
+                (0, "=SUM(A1:A4)"),
+                (1, "=AVERAGE(A1:A4)"),
+                (2, "=COUNT(A1:A4)"),
+                (3, "=COUNTA(A1:A4)"),
+                (4, "=COUNTBLANK(A1:A4)"),
+                (5, "=MIN(A1:A4)"),
+                (6, "=MAX(A1:A4)"),
+                (7, "=MEDIAN(A1:A4)"),
+                (8, "=PRODUCT(A1:A4)"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["6", "3", "2", "3", "1", "2", "4", "3", "8"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn logical_and_error_predicate_functions_cover_common_error_types() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "#N/A");
+            sheet.rows[0][0].kind = CellKind::Error;
+            for (row, formula) in [
+                (0, "=IFERROR(A1,7)"),
+                (1, "=IFNA(A1,8)"),
+                (2, "=ISERROR(A1)"),
+                (3, "=ISERR(1/0)"),
+                (4, "=ISNA(A1)"),
+                (5, "=AND(TRUE,1,NOT(FALSE))"),
+                (6, "=OR(FALSE,0,1)"),
+                (7, "=NOT(0)"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["7", "8", "TRUE", "TRUE", "TRUE", "TRUE", "TRUE", "TRUE"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn text_functions_support_unicode_case_and_instance_replacement() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, formula) in [
+                (0, "=LEN(\"中文A\")"),
+                (1, "=LEFT(\"中文A\",2)"),
+                (2, "=RIGHT(\"中文A\",1)"),
+                (3, "=MID(\"中文A\",2,2)"),
+                (4, "=LOWER(\"AbC\")"),
+                (5, "=UPPER(\"aBc\")"),
+                (6, "=EXACT(\"Ab\",\"ab\")"),
+                (7, "=SEARCH(\"S\",\"Spreadsheet\")"),
+                (8, "=FIND(\"S\",\"Spreadsheet\")"),
+                (9, "=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)"),
+                (10, "=REPLACE(\"abcdef\",2,3,\"X\")"),
+                (11, "=REPT(\"ab\",3)"),
+                (12, "=VALUE(\" 12.5 \")"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["3", "中文", "A", "文A", "abc", "ABC", "FALSE", "1", "1", "a-b-x", "aXef", "ababab", "12.5"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn date_functions_cover_weekdays_holidays_and_serial_arithmetic() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_formula(sheet, 0, 2, "=DAYS(DATE(2024,3,10),DATE(2024,3,1))");
+            set_formula(sheet, 1, 2, "=WEEKDAY(DATE(2024,3,3),2)");
+            set_formula(sheet, 2, 2, "=NETWORKDAYS(DATE(2024,3,1),DATE(2024,3,8),DATE(2024,3,4))");
+            set_formula(sheet, 3, 2, "=WORKDAY(DATE(2024,3,1),2,DATE(2024,3,4))");
+            set_formula(sheet, 4, 2, "=TIME(25,0,0)");
+            set_formula(sheet, 5, 2, "=MINUTE(TIME(12,34,56))");
+            set_formula(sheet, 6, 2, "=SECOND(TIME(12,34,56))");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["9", "7", "5", "45356", "0.0416666667", "34", "56"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn lookup_functions_return_not_available_for_missing_exact_matches() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "A");
+            set_value(sheet, 0, 1, "10");
+            set_value(sheet, 1, 0, "B");
+            set_value(sheet, 1, 1, "20");
+            set_formula(sheet, 0, 3, "=VLOOKUP(\"Z\",A1:B2,2,FALSE)");
+            set_formula(sheet, 1, 3, "=MATCH(\"Z\",A1:A2,0)");
+            set_formula(sheet, 2, 3, "=INDEX(B1:B2,3)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        for row in 0..3 {
+            assert_eq!(sheet.rows[row][3].kind, CellKind::Error);
+            assert_eq!(sheet.rows[row][3].text, "#N/A", "lookup error mismatch at D{}", row + 1);
+        }
+    }
+}
