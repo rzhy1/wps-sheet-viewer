@@ -7041,6 +7041,42 @@ mod export_fallback_regression_tests {
     use crate::model::{CellValue, SheetData};
 
     #[test]
+    fn repository_root_1_et_roundtrips_l317_style_without_loss() {
+        let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("1.et");
+        assert!(source_path.is_file(), "repository regression fixture 1.et is missing");
+        let workbook = load_spreadsheet(&source_path).expect("load repository root 1.et");
+        let sheet_index = workbook.sheets.iter().position(|sheet| {
+            sheet.name.trim() == "零号工程量清单计量支付明细表"
+        }).expect("target worksheet is missing from 1.et");
+        let source_sheet = &workbook.sheets[sheet_index];
+        let source_cell = source_sheet.rows.get(316)
+            .and_then(|row| row.get(11))
+            .expect("target cell L317 is missing from 1.et");
+        let source_style = source_sheet.style_of(source_cell.style_idx).clone();
+
+        let output = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_1_et_l317_{}.xlsx",
+            std::process::id()
+        ));
+        let layouts: Vec<_> = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect();
+        save_workbook_xlsx_safe(&workbook, &layouts, &output, false)
+            .expect("1.et -> XLSX export must pass style validation");
+        let reopened = load_spreadsheet(&output).expect("reopen 1.et roundtrip XLSX");
+        let reopened_sheet = reopened.sheets.iter().find(|sheet| {
+            sheet.name.trim() == "零号工程量清单计量支付明细表"
+        }).expect("target worksheet missing after XLSX roundtrip");
+        let reopened_cell = reopened_sheet.rows.get(316)
+            .and_then(|row| row.get(11))
+            .expect("target cell L317 missing after XLSX roundtrip");
+        let reopened_style = reopened_sheet.style_of(reopened_cell.style_idx);
+        assert!(
+            style_is_preserved(&source_style, reopened_style),
+            "L317 style changed: source={source_style:#?}, reopened={reopened_style:#?}"
+        );
+        let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
     fn unresolved_external_ref_uses_cached_value_or_blank_default() {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![
