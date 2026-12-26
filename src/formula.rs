@@ -386,6 +386,10 @@ fn extract_static_dependencies(
 /// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
 #[derive(Default)]
 pub struct FormulaDependencyGraph {
+    /// 静态依赖：由完整公式 token 流提取，覆盖惰性分支。
+    static_dependents: HashMap<CellKey, HashSet<CellKey>>,
+    static_range_dependents: HashSet<RangeDependency>,
+    /// 动态依赖：由实际求值过程补充，兼容静态扫描未覆盖的表达式形态。
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
     cache: HashMap<CellKey, Result<FVal, ()>>,
@@ -2123,6 +2127,8 @@ pub fn recalculate_workbook_with_graph(
         .collect();
 
     graph.cache.clear();
+    graph.static_dependents.clear();
+    graph.static_range_dependents.clear();
     graph.dependents.clear();
     graph.range_dependents.clear();
 
@@ -2136,8 +2142,8 @@ pub fn recalculate_workbook_with_graph(
                 workbook,
                 (sheet_idx, row, col),
                 formula,
-                &mut graph.dependents,
-                &mut graph.range_dependents,
+                &mut graph.static_dependents,
+                &mut graph.static_range_dependents,
             );
         }
     }
@@ -2188,23 +2194,28 @@ pub fn recalculate_workbook_incremental(
     let mut affected = HashSet::new();
     let mut pending = vec![(changed_sheet, changed_row, changed_col)];
     while let Some(key) = pending.pop() {
-        if let Some(dependents) = graph.dependents.get(&key) {
-            for &dependent in dependents {
-                if workbook.sheets.get(dependent.0)
-                    .is_some_and(|sheet| sheet.formulas.contains_key(&(dependent.1, dependent.2)))
-                    && affected.insert(dependent)
-                {
-                    pending.push(dependent);
+        // 静态依赖是主要失效依据；动态依赖作为补充，两者共同传播传递依赖。
+        for dependency_map in [&graph.static_dependents, &graph.dependents] {
+            if let Some(dependents) = dependency_map.get(&key) {
+                for &dependent in dependents {
+                    if workbook.sheets.get(dependent.0)
+                        .is_some_and(|sheet| sheet.formulas.contains_key(&(dependent.1, dependent.2)))
+                        && affected.insert(dependent)
+                    {
+                        pending.push(dependent);
+                    }
                 }
             }
         }
-        for &(formula, sheet_idx, r0, c0, r1, c1) in &graph.range_dependents {
-            if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
-                && workbook.sheets.get(formula.0)
-                    .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
-                && affected.insert(formula)
-            {
-                pending.push(formula);
+        for range_map in [&graph.static_range_dependents, &graph.range_dependents] {
+            for &(formula, sheet_idx, r0, c0, r1, c1) in range_map {
+                if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
+                    && workbook.sheets.get(formula.0)
+                        .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
+                    && affected.insert(formula)
+                {
+                    pending.push(formula);
+                }
             }
         }
     }
@@ -3062,6 +3073,8 @@ mod static_dependency_tests {
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
         let (log_row, log_col) = crate::theme::parse_excel_coord("LOG10").unwrap();
         assert!(!graph.dependents.contains_key(&(sheet, log_row, log_col)));
+        assert!(graph.static_dependents.is_empty());
+        assert!(graph.static_range_dependents.is_empty());
         assert!(graph.dependents.is_empty());
         assert!(graph.range_dependents.is_empty());
         assert_eq!(workbook.sheets[sheet].rows[0][0].text, "2");
