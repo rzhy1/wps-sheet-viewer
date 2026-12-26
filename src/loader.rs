@@ -53,6 +53,8 @@ struct BiffStyleData {
     hidden_rows_by_sheet: HashMap<String, HashSet<usize>>,
     row_styles_by_sheet: HashMap<String, HashMap<usize, (usize, usize, u16)>>,
     unresolvable_formula_cells_by_sheet: HashMap<String, HashSet<(usize, usize)>>,
+    /// 上述无法解析的公式单元格在 BIFF FORMULA 记录中的缓存结果。
+    cached_formula_values_by_sheet: HashMap<String, HashMap<(usize, usize), BiffCachedResult>>,
     has_external_supbooks: bool,
     external_workbook_links: Vec<ExternalWorkbookLink>,
     extern_sheet_refs: Vec<(u16, u16, u16)>,
@@ -62,6 +64,84 @@ struct BiffStyleData {
     unresolved_defined_name_count: usize,
     freeze_panes_by_sheet: HashMap<String, (usize, usize)>,
     auto_filter_ranges_by_sheet: HashMap<String, AutoFilterRange>,
+}
+
+/// BIFF FORMULA 记录中缓存的公式结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BiffCachedResult {
+    Number(f64),
+    Bool(bool),
+    Error(&'static str),
+    Empty,
+}
+
+/// 按 MS-XLS FormulaValue 结构解析缓存结果：
+/// 末两字节为 0xFF 0xFF 时首字节是类型（0 字符串 / 1 布尔 / 2 错误 / 3 空），否则是 IEEE 双精度数值。
+fn biff_formula_cached_result(payload: &[u8]) -> Option<BiffCachedResult> {
+    let bytes = payload.get(6..14)?;
+    if bytes[6] == 0xFF && bytes[7] == 0xFF {
+        return match bytes[0] {
+            1 => Some(BiffCachedResult::Bool(bytes[2] != 0)),
+            2 => Some(BiffCachedResult::Error(biff_error_text(bytes[2]))),
+            3 => Some(BiffCachedResult::Empty),
+            _ => None,
+        };
+    }
+    let value = f64::from_le_bytes(bytes.try_into().ok()?);
+    value.is_finite().then_some(BiffCachedResult::Number(value))
+}
+
+/// BIFF 错误码对应的显示文本。
+fn biff_error_text(code: u8) -> &'static str {
+    match code {
+        0x00 => "#NULL!",
+        0x07 => "#DIV/0!",
+        0x0F => "#VALUE!",
+        0x1D => "#NAME?",
+        0x24 => "#NUM!",
+        0x2A => "#N/A",
+        0x2B => "#GETTING_DATA",
+        _ => "#REF!",
+    }
+}
+
+/// 把缓存数值转成显示文本（整数不带小数点，其余最多保留 10 位并去掉尾随 0）。
+fn format_plain_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{}", value as i64);
+    }
+    let text = format!("{value:.10}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 粗略判断数字格式是否属于日期/时间类型，用于把缓存数值还原成日期单元格。
+fn looks_like_date_num_fmt(fmt: &str) -> bool {
+    let lower = fmt.to_ascii_lowercase();
+    let stripped: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '"' | '[' | ']' | '\\'))
+        .collect();
+    if stripped.contains("general") {
+        return false;
+    }
+    stripped.contains('y')
+        || stripped.contains('d')
+        || (stripped.contains('m') && (stripped.contains('/') || stripped.contains('-')))
+        || (stripped.contains('h') && stripped.contains(':'))
+}
+
+/// 纯错误字面量公式（如 `=#REF!`）不是合法 Excel 公式，写回时会破坏文件，需按值写入。
+pub(crate) fn is_error_literal_formula(formula: &str) -> bool {
+    let body = formula.trim().trim_start_matches('=');
+    matches!(
+        body,
+        "#REF!" | "#DIV/0!" | "#N/A" | "#VALUE!" | "#NAME?" | "#NUM!" | "#NULL!" | "#GETTING_DATA"
+    )
 }
 
 fn biff_formula_has_unresolvable_xref(
@@ -848,6 +928,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
     let mut hidden_rows_by_sheet = HashMap::new();
     let mut row_styles_by_sheet = HashMap::new();
     let mut unresolvable_formula_cells_by_sheet = HashMap::new();
+    let mut cached_formula_values_by_sheet = HashMap::new();
     let mut freeze_panes_by_sheet = HashMap::new();
     let mut auto_filter_ranges_by_sheet = HashMap::new();
     for tokens in &raw_filter_name_formulas {
@@ -866,6 +947,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut hidden_rows = HashSet::new();
         let mut row_styles = HashMap::new();
         let mut unresolvable_formula_cells = HashSet::new();
+        let mut cached_formula_values = HashMap::new();
         let mut freeze_panes = None;
         let mut shared_formula_cells = Vec::new();
         let mut unresolvable_shared_ranges = Vec::new();
@@ -885,10 +967,19 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                     cells.insert((row, col), xf);
                     let token_len = biff_u16(payload, 20)? as usize;
                     if let Some(tokens) = payload.get(22..22 + token_len) {
-                        if tokens.first() == Some(&0x01) {
+                        let is_shared = tokens.first() == Some(&0x01);
+                        let unresolvable =
+                            !is_shared && biff_formula_has_unresolvable_xref(tokens, &extern_sheets);
+                        if is_shared {
                             shared_formula_cells.push((row, col));
-                        } else if biff_formula_has_unresolvable_xref(tokens, &extern_sheets) {
+                        } else if unresolvable {
                             unresolvable_formula_cells.insert((row, col));
+                        }
+                        // 无法解析（或所属共享公式组无法解析）时，记录文件里的数值缓存结果，
+                        // 供后续恢复单元格显示值，避免界面出现 #REF!。
+                        // 记录所有公式单元格的缓存结果：公式无法解码时用它还原显示值。
+                        if let Some(value) = biff_formula_cached_result(payload) {
+                            cached_formula_values.insert((row, col), value);
                         }
                     }
                 }
@@ -996,6 +1087,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         }
         cells_by_sheet.insert(sheet_name.clone(), cells);
         unresolvable_formula_cells_by_sheet.insert(sheet_name.clone(), unresolvable_formula_cells);
+        cached_formula_values_by_sheet.insert(sheet_name.clone(), cached_formula_values);
         row_heights_by_sheet.insert(sheet_name.clone(), row_heights);
         col_widths_by_sheet.insert(sheet_name.clone(), col_widths);
         hidden_cols_by_sheet.insert(sheet_name.clone(), hidden_cols);
@@ -1013,6 +1105,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         hidden_rows_by_sheet,
         row_styles_by_sheet,
         unresolvable_formula_cells_by_sheet,
+        cached_formula_values_by_sheet,
         has_external_supbooks,
         external_workbook_links: supbooks.into_iter().flatten().collect(),
         extern_sheet_refs: extern_sheets.clone(),
@@ -1059,7 +1152,12 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         ));
         if parsed.unresolved_defined_name_count > 0 {
             workbook.risk_info.has_external_links = true;
-            workbook.risk_info.has_unsupported_parts = true;
+            workbook
+                .risk_info
+                .mark_unsupported(&format!(
+                    "{} 个无法解析的命名定义",
+                    parsed.unresolved_defined_name_count
+                ));
             workbook.risk_info.notes.push(format!(
                 "其中 {} 个名称公式引用外部工作簿或包含当前解析器不支持的 BIFF 公式标记，已按 #REF! 保存；这些名称的原始计算语义无法保证。",
                 parsed.unresolved_defined_name_count
@@ -1135,23 +1233,68 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         };
         matched_sheet = true;
         sheet.styles = parsed.styles.clone();
+        let mut recovered_numbers: Vec<(usize, usize, f64)> = Vec::new();
         if let Some(formula_cells) = parsed.unresolvable_formula_cells_by_sheet.get(&sheet.name) {
+            // 这些公式引用了外部工作簿或已失效的引用，本工具无法像 Excel 一样求值。
+            // 改用 BIFF FORMULA 记录里的数值缓存结果恢复显示值，避免界面出现 #REF!。
+            let cached = parsed.cached_formula_values_by_sheet.get(&sheet.name);
             for &(row, col) in formula_cells {
                 if row >= 1_048_576 || col >= 16_384 {
                     continue;
                 }
+                unresolvable_formula_count += 1;
                 if sheet.rows.len() <= row {
                     sheet.rows.resize_with(row + 1, Vec::new);
                 }
                 if sheet.rows[row].len() <= col {
                     sheet.rows[row].resize_with(col + 1, CellValue::default);
                 }
-                sheet.formulas.insert((row, col), "=#REF!".to_string());
-                sheet.rows[row][col].text = "#REF!".to_string();
-                sheet.rows[row][col].kind = CellKind::Error;
-                sheet.rows[row][col].date_serial = None;
+                let Some(result) = cached.and_then(|map| map.get(&(row, col))) else {
+                    // 读不到缓存结果时退回保守行为：按失效引用显示为 #REF! 并保留错误值语义。
+                    let cell = &mut sheet.rows[row][col];
+                    cell.text = "#REF!".to_string();
+                    cell.kind = CellKind::Error;
+                    cell.date_serial = None;
+                    sheet.formulas.insert((row, col), "=#REF!".to_string());
+                    sheet.col_count = sheet.col_count.max(col + 1);
+                    continue;
+                };
+                let cell = &mut sheet.rows[row][col];
+                let mut error_formula = None;
+                match result {
+                    BiffCachedResult::Number(value) => {
+                        cell.text = format_plain_number(*value);
+                        cell.kind = CellKind::Number;
+                        recovered_numbers.push((row, col, *value));
+                    }
+                    BiffCachedResult::Bool(flag) => {
+                        cell.text = if *flag { "TRUE" } else { "FALSE" }.to_string();
+                        cell.kind = CellKind::Bool;
+                    }
+                    BiffCachedResult::Error(text) => {
+                        // 原文件里该公式的缓存结果本身就是错误值（如 #REF!），
+                        // 用等值错误公式保持语义，避免另存为 .xlsx 后退化成普通文本。
+                        cell.text = (*text).to_string();
+                        cell.kind = CellKind::Error;
+                        error_formula = Some(format!("={text}"));
+                    }
+                    BiffCachedResult::Empty => {
+                        cell.text.clear();
+                        cell.kind = CellKind::Empty;
+                    }
+                }
+                cell.date_serial = None;
+                match error_formula {
+                    Some(formula) => {
+                        sheet.formulas.insert((row, col), formula);
+                    }
+                    None => {
+                        // 仅保留缓存结果时，清掉 calamine 生成的近似公式，
+                        // 避免内存值与另存为后的文件值不一致。
+                        sheet.formulas.remove(&(row, col));
+                    }
+                }
                 sheet.col_count = sheet.col_count.max(col + 1);
-                unresolvable_formula_count += 1;
             }
         }
         for (&(row, col), &xf_index) in cell_styles {
@@ -1169,6 +1312,69 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
             }
             sheet.rows[row][col].style_idx = style_idx;
             sheet.col_count = sheet.col_count.max(col + 1);
+        }
+
+        // 缓存数值已经套用单元格格式：若格式是日期/时间，按日期类型显示，避免出现序列号。
+        for (row, col, value) in recovered_numbers {
+            let Some(cell) = sheet.rows.get_mut(row).and_then(|r| r.get_mut(col)) else {
+                continue;
+            };
+            let is_date = sheet
+                .styles
+                .get(cell.style_idx as usize)
+                .and_then(|style| style.num_fmt.as_deref())
+                .is_some_and(looks_like_date_num_fmt);
+            if is_date {
+                cell.kind = CellKind::Date;
+                cell.date_serial = Some(value);
+            }
+        }
+
+        // 公式引用了外部工作簿或已失效引用、无法解码时，用文件里保存的缓存结果还原显示值，
+        // 与 WPS/Excel 打开时的效果一致：不再重算，但直接显示原来的结果。
+        if let Some(cached) = parsed.cached_formula_values_by_sheet.get(&sheet.name) {
+            for (&(row, col), result) in cached {
+                if row >= 1_048_576 || col >= 16_384 {
+                    continue;
+                }
+                if sheet.rows.len() <= row {
+                    sheet.rows.resize_with(row + 1, Vec::new);
+                }
+                if sheet.rows[row].len() <= col {
+                    sheet.rows[row].resize_with(col + 1, CellValue::default);
+                }
+                // 只覆盖错误值或空白显示，避免破坏正常数值/文本/日期的既有显示。
+                let current = &sheet.rows[row][col];
+                let overwritable = matches!(current.kind, CellKind::Error | CellKind::Empty)
+                    || current.text.starts_with('#');
+                if !overwritable {
+                    continue;
+                }
+                let style_idx = current.style_idx as usize;
+                let is_date = sheet
+                    .styles
+                    .get(style_idx)
+                    .and_then(|style| style.num_fmt.as_deref())
+                    .is_some_and(looks_like_date_num_fmt);
+                let cell = &mut sheet.rows[row][col];
+                match result {
+                    BiffCachedResult::Number(value) => {
+                        cell.text = format_plain_number(*value);
+                        cell.kind = CellKind::Number;
+                        cell.date_serial = None;
+                        if is_date {
+                            cell.kind = CellKind::Date;
+                            cell.date_serial = Some(*value);
+                        }
+                    }
+                    BiffCachedResult::Error(text) => {
+                        cell.text = (*text).to_string();
+                        cell.kind = CellKind::Error;
+                    }
+                    _ => continue,
+                }
+                sheet.col_count = sheet.col_count.max(col + 1);
+            }
         }
 
         // BIFF ROW 记录还携带整行默认 XF；只给没有显式单元格格式的格子应用，
@@ -1211,13 +1417,13 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
         workbook.risk_info.external_workbook_links.extend(parsed.external_workbook_links.clone());
     }
     if parsed.has_external_supbooks {
+        // SUPBOOK 即外部引用表，已经由 has_external_links 统一提示，避免重复条目。
         workbook.risk_info.has_external_links = true;
-        workbook.risk_info.has_unsupported_parts = true;
     }
     if unresolvable_formula_count > 0 {
-        workbook.risk_info.has_unsupported_parts = true;
+        workbook.risk_info.external_ref_formula_count = unresolvable_formula_count;
         workbook.risk_info.notes.push(format!(
-            "有 {unresolvable_formula_count} 个 BIFF 公式引用了失效工作表或外部工作簿，已保留公式单元格并规范为 #REF!，避免 Excel 删除公式记录。"
+            "有 {unresolvable_formula_count} 个 BIFF 公式引用外部工作簿或已失效的引用；已保留单元格的原始显示值，但这些单元格不会自动重算。"
         ));
     }
     if row_style_budget_exceeded {
@@ -1571,6 +1777,8 @@ where
                             (raw_formula, false)
                         };
                         if unresolved {
+                            // 外部引用或失效引用无法解码：保留 calamine 给出的等价错误文本（如 =#REF!），
+                            // 保证另存为 .xlsx 后仍是错误值而不是普通文本。
                             unresolved_biff_formula_count += 1;
                         }
                         formulas.insert(
@@ -1620,7 +1828,7 @@ where
     if sheets.iter().any(|sheet| {
         sheet_visibility.get(&sheet.name) == Some(&SheetVisible::VeryHidden)
     }) {
-        risk_info.has_unsupported_parts = true;
+        risk_info.mark_unsupported("VeryHidden 工作表状态");
         risk_info.notes.push(
             "检测到 VeryHidden 工作表；当前界面仅能保留为普通隐藏状态，无法保证写回后仍为 VeryHidden。".to_string(),
         );
@@ -1630,17 +1838,11 @@ where
             "已读取 {defined_names_count} 个命名定义；工作表级作用域将在 BIFF 元数据补齐后写回。"
         ));
     }
-    if unresolved_biff_formula_count > 0 {
+    if unresolved_biff_formula_count > 0 || unsupported_biff_formula_count > 0 {
         risk_info.has_external_links = true;
-        risk_info.has_unsupported_parts = true;
         risk_info.notes.push(format!(
-            "有 {unresolved_biff_formula_count} 个 BIFF 公式或名称引用无法解析，已按 #REF! 标记；相关引用语义无法保证。"
-        ));
-    }
-    if unsupported_biff_formula_count > 0 {
-        risk_info.has_unsupported_parts = true;
-        risk_info.notes.push(format!(
-            "有 {unsupported_biff_formula_count} 个 BIFF 公式无法解码；已保留原单元格缓存结果并跳过公式重写，避免将未知公式错误替换为 #REF!。这些公式不会随输入变化自动重算。"
+            "有 {} 个公式或名称的引用无法在本工具内解析（多为外部工作簿或已失效引用）；已保留单元格的原始显示值，这些位置不会自动重算。",
+            unresolved_biff_formula_count + unsupported_biff_formula_count
         ));
     }
 
@@ -1830,7 +2032,6 @@ pub fn load_spreadsheet(path: &Path) -> Result<WorkbookData, String> {
             let date1904 = wb.has_1904_epoch();
             let mut workbook = extract_from_reader(&mut wb, file_name, fmt, date1904, &merges_map)?;
             let styles_applied = apply_ole2_biff_styles(path, &mut workbook);
-            workbook.risk_info.has_unsupported_parts = true;
             if styles_applied {
                 workbook.risk_info.notes.push(
                     "已从 OLE2/BIFF 工作簿流解析并恢复单元格字体、颜色、填充、边框、对齐及常见数字格式；复杂图案填充以主色近似，其他 BIFF 专有对象仍可能无法无损保留。"
@@ -3292,6 +3493,41 @@ fn restore_defined_name_hidden_xml(path: &Path, defined_names: &[DefinedName]) -
     Ok(())
 }
 
+/// 把 xl/ 下未建模的部件路径转换成用户能看懂的功能名。
+fn unsupported_part_label(part: &str) -> String {
+    let label = if part.starts_with("xl/charts/") {
+        "图表"
+    } else if part.starts_with("xl/drawings/") {
+        "图形/图片对象"
+    } else if part.starts_with("xl/media/") {
+        "图片文件"
+    } else if part.starts_with("xl/pivotTables/") || part.starts_with("xl/pivotCache/") {
+        "数据透视表"
+    } else if part.starts_with("xl/tables/") {
+        "表格（ListObject）"
+    } else if part.starts_with("xl/comments") || part.starts_with("xl/threadedComments") {
+        "批注"
+    } else if part.starts_with("xl/externalLinks/") {
+        "外部工作簿链接"
+    } else if part.contains("vbaProject") {
+        "VBA 宏工程"
+    } else if part.starts_with("xl/embeddings/")
+        || part.starts_with("xl/ctrlProps/")
+        || part.starts_with("xl/activeX/")
+    {
+        "嵌入对象/控件"
+    } else if part.starts_with("xl/customXml/") || part.starts_with("xl/metadata") {
+        "自定义 XML/元数据"
+    } else if part.starts_with("xl/printerSettings/") {
+        "打印机设置"
+    } else if part.starts_with("xl/persons/") {
+        "批注作者信息"
+    } else {
+        return format!("扩展部件（{part}）");
+    };
+    label.to_string()
+}
+
 fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let Ok(file) = File::open(path) else {
         workbook.risk_info.metadata_scan_incomplete = true;
@@ -3366,11 +3602,20 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     | "xl/styles.xml"
                     | "xl/theme/theme1.xml"
                     | "xl/sharedstrings.xml"
+                    // 计算链只是缓存，Excel/WPS 会按需重建，丢失无害。
+                    | "xl/calcChain.xml"
             ) || (name.starts_with("xl/worksheets/sheet")
                 && name.ends_with(".xml")
-                && !name.contains("/_rels/"));
+                && !name.contains("/_rels/"))
+                // 工作表关系文件只描述超链接/表格等引用，对应功能已单独提示。
+                || (name.starts_with("xl/worksheets/_rels/") && name.ends_with(".rels"));
             if name.starts_with("xl/") && !supported_core_part {
-                workbook.risk_info.has_unsupported_parts = true;
+                if name.starts_with("xl/printerSettings/") {
+                    workbook.risk_info.mark_layout_loss("页面设置与打印布局");
+                } else {
+                    let label = unsupported_part_label(name.as_str());
+                    workbook.risk_info.mark_unsupported(&label);
+                }
             }
     }
 
@@ -3430,7 +3675,9 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         workbook.risk_info.metadata_scan_incomplete = true;
     }
     if !meta.very_hidden_sheets.is_empty() {
-        workbook.risk_info.has_unsupported_parts = true;
+        workbook
+            .risk_info
+            .mark_unsupported("VeryHidden 工作表状态");
     }
     workbook.risk_info.defined_names_count = meta.defined_names_count;
     workbook.risk_info.defined_names = meta.defined_names.clone();
@@ -3500,7 +3747,9 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                             sheet.freeze_rows_hint = y_split.unwrap_or(0);
                         } else {
                             // 普通 split pane 不能等同于冻结窗格；当前模型不支持时明确标记风险。
-                            workbook.risk_info.has_unsupported_parts = true;
+                            workbook
+                                .risk_info
+                                .mark_unsupported("非冻结的拆分窗格");
                         }
                     }
                     "autoFilter" => {
@@ -3525,14 +3774,22 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     "filterColumn" | "sortState" => {
                         // 已完整捕获 autoFilter 原始子树，可随工作表 XML 一起无损写回。
                         if sheet.auto_filter_xml.is_none() {
-                            workbook.risk_info.has_unsupported_parts = true;
+                            workbook
+                                .risk_info
+                                .mark_unsupported("筛选/排序状态");
                         }
                     }
-                    "hyperlink" | "sheetProtection" | "tableParts" | "pageSetup"
-                    | "pageMargins" | "printOptions" | "headerFooter" | "drawing"
-                    | "legacyDrawing" | "oleObjects" | "controls" | "extLst" => {
-                        workbook.risk_info.has_unsupported_parts = true;
+                    "hyperlink" => workbook.risk_info.mark_unsupported("超链接"),
+                    "sheetProtection" => workbook.risk_info.mark_unsupported("工作表保护"),
+                    "tableParts" => workbook.risk_info.mark_unsupported("表格（ListObject）"),
+                    "pageSetup" | "pageMargins" | "printOptions" | "headerFooter" => {
+                        workbook.risk_info.mark_layout_loss("页面设置与打印布局")
                     }
+                    "drawing" | "legacyDrawing" => {
+                        workbook.risk_info.mark_unsupported("图形/图片对象")
+                    }
+                    "oleObjects" | "controls" => workbook.risk_info.mark_unsupported("OLE 对象/控件"),
+                    "extLst" => workbook.risk_info.mark_unsupported("扩展功能列表（extLst）"),
                     "dataValidations" | "dataValidation" => {
                         workbook.risk_info.has_data_validations = true;
                     }
@@ -3937,7 +4194,10 @@ fn verify_saved_xlsx(
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
-                if cell.text.is_empty() || orig_sheet.formulas.contains_key(&(r, c)) {
+                if cell.text.is_empty()
+                    || cell.kind == CellKind::Error
+                    || orig_sheet.formulas.contains_key(&(r, c))
+                {
                     continue;
                 }
                 if !saved_cell_matches(cell, range.get_value((r as u32, c as u32))) {
@@ -3969,7 +4229,13 @@ fn verify_saved_xlsx(
             }
         }
 
-        let expected_formula_count = orig_sheet.formulas.len();
+        // 纯错误字面量（如 =#REF!）不写成公式，而是按值写入，校验时同样忽略。
+        let expected_formulas: Vec<_> = orig_sheet
+            .formulas
+            .iter()
+            .filter(|(_, f)| !is_error_literal_formula(f))
+            .collect();
+        let expected_formula_count = expected_formulas.len();
         let actual_formula_count = actual_formulas.len();
         if expected_formula_count != actual_formula_count {
             return Err(format!(
@@ -3979,7 +4245,7 @@ fn verify_saved_xlsx(
 
         // 只比较公式总数无法发现“公式数量相同但坐标错位/公式文本被改写”。
         // 必须逐个核对单元格坐标与公式正文，避免错误文件通过保存校验。
-        for (&(r, c), expected_formula) in &orig_sheet.formulas {
+        for (&(r, c), expected_formula) in expected_formulas {
             let Some(actual_formula) = actual_formulas.get(&(r, c)) else {
                 return Err(format!(
                     "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的公式丢失或坐标发生变化",
@@ -4299,7 +4565,11 @@ pub fn save_workbook_xlsx_safe(
                     .or_else(|| compiled_formats.first())
                     .unwrap_or(&fallback_format);
 
-                if let Some(formula_str) = sheet.formulas.get(&(r, c)) {
+                if let Some(formula_str) = sheet
+                    .formulas
+                    .get(&(r, c))
+                    .filter(|f| !is_error_literal_formula(f))
+                {
                     let mut f = Formula::new(formula_str);
                     if !cell.text.is_empty() {
                         f = f.set_result(&cell.text);
@@ -4360,6 +4630,9 @@ pub fn save_workbook_xlsx_safe(
         }
 
         for (&(r, c), formula_str) in &sheet.formulas {
+            if is_error_literal_formula(formula_str) {
+                continue;
+            }
             if r >= 1_048_576 || c >= 16_384 {
                 return Err(format!("工作表 [{}] 公式坐标超出 XLSX 行列上限", sheet.name));
             }
@@ -4392,7 +4665,11 @@ pub fn save_workbook_xlsx_safe(
             )
             .map_err(|e| format!("写入工作表 [{}] 合并区域失败: {e}", sheet.name))?;
 
-            if let Some(formula_str) = sheet.formulas.get(&(m.r0, m.c0)) {
+            if let Some(formula_str) = sheet
+                .formulas
+                .get(&(m.r0, m.c0))
+                .filter(|f| !is_error_literal_formula(f))
+            {
                 let mut formula = Formula::new(formula_str);
                 if !text.is_empty() {
                     formula = formula.set_result(text);
@@ -4643,6 +4920,7 @@ mod tests {
             name
         ))
     }
+
 
     #[test]
     fn test_freeze_panes_roundtrip_rows_columns_and_both() {
@@ -5934,8 +6212,10 @@ mod biff8_style_tests {
         assert!(workbook.sheets[0].hidden_cols_hint.contains(&2));
         assert_eq!(workbook.sheets[0].rows[2][0].style_idx, 1);
         assert_eq!(workbook.sheets[0].rows[2][3].style_idx, 1);
-        assert_eq!(workbook.sheets[0].formulas.get(&(3, 1)).map(String::as_str), Some("=#REF!"));
-        assert_eq!(workbook.sheets[0].rows[3][1].text, "#REF!");
+        // 外部引用公式无法解码时，优先保留 BIFF 记录里的缓存结果（此夹具缓存为 0），
+        // 不写入 #REF! 伪公式。
+        assert_eq!(workbook.sheets[0].formulas.get(&(3, 1)).map(String::as_str), None);
+        assert_eq!(workbook.sheets[0].rows[3][1].text, "0");
         assert!(workbook.risk_info.has_external_links);
 
         let _ = std::fs::remove_file(&path);
