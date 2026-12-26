@@ -1130,7 +1130,10 @@ pub fn format_cell_display(
     let has_comma = cleaned.contains(',');
     let dec = count_decimal_places(&cleaned);
 
-    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") {
+    // 即使格式已经减少到整数位（如 0 或 #,##0），也必须按格式舍入显示，
+    // 不能退回 cell.text 原始字符串，否则会暴露 f64 的冗长尾数。
+    let has_numeric_placeholder = cleaned.chars().any(|ch| matches!(ch, '0' | '#' | '?'));
+    if !currency_prefix.is_empty() || has_comma || cleaned.contains("0.0") || has_numeric_placeholder {
         let num_s = format!("{:.*}", dec, v.abs());
         let formatted = if has_comma {
             format_with_commas(&num_s)
@@ -1820,6 +1823,26 @@ mod number_format_display_regression_tests {
             ..CellValue::default()
         };
         assert_eq!(format_cell_display(&cell, &CellStyle::default(), super::NumFormatMode::Auto), "123.45678901");
+    }
+
+    #[test]
+    fn integer_number_formats_never_fall_back_to_long_float_text() {
+        let cell = CellValue {
+            text: "123.45678901234567".into(),
+            kind: CellKind::Number,
+            ..CellValue::default()
+        };
+        let style = CellStyle { num_fmt: Some("0".into()), ..CellStyle::default() };
+        assert_eq!(format_cell_display(&cell, &style, super::NumFormatMode::Auto), "123");
+        let grouped = CellStyle { num_fmt: Some("#,##0".into()), ..CellStyle::default() };
+        assert_eq!(format_cell_display(&cell, &grouped, super::NumFormatMode::Auto), "123");
+    }
+
+    #[test]
+    fn reducing_below_zero_decimal_places_is_stable() {
+        assert_eq!(adjust_num_format_decimal_places(Some("0.0"), false).as_deref(), Some("0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("0"), false).as_deref(), Some("0"));
+        assert_eq!(adjust_num_format_decimal_places(Some("#,##0"), false).as_deref(), Some("#,##0"));
     }
 
     #[test]

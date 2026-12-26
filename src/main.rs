@@ -830,6 +830,34 @@ impl ViewerApp {
         );
     }
 
+    pub fn toggle_selection_percent_format(&mut self) {
+        let ranges = self.selected_ranges();
+        if ranges.is_empty() {
+            return;
+        }
+        let all_percent = self.workbook.as_ref()
+            .and_then(|wb| wb.sheets.get(self.active_sheet))
+            .is_some_and(|sheet| {
+                ranges.iter().all(|range| {
+                    (range.r0..=range.r1).all(|row| {
+                        (range.c0..=range.c1).all(|col| {
+                            sheet.rows.get(row).and_then(|cells| cells.get(col))
+                                .is_some_and(|cell| {
+                                    sheet.style_of(cell.style_idx).num_fmt.as_deref()
+                                        .is_some_and(|fmt| fmt.contains('%'))
+                                })
+                        })
+                    })
+                })
+            });
+        self.apply_selection_style_update(
+            |style, _, _, _| {
+                style.num_fmt = if all_percent { None } else { Some("0.00%".to_string()) };
+            },
+            if all_percent { "取消百分比格式" } else { "百分比格式" },
+        );
+    }
+
     pub fn adjust_selection_decimal_places(&mut self, increase: bool) {
         self.apply_selection_style_update(
             |style, _, _, _| {
@@ -2666,6 +2694,31 @@ mod window_and_decimal_toolbar_regression_tests {
         assert!(size.x <= 1092.0 && size.y <= 614.0);
         assert!(size.x >= 480.0 && size.y >= 360.0);
         assert_eq!(initial_window_size(None), egui::vec2(1000.0, 650.0));
+    }
+
+    #[test]
+    fn percent_button_toggles_format_on_and_off() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::infer_from_text("0.125".into())]];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "percent-toggle.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(&app.workbook.as_ref().unwrap().sheets[0])];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((0, 0));
+
+        app.toggle_selection_percent_format();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.00%"));
+
+        app.toggle_selection_percent_format();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt, None);
     }
 
     #[test]

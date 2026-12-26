@@ -2591,6 +2591,11 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                         &custom_num_fmts,
                     ));
                 }
+                "alignment" if sec == Section::CellXfs => {
+                    if let Some(ref mut st) = cur_xf {
+                        apply_alignment_attrs(&e, st);
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Empty(e)) => match e.name().as_ref() {
@@ -2808,7 +2813,12 @@ fn parse_xf_attrs(
         }
     }
 
-    let mut st = CellStyle::default();
+    // ECMA-376 / SpreadsheetML 默认垂直对齐为 bottom。rust_xlsxwriter
+    // 会省略 vertical="bottom"，因此缺少 vertical 属性不能解释为 Center。
+    let mut st = CellStyle {
+        v_align: VAlign::Bottom,
+        ..CellStyle::default()
+    };
     if let Some(f) = fonts.get(font_id) {
         st.bold = f.bold;
         st.italic = f.italic;
@@ -3997,16 +4007,18 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if let Some(nf) = &st.num_fmt {
         fmt = fmt.set_num_format(nf);
     }
+    // rust_xlsxwriter 0.102 的 set_align() 会根据 FormatAlign 变体分别更新
+    // Alignment.horizontal 或 Alignment.vertical；两次调用可以组合水平和垂直对齐。
+    match st.v_align {
+        VAlign::Top => fmt = fmt.set_align(FormatAlign::Top),
+        VAlign::Center => fmt = fmt.set_align(FormatAlign::VerticalCenter),
+        VAlign::Bottom => fmt = fmt.set_align(FormatAlign::Bottom),
+    }
     match st.h_align {
         HAlign::Left => fmt = fmt.set_align(FormatAlign::Left),
         HAlign::Center => fmt = fmt.set_align(FormatAlign::Center),
         HAlign::Right => fmt = fmt.set_align(FormatAlign::Right),
         HAlign::General => {}
-    }
-    match st.v_align {
-        VAlign::Top => fmt = fmt.set_align(FormatAlign::Top),
-        VAlign::Center => fmt = fmt.set_align(FormatAlign::VerticalCenter),
-        VAlign::Bottom => fmt = fmt.set_align(FormatAlign::Bottom),
     }
     if st.border_top.style != BorderStyle::None {
         fmt = fmt.set_border_top(to_xlsx_border(st.border_top.style));
@@ -4227,6 +4239,88 @@ fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
         && expected.num_fmt.as_ref().is_none_or(|value| actual.num_fmt.as_ref() == Some(value))
 }
 
+fn extract_xf_xml_fragment(styles_xml: &str, style_idx: usize) -> Option<String> {
+    let section_start = styles_xml.find("<cellXfs")?;
+    let section_end = styles_xml[section_start..].find("</cellXfs>")? + section_start;
+    let section = &styles_xml[section_start..section_end];
+    let starts: Vec<usize> = section
+        .match_indices("<xf")
+        .filter_map(|(index, marker)| {
+            let next = section[index + marker.len()..].chars().next()?;
+            (next.is_ascii_whitespace() || next == '>').then_some(index)
+        })
+        .collect();
+    let start = *starts.get(style_idx)?;
+    let fragment = &section[start..];
+    if let Some(end) = fragment.find("</xf>") {
+        Some(fragment[..end + "</xf>".len()].to_string())
+    } else {
+        let end = fragment.find("/>")? + 2;
+        Some(fragment[..end].to_string())
+    }
+}
+
+fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String {
+    let mut differences = Vec::new();
+    macro_rules! compare {
+        ($name:literal, $different:expr) => {
+            if $different { differences.push($name.to_string()); }
+        };
+    }
+    // 与 style_is_preserved 使用相同的“源值存在时才强制校验”规则，
+    // 避免把写入器补齐的默认属性误报为真正差异。
+    compare!("bold", expected.bold != actual.bold);
+    compare!("italic", expected.italic != actual.italic);
+    compare!("underline", expected.underline != actual.underline);
+    compare!("strikeout", expected.strikeout != actual.strikeout);
+    compare!("font_name", expected.font_name.as_ref()
+        .is_some_and(|value| actual.font_name.as_ref() != Some(value)));
+    compare!("font_size", expected.font_size
+        .is_some_and(|value| actual.font_size.is_none_or(|got| (value - got).abs() >= 0.02)));
+    compare!("font_color", expected.font_color
+        .is_some_and(|value| actual.font_color != Some(value)));
+    compare!("text_rotation", expected.text_rotation
+        .is_some_and(|value| actual.text_rotation != Some(value)));
+    compare!("indent", expected.indent != 0 && expected.indent != actual.indent);
+    compare!("shrink_to_fit", expected.shrink_to_fit
+        && !actual.shrink_to_fit && !expected.wrap_text);
+    compare!("fill", expected.bg_color
+        .is_some_and(|value| actual.bg_color != Some(value)));
+    compare!("border_top_style", expected.border_top.style != actual.border_top.style);
+    compare!("border_bottom_style", expected.border_bottom.style != actual.border_bottom.style);
+    compare!("border_left_style", expected.border_left.style != actual.border_left.style);
+    compare!("border_right_style", expected.border_right.style != actual.border_right.style);
+    compare!("border_top_color", expected.border_top.color
+        .is_some_and(|value| actual.border_top.color != Some(value)));
+    compare!("border_bottom_color", expected.border_bottom.color
+        .is_some_and(|value| actual.border_bottom.color != Some(value)));
+    compare!("border_left_color", expected.border_left.color
+        .is_some_and(|value| actual.border_left.color != Some(value)));
+    compare!("border_right_color", expected.border_right.color
+        .is_some_and(|value| actual.border_right.color != Some(value)));
+    compare!("horizontal_alignment", expected.h_align != HAlign::General
+        && expected.indent == 0 && expected.h_align != actual.h_align);
+    if expected.v_align != VAlign::Center && expected.v_align != actual.v_align {
+        differences.push(format!(
+            "vertical_alignment(source={:?}, exported={:?})",
+            expected.v_align, actual.v_align
+        ));
+    }
+    compare!("wrap_text", expected.wrap_text && !actual.wrap_text);
+    compare!("number_format", expected.num_fmt.as_ref()
+        .is_some_and(|value| actual.num_fmt.as_ref() != Some(value)));
+    if differences.is_empty() {
+        "校验规则未通过，但字段级快照未发现直接差异".to_string()
+    } else {
+        format!(
+            "{}（源 numFmt={:?}，导出 numFmt={:?}）",
+            differences.join("、"),
+            expected.num_fmt,
+            actual.num_fmt
+        )
+    }
+}
+
 /// 对每个源文件中显式使用的单元格样式做语义往返校验。
 /// Calamine 不暴露样式，因此直接读取导出 XLSX 的 worksheet XML 与 styles.xml。
 fn verify_saved_styles(
@@ -4307,9 +4401,13 @@ fn verify_saved_styles(
                     style_is_preserved(expected_style, actual_style)
                 };
                 if !preserved {
+                    let coordinate = format!("{}{}", col_to_excel_name(col_index), row_index + 1);
+                    let details = style_difference_summary(expected_style, actual_style);
+                    let exported_xf = extract_xf_xml_fragment(&styles_xml, *actual_id)
+                        .unwrap_or_else(|| "<xf XML unavailable>".to_string());
                     return Err(format!(
-                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
-                        col_to_excel_name(col_index), row_index + 1
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {coordinate} 的格式发生变化；源样式索引 {}，导出样式索引 {}；差异属性：{details}；导出 xf XML：{exported_xf}。已阻止导出不完整文件",
+                        cell.style_idx, actual_id
                     ));
                 }
             }
@@ -4452,7 +4550,11 @@ fn verify_saved_sheet_metadata(
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高记录丢失", row_index + 1)
                 })?;
                 if (actual_points - expected_points).abs() > 0.15 {
-                    return Err(format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化", row_index + 1));
+                    return Err(format!(
+                        "工作表元数据校验失败：工作表 [{name}] 第 {} 行行高发生变化（源像素={expected_px:.3}，期望点数={expected_points:.3}，导出点数={actual_points:.3}，差值={:.3}）",
+                        row_index + 1,
+                        (actual_points - expected_points).abs()
+                    ));
                 }
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
@@ -4785,6 +4887,212 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
         writer.write_all(&bytes).map_err(|e| format!("写入外部链接部件失败: {e}"))?;
     }
     writer.finish().map_err(|e| format!("完成外部链接 ZIP 恢复失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
+/// 修复 rust_xlsxwriter 将行高转换为整数像素时产生的精度损失。
+/// BIFF 行高以 1/20 磅保存，转换成像素后可能是小数（例如 22.2pt = 29.6px）。
+/// rust_xlsxwriter 的 set_row_height() 会把磅转换为整数像素，导致 22.2pt 被写成 22.5pt。
+/// 在 XLSX 写出后直接恢复 SpreadsheetML 的精确 ht 值，避免静默改变源行高。
+fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<String, String> {
+    let bytes = xml.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 12);
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(relative) = xml[cursor..].find("<row") else {
+            output.extend_from_slice(&bytes[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        let name_end = start + 4;
+        if bytes.get(name_end).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+        }) {
+            output.extend_from_slice(&bytes[cursor..name_end]);
+            cursor = name_end;
+            continue;
+        }
+
+        output.extend_from_slice(&bytes[cursor..start]);
+        let mut end = name_end;
+        let mut quote = None;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if let Some(active_quote) = quote {
+                if byte == active_quote {
+                    quote = None;
+                }
+            } else if byte == b'"' || byte == b'\'' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err("修复行高失败：工作表 XML 中存在未闭合的 row 标签".to_string());
+        }
+
+        let mut tag = bytes[start..=end].to_vec();
+        let mut position = 4usize;
+        let mut row_number = None;
+        let mut height_value = None;
+        while position < tag.len() - 1 {
+            while position < tag.len() - 1
+                && (tag[position].is_ascii_whitespace() || tag[position] == b'/')
+            {
+                position += 1;
+            }
+            let name_start = position;
+            while position < tag.len() - 1
+                && !tag[position].is_ascii_whitespace()
+                && tag[position] != b'='
+                && tag[position] != b'/'
+                && tag[position] != b'>'
+            {
+                position += 1;
+            }
+            if position == name_start {
+                position += 1;
+                continue;
+            }
+            let name = &tag[name_start..position];
+            while position < tag.len() - 1 && tag[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            if position >= tag.len() - 1 || tag[position] != b'=' {
+                continue;
+            }
+            position += 1;
+            while position < tag.len() - 1 && tag[position].is_ascii_whitespace() {
+                position += 1;
+            }
+            let Some(&delimiter @ (b'"' | b'\'')) = tag.get(position) else {
+                continue;
+            };
+            position += 1;
+            let value_start = position;
+            while position < tag.len() - 1 && tag[position] != delimiter {
+                position += 1;
+            }
+            if position >= tag.len() - 1 {
+                return Err("修复行高失败：row 标签属性引号未闭合".to_string());
+            }
+            match name {
+                b"r" => {
+                    row_number = std::str::from_utf8(&tag[value_start..position])
+                        .ok()
+                        .and_then(|value| value.parse::<usize>().ok());
+                }
+                b"ht" => height_value = Some((value_start, position)),
+                _ => {}
+            }
+            position += 1;
+        }
+
+        if let Some((row_index, exact_height)) = row_number
+            .filter(|row| *row > 0)
+            .and_then(|row| heights.get(&(row - 1)).map(|height| (row, *height)))
+        {
+            let _ = row_index;
+            let exact_value = format!("{exact_height:.4}");
+            if let Some((value_start, value_end)) = height_value {
+                tag.splice(value_start..value_end, exact_value.bytes());
+            } else {
+                let insert_at = tag.len() - 1
+                    - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
+                let attribute = format!(" ht=\"{exact_value}\"");
+                tag.splice(insert_at..insert_at, attribute.bytes());
+            }
+        }
+
+        output.extend_from_slice(&tag);
+        cursor = end + 1;
+    }
+
+    String::from_utf8(output).map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))
+}
+
+/// 将源布局中的精确行高写回各工作表 XML，绕过写入库的整数像素量化。
+fn restore_row_height_precision_xml(
+    path: &Path,
+    layouts: &[SheetLayoutState],
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut heights_by_path: HashMap<String, HashMap<usize, f32>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开临时 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取行高恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, layout) in layouts.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else {
+                continue;
+            };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("行高恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            let heights = heights_by_path.entry(sheet_path.clone()).or_default();
+            for (row_index, &pixels) in layout.row_heights.iter().enumerate() {
+                if (pixels - 24.0).abs() > 1.0 && row_index < 1_048_576 {
+                    // BIFF/模型像素与磅的关系是 4/3；反向换算必须使用精确的 3/4。
+                    heights.insert(row_index, pixels * 0.75);
+                }
+            }
+        }
+    }
+    heights_by_path.retain(|_, heights| !heights.is_empty());
+    if heights_by_path.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|error| format!("重新打开临时 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取行高恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("row-heights.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建行高精度恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name()
+            .map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?
+            .to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)
+            .map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+
+        if !is_dir {
+            if let Some(heights) = heights_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_row_height_xml(&xml, heights)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data)
+                .map_err(|error| format!("写入 XLSX 部件内容失败: {error}"))?;
+        }
+    }
+
+    if patched_paths.len() != heights_by_path.len() {
+        return Err("行高恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成行高精度恢复 ZIP 失败: {error}"))?;
     replace_file_safely(&rewrite_path, path, false)?;
     drop(guard);
     Ok(())
@@ -5131,7 +5439,8 @@ pub fn save_workbook_xlsx_safe(
         .save(&tmp_path)
         .map_err(|e| format!("写入临时文件失败: {e}"))?;
 
-    // 2. 恢复原始筛选条件/排序状态，再重读校验临时文件完整性。
+    // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
+    restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
@@ -5330,6 +5639,39 @@ mod tests {
     }
 
     #[test]
+    fn fractional_biff_row_height_is_preserved_exactly_in_xlsx_xml() {
+        let path = temp_test_path("fractional_row_height_roundtrip.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
+        sheet.col_count = 1;
+        // BIFF 444 twips = 22.2 pt = 29.6 px；不能被量化成 22.5 pt。
+        sheet.row_heights_hint.insert(0, 29.6);
+        let workbook = WorkbookData {
+            file_name: "fractional_row_height.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
+            .expect("fractional row height must survive XLSX export");
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml")
+            .expect("worksheet XML must exist");
+        assert!(
+            xml.contains("ht=\"22.2000\""),
+            "fractional row height was quantized instead of preserved: {xml}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn test_1904_date_serial_is_normalized_for_xlsx_output() {
         let date = CellValue {
             text: "1905-03-24".to_string(),
@@ -5432,6 +5774,25 @@ mod tests {
         let loaded = load_spreadsheet(&path).unwrap();
         assert_eq!(loaded.sheets[0].auto_filter_xml.as_deref(), Some(raw_filter));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn xlsx_non_empty_alignment_elements_are_parsed() {
+        let xml = r#"<styleSheet>
+            <fonts count="1"><font><name val="Arial"/></font></fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="1">
+                <xf fontId="0" fillId="0" borderId="0" numFmtId="0">
+                    <alignment horizontal="right" vertical="bottom" wrapText="1"></alignment>
+                </xf>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &[]);
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].h_align, HAlign::Right);
+        assert_eq!(styles[0].v_align, VAlign::Bottom);
+        assert!(styles[0].wrap_text);
     }
 
     #[test]
@@ -6980,6 +7341,74 @@ mod biff8_style_tests {
 mod export_fallback_regression_tests {
     use super::*;
     use crate::model::{CellValue, SheetData};
+
+    #[test]
+    fn repository_root_1_et_roundtrips_l317_style_without_loss() {
+        let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("1.et");
+        assert!(source_path.is_file(), "repository regression fixture 1.et is missing");
+        let workbook = load_spreadsheet(&source_path).expect("load repository root 1.et");
+        let sheet_index = workbook.sheets.iter().position(|sheet| {
+            sheet.name.trim() == "零号工程量清单计量支付明细表"
+        }).expect("target worksheet is missing from 1.et");
+        let source_sheet = &workbook.sheets[sheet_index];
+        let source_cell = source_sheet.rows.get(316)
+            .and_then(|row| row.get(11))
+            .expect("target cell L317 is missing from 1.et");
+        let source_style = source_sheet.style_of(source_cell.style_idx).clone();
+
+        let output = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_1_et_l317_{}.xlsx",
+            std::process::id()
+        ));
+        let layouts: Vec<_> = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect();
+        save_workbook_xlsx_safe(&workbook, &layouts, &output, false)
+            .expect("1.et -> XLSX export must pass style validation");
+        let reopened = load_spreadsheet(&output).expect("reopen 1.et roundtrip XLSX");
+        let reopened_sheet = reopened.sheets.iter().find(|sheet| {
+            sheet.name.trim() == "零号工程量清单计量支付明细表"
+        }).expect("target worksheet missing after XLSX roundtrip");
+        let reopened_cell = reopened_sheet.rows.get(316)
+            .and_then(|row| row.get(11))
+            .expect("target cell L317 missing after XLSX roundtrip");
+        let reopened_style = reopened_sheet.style_of(reopened_cell.style_idx);
+        assert!(
+            style_is_preserved(&source_style, reopened_style),
+            "L317 style changed: source={source_style:#?}, reopened={reopened_style:#?}"
+        );
+        let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
+    fn xlsx_format_preserves_horizontal_and_vertical_alignment_together() {
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_combined_alignment_{}.xlsx",
+            std::process::id()
+        ));
+        let style = CellStyle {
+            h_align: HAlign::Center,
+            v_align: VAlign::Bottom,
+            ..CellStyle::default()
+        };
+        let format = build_xlsx_format(&style);
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet()
+            .write_with_format(0, 0, "alignment", &format)
+            .unwrap();
+        workbook.save(&path).unwrap();
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/styles.xml")
+            .expect("generated XLSX must contain styles.xml");
+        let parsed = parse_styles_xml(&xml, &default_office_theme());
+        assert!(
+            parsed.iter().any(|actual| {
+                actual.h_align == HAlign::Center && actual.v_align == VAlign::Bottom
+            }),
+            "generated styles must preserve horizontal center and vertical bottom together: {xml}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn unresolved_external_ref_uses_cached_value_or_blank_default() {
