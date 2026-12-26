@@ -1744,24 +1744,26 @@ impl<'a> Evaluator<'a> {
             "SUBTOTAL" => {
                 if args.len()<2 {return Ok(FVal::Err("#VALUE!"));}
                 let Some(codearg)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
-                let Ok(code)=codearg.as_num() else{return Ok(FVal::Err("#VALUE!"));};
-                let code=code as u16;
-                let code=if code>=101 {code-100} else {code};
+                let Ok(raw_code)=codearg.as_num() else{return Ok(FVal::Err("#VALUE!"));};
+                if !raw_code.is_finite() || raw_code.fract()!=0.0 {return Ok(FVal::Err("#VALUE!"));}
+                let code=raw_code as u16;
+                let code=if (101..=111).contains(&code) {code-100} else {code};
                 let data=&args[1..];
                 match code {
-                    1|7|10 => {
-                        let vals=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
-                        if vals.is_empty(){return Ok(FVal::Err("#DIV/0!"));}
-                        let mean=vals.iter().sum::<f64>()/vals.len() as f64;
-                        let variance=vals.iter().map(|v|(v-mean).powi(2)).sum::<f64>()/(if code==1 {if vals.len()<2{return Ok(FVal::Err("#DIV/0!"));}(vals.len()-1) as f64}else{vals.len() as f64});
-                        Ok(FVal::Num(if code==1||code==7 {variance.sqrt()} else {variance}))
+                    1 => { let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))}; if v.is_empty(){Ok(FVal::Err("#DIV/0!"))}else{Ok(number_result(v.iter().sum::<f64>()/v.len() as f64))} }
+                    2 => match self.collect_numbers(data){Ok(v)=>Ok(FVal::Num(v.len() as f64)),Err(e)=>Ok(FVal::Err(e))},
+                    3 => Ok(FVal::Num(self.collect_all_values(data).len() as f64)),
+                    4|5 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(FVal::Num(if code==4 {v.into_iter().reduce(f64::max).unwrap_or(0.0)}else{v.into_iter().reduce(f64::min).unwrap_or(0.0)}))},
+                    6 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().product()))},
+                    7|8|10|11 => {
+                        let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                        let sample=code==7||code==10;
+                        if v.is_empty() || (sample && v.len()<2) {return Ok(FVal::Err("#DIV/0!"));}
+                        let mean=v.iter().sum::<f64>()/v.len() as f64;
+                        let variance=v.iter().map(|x|(x-mean).powi(2)).sum::<f64>()/(if sample {(v.len()-1) as f64} else {v.len() as f64});
+                        Ok(number_result(if code==7||code==8 {variance.sqrt()} else {variance}))
                     }
-                    2=>Ok(FVal::Num(self.collect_numbers(data).map_err(|e|e).unwrap_or_default().len() as f64)),
-                    3=>Ok(FVal::Num(self.collect_all_values(data).len() as f64)),
-                    4|5=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(FVal::Num(if code==4 {v.into_iter().reduce(f64::max).unwrap_or(0.0)}else{v.into_iter().reduce(f64::min).unwrap_or(0.0)}))},
-                    6=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().product()))},
-                    9=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().sum()))},
-                    11=>{let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};if v.len()<2{return Ok(FVal::Err("#DIV/0!"));}let mean=v.iter().sum::<f64>()/v.len() as f64;Ok(number_result(v.iter().map(|x|(x-mean).powi(2)).sum::<f64>()/(v.len()-1) as f64))},
+                    9 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().sum()))},
                     _=>Ok(FVal::Err("#VALUE!"))
                 }
             }
