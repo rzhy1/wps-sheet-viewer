@@ -813,7 +813,7 @@ impl<'a> Evaluator<'a> {
 
     /// COUNTBLANK 必须将请求区域中超出 used-range 的单元格也视为空白。
     /// 仅遍历工作簿实际存储的单元格，避免对整列/大区域进行无意义的全量扫描。
-    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, &'static str> {
+    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, ()> {
         let mut blank_count = 0usize;
         for arg in args {
             match arg {
@@ -821,15 +821,15 @@ impl<'a> Evaluator<'a> {
                     if matches!(value, FVal::Empty)
                         || matches!(value, FVal::Text(text) if text.is_empty())
                     {
-                        blank_count = blank_count.checked_add(1).ok_or("#NUM!")?;
+                        blank_count = blank_count.checked_add(1).ok_or(())?;
                     }
                 }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     let total_rows = r1.saturating_sub(*r0).saturating_add(1);
                     let total_cols = c1.saturating_sub(*c0).saturating_add(1);
-                    let total_cells = total_rows.checked_mul(total_cols).ok_or("#NUM!")?;
+                    let total_cells = total_rows.checked_mul(total_cols).ok_or(())?;
                     let (rows_len, row_lengths) = {
-                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or("#REF!")?;
+                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or(())?;
                         (sheet.rows.len(), sheet.rows.iter().map(Vec::len).collect::<Vec<_>>())
                     };
                     let mut non_blank = 0usize;
@@ -2126,7 +2126,7 @@ pub fn recalculate_workbook(workbook: &mut WorkbookData) {
 mod ref_error_tests {
     use super::recalculate_workbook;
     use super::wildcard_match;
-    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+    use crate::model::{CellKind, SheetData, WorkbookData};
 
     fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
         let mut sheet = SheetData::default();
