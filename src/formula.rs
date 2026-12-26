@@ -3063,6 +3063,24 @@ mod static_dependency_tests {
     }
 
     #[test]
+    fn static_scanner_tracks_unquoted_qualified_single_cell_references() {
+        let mut workbook = WorkbookData::default();
+        let main = add_sheet(&mut workbook, "Main");
+        let data = add_sheet(&mut workbook, "Sheet2");
+        set_value(&mut workbook.sheets[data], 2, 1, "7");
+        set_formula(&mut workbook.sheets[main], 0, 0, "=IF(FALSE,Sheet2!B3,0)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[main].rows[0][0].text, "0");
+
+        set_value(&mut workbook.sheets[data], 2, 1, "70");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, data, 2, 1);
+        assert_eq!(workbook.sheets[main].rows[0][0].text, "0");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
     fn scanner_does_not_treat_log10_as_a_cell_or_referror_as_a_dependency() {
         let mut workbook = WorkbookData::default();
         let sheet = add_sheet(&mut workbook, "S");
