@@ -714,10 +714,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
-        while t.get(*p) != Some(&Tok::RParen) {
+        while t.get(*p) == Some(&Tok::Comma) {
+            *p += 1;
+            if t.get(*p) == Some(&Tok::RParen) { break; }
             self.skip_fn_argument(t, p)?;
-            if t.get(*p) == Some(&Tok::Comma) { *p += 1; }
-            else { break; }
         }
         Ok(())
     }
