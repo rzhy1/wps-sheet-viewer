@@ -3390,7 +3390,7 @@ fn restore_defined_name_hidden_in_workbook_xml(
 /// SpreadsheetML 的合法内置名称，必须作为 OOXML 节点写入，而不能改名或丢弃。
 fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
     let builtins: Vec<_> = defined_names.iter()
-        .filter(|name| name.name.starts_with("_xlnm."))
+        .filter(|name| canonical_defined_name(&name.name).starts_with("_xlnm."))
         .collect();
     if builtins.is_empty() {
         return Ok(());
@@ -3421,11 +3421,11 @@ fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName])
 
             for expected in &builtins {
                 if let Some(actual) = current.iter().find(|actual| {
-                    actual.name == expected.name
+                    canonical_defined_name(&actual.name) == canonical_defined_name(&expected.name)
                         && actual.local_sheet_id == expected.local_sheet_id
                 }) {
-                    let expected_formula = expected.formula.strip_prefix('=').unwrap_or(&expected.formula);
-                    let actual_formula = actual.formula.strip_prefix('=').unwrap_or(&actual.formula);
+                    let expected_formula = normalize_defined_name_formula(&expected.formula);
+                    let actual_formula = normalize_defined_name_formula(&actual.formula);
                     // 自动筛选名称由 rust_xlsxwriter 根据工作表 autoFilter
                     // 自动生成；其公式引号格式可能与 BIFF 原始公式不同。
                     // 名称、作用域与 hidden 仍由后续完整性校验严格核对。
@@ -3440,10 +3440,10 @@ fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName])
                     continue;
                 }
 
-                let name = quick_xml::escape::escape(&expected.name);
-                let formula = quick_xml::escape::escape(
-                    expected.formula.strip_prefix('=').unwrap_or(&expected.formula)
-                );
+                let canonical_name = canonical_defined_name(&expected.name);
+                let name = quick_xml::escape::escape(&canonical_name);
+                let normalized_formula = normalize_defined_name_formula(&expected.formula);
+                let formula = quick_xml::escape::escape(&normalized_formula);
                 let mut attrs = format!("name=\"{name}\"");
                 if let Some(sheet_id) = expected.local_sheet_id {
                     attrs.push_str(&format!(" localSheetId=\"{sheet_id}\""));
@@ -5425,10 +5425,12 @@ pub fn save_workbook_xlsx_safe(
     for defined_name in &wb.risk_info.defined_names {
         // Excel 保留名称不能通过 rust_xlsxwriter::define_name() 写入；
         // 这些名称在工作簿保存后以 OOXML definedName 节点恢复。
-        if defined_name.name.starts_with("_xlnm.") {
+        let canonical_name = canonical_defined_name(&defined_name.name);
+        let normalized_formula = normalize_defined_name_formula(&defined_name.formula);
+        if canonical_name.starts_with("_xlnm.") {
             continue;
         }
-        if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
+        if canonical_name.trim().is_empty() || normalized_formula.trim().is_empty() {
             return Err(format!(
                 "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
                 defined_name.name
@@ -5443,16 +5445,16 @@ pub fn save_workbook_xlsx_safe(
             })?;
             format!("'{}'!{}", sheet_name.replace('\'', "''"), defined_name.name)
         } else {
-            defined_name.name.clone()
+            canonical_name.clone()
         };
-        let formula = if defined_name.formula.trim_start().starts_with('=') {
-            defined_name.formula.clone()
+        let formula = if normalized_formula.starts_with('=') {
+            normalized_formula
         } else {
-            format!("={}", defined_name.formula)
+            format!("={normalized_formula}")
         };
         out_wb
             .define_name(scoped_name, &formula)
-            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", defined_name.name))?;
+            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", canonical_name))?;
     }
 
     // 1. 写入临时文件
