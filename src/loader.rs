@@ -2813,7 +2813,12 @@ fn parse_xf_attrs(
         }
     }
 
-    let mut st = CellStyle::default();
+    // ECMA-376 / SpreadsheetML 默认垂直对齐为 bottom。rust_xlsxwriter
+    // 会省略 vertical="bottom"，因此缺少 vertical 属性不能解释为 Center。
+    let mut st = CellStyle {
+        v_align: VAlign::Bottom,
+        ..CellStyle::default()
+    };
     if let Some(f) = fonts.get(font_id) {
         st.bold = f.bold;
         st.italic = f.italic;
@@ -4002,9 +4007,8 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if let Some(nf) = &st.num_fmt {
         fmt = fmt.set_num_format(nf);
     }
-    // rust_xlsxwriter 0.102 的 set_align() 通过同一个 FormatAlign 属性设置
-    // 水平/垂直对齐；先设置垂直、再设置水平，才能同时保留两类属性。
-    // 这与库自身 doc_format_set_align 示例中的调用顺序一致。
+    // rust_xlsxwriter 0.102 的 set_align() 会根据 FormatAlign 变体分别更新
+    // Alignment.horizontal 或 Alignment.vertical；两次调用可以组合水平和垂直对齐。
     match st.v_align {
         VAlign::Top => fmt = fmt.set_align(FormatAlign::Top),
         VAlign::Center => fmt = fmt.set_align(FormatAlign::VerticalCenter),
