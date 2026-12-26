@@ -282,11 +282,13 @@ enum RefParse {
 }
 
 type CellKey = (usize, usize, usize);
+type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
 
 /// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
 #[derive(Default)]
 pub struct FormulaDependencyGraph {
     dependents: HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: HashSet<RangeDependency>,
     cache: HashMap<CellKey, Result<FVal, ()>>,
     valid: bool,
     last_recalculated_count: usize,
@@ -298,6 +300,7 @@ struct Evaluator<'a> {
     current_formula: Option<CellKey>,
     cache: &'a mut HashMap<CellKey, Result<FVal, ()>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: &'a mut HashSet<RangeDependency>,
     visiting: &'a mut HashSet<CellKey>,
 }
 
@@ -528,7 +531,14 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
-        match self.parse_reference_at(t, *p, self.current_sheet_idx) {
+        // Function names such as LOG10 also match Excel A1-style cell references.
+        // Prefer a function call when an identifier is immediately followed by '('.
+        let is_function_call = matches!(
+            (t.get(*p), t.get(*p + 1)),
+            (Some(Tok::Ident(_)), Some(Tok::LParen))
+        );
+        if !is_function_call {
+            match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
                 return self.eval_cell(sheet_idx, row, col)
@@ -538,7 +548,8 @@ impl<'a> Evaluator<'a> {
                 *p += consumed;
                 return Ok(FVal::Err("#REF!"));
             }
-            RefParse::NotRef => {}
+                RefParse::NotRef => {}
+            }
         }
 
         let Some(tok) = t.get(*p).cloned() else { return Err(()); };
@@ -713,11 +724,12 @@ impl<'a> Evaluator<'a> {
                         RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
                             if end_sheet == sheet_idx => {
                                 *p = colon_pos + 1 + end_consumed;
-                                return Ok(EvalArg::Range {
-                                    sheet_idx,
-                                    start: (row.min(end_row), col.min(end_col)),
-                                    end: (row.max(end_row), col.max(end_col)),
-                                });
+                                let start = (row.min(end_row), col.min(end_col));
+                                let end = (row.max(end_row), col.max(end_col));
+                                if let Some(formula) = self.current_formula {
+                                    self.range_dependents.insert((formula, sheet_idx, start.0, start.1, end.0, end.1));
+                                }
+                                return Ok(EvalArg::Range { sheet_idx, start, end });
                             }
                         RefParse::MissingSheet { consumed } => {
                             *p = colon_pos + 1 + consumed;
@@ -805,6 +817,53 @@ impl<'a> Evaluator<'a> {
             }
         }
         vals
+    }
+
+    /// COUNTBLANK 必须将请求区域中超出 used-range 的单元格也视为空白。
+    /// 仅遍历工作簿实际存储的单元格，避免对整列/大区域进行无意义的全量扫描。
+    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, ()> {
+        let mut blank_count = 0usize;
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => {
+                    if matches!(value, FVal::Empty)
+                        || matches!(value, FVal::Text(text) if text.is_empty())
+                    {
+                        blank_count = blank_count.checked_add(1).ok_or(())?;
+                    }
+                }
+                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                    let total_rows = r1.saturating_sub(*r0).saturating_add(1);
+                    let total_cols = c1.saturating_sub(*c0).saturating_add(1);
+                    let total_cells = total_rows.checked_mul(total_cols).ok_or(())?;
+                    let (rows_len, row_lengths) = {
+                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or(())?;
+                        (sheet.rows.len(), sheet.rows.iter().map(Vec::len).collect::<Vec<_>>())
+                    };
+                    let mut non_blank = 0usize;
+                    if rows_len > 0 && *r0 < rows_len {
+                        let last_row = (*r1).min(rows_len - 1);
+                        for row in *r0..=last_row {
+                            let row_len = row_lengths[row];
+                            if row_len == 0 || *c0 >= row_len { continue; }
+                            let last_col = (*c1).min(row_len - 1);
+                            for col in *c0..=last_col {
+                                let value = self.eval_cell(*sheet_idx, row, col)
+                                    .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                                if !matches!(value, FVal::Empty)
+                                    && !matches!(value, FVal::Text(ref text) if text.is_empty())
+                                {
+                                    non_blank = non_blank.checked_add(1).ok_or(())?;
+                                }
+                            }
+                        }
+                    }
+                    let range_blanks = total_cells.saturating_sub(non_blank);
+                    blank_count = blank_count.checked_add(range_blanks).ok_or(())?;
+                }
+            }
+        }
+        Ok(blank_count)
     }
 
     fn values_for_range(&mut self, arg: &EvalArg) -> Result<Vec<FVal>, &'static str> {
@@ -1558,12 +1617,7 @@ impl<'a> Evaluator<'a> {
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
-            "COUNTBLANK" => {
-                let vals = self.collect_all_values(&args);
-                Ok(FVal::Num(vals.into_iter().filter(|value| {
-                    matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty())
-                }).count() as f64))
-            }
+            "COUNTBLANK" => Ok(FVal::Num(self.count_blank(&args)? as f64)),
             "MIN" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().reduce(f64::min).unwrap_or(0.0)),
                 Err(e) => FVal::Err(e),
@@ -1971,6 +2025,7 @@ pub fn recalculate_workbook_with_graph(
 
     graph.cache.clear();
     graph.dependents.clear();
+    graph.range_dependents.clear();
     graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
@@ -1979,13 +2034,14 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
             dependents,
+            range_dependents,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -2026,6 +2082,15 @@ pub fn recalculate_workbook_incremental(
                 }
             }
         }
+        for &(formula, sheet_idx, r0, c0, r1, c1) in &graph.range_dependents {
+            if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
+                && workbook.sheets.get(formula.0)
+                    .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
+                && affected.insert(formula)
+            {
+                pending.push(formula);
+            }
+        }
     }
 
     if affected.is_empty() {
@@ -2041,13 +2106,14 @@ pub fn recalculate_workbook_incremental(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
             dependents,
+            range_dependents,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -2484,4 +2550,233 @@ mod ref_error_tests {
         assert!(wildcard_match("a*c", "abbbc"));
     }
 
+}
+
+
+#[cfg(test)]
+mod formula_conformance_matrix_tests {
+    use super::recalculate_workbook;
+    use crate::model::{CellKind, SheetData, WorkbookData};
+
+    fn new_sheet() -> (WorkbookData, usize) {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Conformance".to_string();
+        workbook.sheets.push(sheet);
+        (workbook, 0)
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn aggregation_functions_handle_numbers_text_and_blank_cells() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "2");
+            set_value(sheet, 1, 0, "3");
+            sheet.rows[1][0].kind = CellKind::Text;
+            set_value(sheet, 3, 0, "4");
+
+            for (row, formula) in [
+                (0, "=SUM(A1:A4)"),
+                (1, "=AVERAGE(A1:A4)"),
+                (2, "=COUNT(A1:A4)"),
+                (3, "=COUNTA(A1:A4)"),
+                (4, "=COUNTBLANK(A1:A4)"),
+                (5, "=MIN(A1:A4)"),
+                (6, "=MAX(A1:A4)"),
+                (7, "=MEDIAN(A1:A4)"),
+                (8, "=PRODUCT(A1:A4)"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["6", "3", "2", "3", "1", "2", "4", "3", "8"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn logical_and_error_predicate_functions_cover_common_error_types() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "#N/A");
+            sheet.rows[0][0].kind = CellKind::Error;
+            for (row, formula) in [
+                (0, "=IFERROR(A1,7)"),
+                (1, "=IFNA(A1,8)"),
+                (2, "=ISERROR(A1)"),
+                (3, "=ISERR(1/0)"),
+                (4, "=ISNA(A1)"),
+                (5, "=AND(TRUE,1,NOT(FALSE))"),
+                (6, "=OR(FALSE,0,1)"),
+                (7, "=NOT(0)"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["7", "8", "TRUE", "TRUE", "TRUE", "TRUE", "TRUE", "TRUE"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn text_functions_support_unicode_case_and_instance_replacement() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, formula) in [
+                (0, "=LEN(\"中文A\")"),
+                (1, "=LEFT(\"中文A\",2)"),
+                (2, "=RIGHT(\"中文A\",1)"),
+                (3, "=MID(\"中文A\",2,2)"),
+                (4, "=LOWER(\"AbC\")"),
+                (5, "=UPPER(\"aBc\")"),
+                (6, "=EXACT(\"Ab\",\"ab\")"),
+                (7, "=SEARCH(\"S\",\"Spreadsheet\")"),
+                (8, "=FIND(\"S\",\"Spreadsheet\")"),
+                (9, "=SUBSTITUTE(\"a-b-a\",\"a\",\"x\",2)"),
+                (10, "=REPLACE(\"abcdef\",2,3,\"X\")"),
+                (11, "=REPT(\"ab\",3)"),
+                (12, "=VALUE(\" 12.5 \")"),
+            ] {
+                set_formula(sheet, row, 2, formula);
+            }
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["3", "中文", "A", "文A", "abc", "ABC", "FALSE", "1", "1", "a-b-x", "aXef", "ababab", "12.5"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn date_functions_cover_weekdays_holidays_and_serial_arithmetic() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_formula(sheet, 0, 2, "=DAYS(DATE(2024,3,10),DATE(2024,3,1))");
+            set_formula(sheet, 1, 2, "=WEEKDAY(DATE(2024,3,3),2)");
+            set_formula(sheet, 2, 2, "=NETWORKDAYS(DATE(2024,3,1),DATE(2024,3,8),DATE(2024,3,4))");
+            set_formula(sheet, 3, 2, "=WORKDAY(DATE(2024,3,1),2,DATE(2024,3,4))");
+            set_formula(sheet, 4, 2, "=TIME(25,0,0)");
+            set_formula(sheet, 5, 2, "=MINUTE(TIME(12,34,56))");
+            set_formula(sheet, 6, 2, "=SECOND(TIME(12,34,56))");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        // Friday + two workdays, skipping the Monday holiday, is Wednesday 2024-03-06.
+        let expected = ["9", "7", "5", "45357", "0.0416666667", "34", "56"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn incremental_recalculation_tracks_blank_cells_inside_formula_ranges() {
+        use super::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
+        let (mut workbook, idx) = new_sheet();
+        set_value(&mut workbook.sheets[idx], 0, 0, "1");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=COUNTBLANK(A1:A5)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[idx].rows[0][1].text, "4");
+
+        set_value(&mut workbook.sheets[idx], 2, 0, "9");
+        recalculate_workbook_incremental(&mut workbook, &mut graph, idx, 2, 0);
+        assert_eq!(workbook.sheets[idx].rows[0][1].text, "3");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
+    fn countblank_includes_cells_outside_the_used_range() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "1");
+            set_formula(sheet, 1, 0, "=IF(TRUE,\"\",\"x\")");
+            set_formula(sheet, 0, 2, "=COUNTBLANK(A1:A10)");
+            set_formula(sheet, 1, 2, "=COUNTBLANK(C5:D7)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][2].text, "9", "A1:A10 contains one value and nine blanks");
+        assert_eq!(sheet.rows[1][2].text, "6", "a range outside used cells is entirely blank");
+    }
+
+    #[test]
+    fn remaining_math_text_type_and_week_functions_are_covered() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_formula(sheet, 0, 2, "=ABS(-3)");
+            set_formula(sheet, 1, 2, "=INT(-3.2)");
+            set_formula(sheet, 2, 2, "=ROUND(1.236,2)");
+            set_formula(sheet, 3, 2, "=PI()");
+            set_formula(sheet, 4, 2, "=EXP(0)");
+            set_formula(sheet, 5, 2, "=LN(EXP(1))");
+            set_formula(sheet, 6, 2, "=LOG10(100)");
+            set_formula(sheet, 7, 2, "=SIGN(-5)");
+            set_formula(sheet, 8, 2, "=CONCAT(\"a\",\"b\",1)");
+            set_formula(sheet, 9, 2, "=CONCATENATE(\"x\",\"y\")");
+            set_formula(sheet, 10, 2, "=ISBLANK(A20)");
+            set_formula(sheet, 11, 2, "=ISTEXT(\"text\")");
+            set_formula(sheet, 12, 2, "=ISLOGICAL(TRUE)");
+            set_formula(sheet, 13, 2, "=WEEKNUM(DATE(2024,1,1),2)");
+            set_formula(sheet, 14, 2, "=EDATE(DATE(2024,1,31),1)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        let expected = ["3", "-4", "1.24", "3.1415926536", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
+        for (row, value) in expected.iter().enumerate() {
+            assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
+        }
+    }
+
+    #[test]
+    fn lookup_functions_return_not_available_for_missing_exact_matches() {
+        let (mut workbook, idx) = new_sheet();
+        {
+            let sheet = &mut workbook.sheets[idx];
+            set_value(sheet, 0, 0, "A");
+            set_value(sheet, 0, 1, "10");
+            set_value(sheet, 1, 0, "B");
+            set_value(sheet, 1, 1, "20");
+            set_formula(sheet, 0, 3, "=VLOOKUP(\"Z\",A1:B2,2,FALSE)");
+            set_formula(sheet, 1, 3, "=MATCH(\"Z\",A1:A2,0)");
+            set_formula(sheet, 2, 3, "=INDEX(B1:B2,3)");
+        }
+
+        recalculate_workbook(&mut workbook);
+        let sheet = &workbook.sheets[idx];
+        for row in 0..2 {
+            assert_eq!(sheet.rows[row][3].kind, CellKind::Error);
+            assert_eq!(sheet.rows[row][3].text, "#N/A", "lookup error mismatch at D{}", row + 1);
+        }
+        assert_eq!(sheet.rows[2][3].kind, CellKind::Error);
+        assert_eq!(sheet.rows[2][3].text, "#REF!", "INDEX out-of-range should return #REF!");
+    }
 }
