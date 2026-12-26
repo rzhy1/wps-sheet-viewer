@@ -4146,6 +4146,83 @@ fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
     }
 }
 
+/// 对每个源文件中显式使用的单元格样式做语义往返校验。
+/// Calamine 不暴露样式，因此直接读取导出 XLSX 的 worksheet XML 与 styles.xml。
+fn verify_saved_styles(
+    tmp_path: &Path,
+    expected: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let file = File::open(tmp_path).map_err(|e| format!("样式校验失败：重新打开 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("样式校验失败：读取 XLSX ZIP 失败: {e}"))?;
+    let theme = read_zip_string(&mut archive, "xl/theme/theme1.xml")
+        .filter(|xml| is_well_formed_xml(xml))
+        .map(|xml| parse_theme_colors(&xml))
+        .unwrap_or_else(default_office_theme);
+    let styles_xml = read_zip_string(&mut archive, "xl/styles.xml")
+        .ok_or_else(|| "样式校验失败：导出文件缺少 xl/styles.xml".to_string())?;
+    if !is_well_formed_xml(&styles_xml) {
+        return Err("样式校验失败：导出 styles.xml 不是合法 XML".to_string());
+    }
+    let actual_styles = parse_styles_xml(&styles_xml, &theme);
+    let meta = parse_workbook_xml_meta(&mut archive);
+
+    for (sheet_index, sheet) in expected.sheets.iter().enumerate() {
+        let sheet_name = written_names.get(sheet_index)
+            .ok_or_else(|| "样式校验失败：工作表名称映射缺失".to_string())?;
+        let sheet_path = meta.sheet_paths.get(sheet_name)
+            .ok_or_else(|| format!("样式校验失败：找不到工作表 [{sheet_name}] 的 XML 路径"))?;
+        let xml = read_zip_string(&mut archive, sheet_path)
+            .ok_or_else(|| format!("样式校验失败：无法读取工作表 [{sheet_name}] XML"))?;
+        let mut actual_cell_styles = HashMap::new();
+        let mut reader = XmlReader::from_str(&xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) if element.name().as_ref() == b"c" => {
+                    let mut coordinate = None;
+                    let mut style_id = 0usize;
+                    for attribute in element.attributes().flatten() {
+                        let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else { continue; };
+                        match attribute.key.as_ref() {
+                            b"r" => coordinate = parse_excel_coord(value),
+                            b"s" => style_id = value.parse::<usize>().unwrap_or(usize::MAX),
+                            _ => {}
+                        }
+                    }
+                    if let Some(coordinate) = coordinate {
+                        actual_cell_styles.insert(coordinate, style_id);
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Err(error) => return Err(format!("样式校验失败：解析工作表 [{sheet_name}] XML 失败: {error}")),
+                _ => {}
+            }
+        }
+
+        for (row_index, row) in sheet.rows.iter().enumerate() {
+            for (col_index, cell) in row.iter().enumerate() {
+                if cell.style_idx == 0 { continue; }
+                let expected_style = sheet.styles.get(cell.style_idx as usize)
+                    .ok_or_else(|| format!("样式校验失败：源工作表 [{}] 单元格 {}{} 引用了不存在的样式索引 {}",
+                        sheet.name, col_to_excel_name(col_index), row_index + 1, cell.style_idx))?;
+                let actual_id = actual_cell_styles.get(&(row_index, col_index))
+                    .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的样式记录丢失",
+                        col_to_excel_name(col_index), row_index + 1))?;
+                let actual_style = actual_styles.get(*actual_id)
+                    .ok_or_else(|| format!("样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 引用了不存在的 XLSX 样式 {}",
+                        col_to_excel_name(col_index), row_index + 1, actual_id))?;
+                if expected_style != actual_style {
+                    return Err(format!(
+                        "样式校验失败：工作表 [{sheet_name}] 单元格 {}{} 的格式发生变化；已阻止导出不完整文件",
+                        col_to_excel_name(col_index), row_index + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_saved_xlsx(
     tmp_path: &Path,
     expected: &WorkbookData,
@@ -4275,6 +4352,9 @@ fn verify_saved_xlsx(
             ));
         }
     }
+
+    // 样式是 ET→XLSX 保真度的核心数据，必须逐单元格验证，不能只比较样式表条目数。
+    verify_saved_styles(tmp_path, expected, written_names)?;
 
     // 不能只校验 ZIP/XML 语法：Excel 会在加载时修复或删除语义非法的
     // definedNames。重新解析 workbook.xml，并逐项核对名称、公式、作用域和 hidden。
