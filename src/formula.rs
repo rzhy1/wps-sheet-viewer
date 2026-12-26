@@ -399,6 +399,10 @@ fn extract_static_dependencies(
 }
 
 
+/// 增量重算的变更类型。公式文本或工作表结构变化时必须重建依赖图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind { Value, Formula, Structure }
+
 /// 公式依赖图与公式结果缓存。输入单元格变化时，只失效并重算其传递依赖公式。
 #[derive(Default)]
 pub struct FormulaDependencyGraph {
@@ -2840,13 +2844,18 @@ pub fn recalculate_workbook_with_graph(
 
 /// 仅重算发生变化的输入单元格所影响的公式及其下游依赖。
 /// 公式内容或表格结构发生变化时，调用方必须改用完整重算以重建依赖图。
-pub fn recalculate_workbook_incremental(
+pub fn recalculate_workbook_incremental_with_kind(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
     changed_sheet: usize,
     changed_row: usize,
     changed_col: usize,
+    changed_kind: ChangeKind,
 ) {
+    if changed_kind != ChangeKind::Value {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
     if !graph.valid {
         recalculate_workbook_with_graph(workbook, graph);
         return;
@@ -2912,6 +2921,19 @@ pub fn recalculate_workbook_incremental(
         }
     }
     apply_formula_results(workbook, &coords, &graph.cache);
+}
+
+/// 兼容旧调用方：默认认为只修改了单元格值。
+pub fn recalculate_workbook_incremental(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+    changed_sheet: usize,
+    changed_row: usize,
+    changed_col: usize,
+) {
+    recalculate_workbook_incremental_with_kind(
+        workbook, graph, changed_sheet, changed_row, changed_col, ChangeKind::Value,
+    );
 }
 
 /// 兼容旧测试：不保留缓存的完整重算入口。
@@ -4032,5 +4054,35 @@ mod formula_semantics_hardening_tests {
         for row in 0..40 {
             assert_eq!(incremental.sheets[s].rows[row][1].text,full.sheets[s].rows[row][1].text,"row {row}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod formula_change_kind_tests {
+    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,FormulaDependencyGraph};
+    use crate::model::{SheetData,WorkbookData};
+    fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
+    fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
+    fn formula(s:&mut SheetData,r:usize,c:usize,v:&str){val(s,r,c,v);s.formulas.insert((r,c),v.into());}
+    #[test]
+    fn formula_change_forces_full_recalculation_and_dependency_rebuild(){
+        let mut w=WorkbookData::default();let i=sheet(&mut w);val(&mut w.sheets[i],0,0,"1");formula(&mut w.sheets[i],0,1,"=A1+1");
+        let mut g=FormulaDependencyGraph::default();recalculate_workbook_with_graph(&mut w,&mut g);
+        formula(&mut w.sheets[i],0,1,"=A1+10");
+        recalculate_workbook_incremental_with_kind(&mut w,&mut g,i,0,1,ChangeKind::Formula);
+        assert_eq!(w.sheets[i].rows[0][1].text,"11");
+        assert_eq!(g.last_recalculated_count,1);
+    }
+    #[test]
+    fn ten_thousand_cell_dependency_chain_does_not_overflow_the_stack(){
+        let mut w=WorkbookData::default();let i=sheet(&mut w);
+        for row in 0..10_000 {
+            let f=if row==9_999 {"=1".to_string()}else{format!("=A{}+1",row+2)};
+            formula(&mut w.sheets[i],row,0,&f);
+        }
+        let mut g=FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut w,&mut g);
+        assert!(matches!(w.sheets[i].rows[0][0].text.as_str(),"#NUM!"|"10000"));
     }
 }
