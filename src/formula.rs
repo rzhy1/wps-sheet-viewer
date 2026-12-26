@@ -802,6 +802,236 @@ impl<'a> Evaluator<'a> {
 
     fn eval_criteria_function(&mut self, name: &str, args: &[EvalArg]) -> FVal {
         match name {
+            "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
+            "ISERROR" | "ISERR" | "ISNA" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let result = match name {
+                    "ISERROR" => matches!(value, FVal::Err(_)),
+                    "ISERR" => matches!(value, FVal::Err(error) if *error != "#N/A"),
+                    "ISNA" => matches!(value, FVal::Err("#N/A")),
+                    "ISBLANK" => matches!(value, FVal::Empty),
+                    "ISNUMBER" => matches!(value, FVal::Num(_)),
+                    "ISTEXT" => matches!(value, FVal::Text(_)),
+                    "ISLOGICAL" => matches!(value, FVal::Bool(_)),
+                    _ => false,
+                };
+                Ok(FVal::Bool(result))
+            }
+            "PRODUCT" => Ok(match self.collect_numbers(&args) {
+                Ok(numbers) => FVal::Num(if numbers.is_empty() { 0.0 } else { numbers.into_iter().product() }),
+                Err(error) => FVal::Err(error),
+            }),
+            "MEDIAN" => Ok(match self.collect_numbers(&args) {
+                Ok(mut numbers) if numbers.is_empty() => FVal::Err("#NUM!"),
+                Ok(mut numbers) => {
+                    numbers.sort_by(f64::total_cmp);
+                    let middle = numbers.len() / 2;
+                    FVal::Num(if numbers.len() % 2 == 0 {
+                        (numbers[middle - 1] + numbers[middle]) / 2.0
+                    } else { numbers[middle] })
+                }
+                Err(error) => FVal::Err(error),
+            }),
+            "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
+                if args.is_empty() || args.len() > 2 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let digits = match args.get(1) {
+                    Some(EvalArg::Val(value)) => match value.as_num() {
+                        Ok(number) => number.trunc() as i32,
+                        Err(error) => return Ok(FVal::Err(error)),
+                    },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => 0,
+                };
+                match value.as_num() {
+                    Err(error) => Ok(FVal::Err(error)),
+                    Ok(number) => {
+                        if !(-308..=308).contains(&digits) { return Ok(FVal::Err("#NUM!")); }
+                        let factor = 10f64.powi(digits);
+                        let scaled = number * factor;
+                        let rounded = match name {
+                            "ROUNDUP" => if scaled >= 0.0 { scaled.ceil() } else { scaled.floor() },
+                            "ROUNDDOWN" | "TRUNC" => scaled.trunc(),
+                            _ => scaled,
+                        };
+                        Ok(FVal::Num(rounded / factor))
+                    }
+                }
+            }
+            "SQRT" | "EXP" | "LN" | "LOG10" | "SIGN" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(match value.as_num() {
+                    Err(error) => FVal::Err(error),
+                    Ok(number) => match name {
+                        "SQRT" if number < 0.0 => FVal::Err("#NUM!"),
+                        "SQRT" => FVal::Num(number.sqrt()),
+                        "EXP" => {
+                            let result = number.exp();
+                            if result.is_finite() { FVal::Num(result) } else { FVal::Err("#NUM!") }
+                        }
+                        "LN" if number <= 0.0 => FVal::Err("#NUM!"),
+                        "LN" => FVal::Num(number.ln()),
+                        "LOG10" if number <= 0.0 => FVal::Err("#NUM!"),
+                        "LOG10" => FVal::Num(number.log10()),
+                        "SIGN" => FVal::Num(if number > 0.0 { 1.0 } else if number < 0.0 { -1.0 } else { 0.0 }),
+                        _ => FVal::Err("#VALUE!"),
+                    }
+                })
+            }
+            "POWER" | "LOG" => {
+                if args.len() < 1 || args.len() > 2 || (name == "POWER" && args.len() != 2) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let (Some(first), Some(second)) = (scalar_arg(&args, 0), if args.len() == 2 { scalar_arg(&args, 1) } else { None }) else {
+                    if name == "LOG" && args.len() == 1 {
+                        let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                        return Ok(match value.as_num() {
+                            Ok(number) if number > 0.0 => FVal::Num(number.log10()),
+                            Ok(_) => FVal::Err("#NUM!"),
+                            Err(error) => FVal::Err(error),
+                        });
+                    }
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                Ok(match (first.as_num(), second.as_num()) {
+                    (Ok(base), Ok(exponent)) if name == "POWER" => {
+                        let result = base.powf(exponent);
+                        if result.is_finite() { FVal::Num(result) } else { FVal::Err("#NUM!") }
+                    }
+                    (Ok(number), Ok(base)) if number > 0.0 && base > 0.0 && base != 1.0 => FVal::Num(number.log(base)),
+                    (Ok(_), Ok(_)) => FVal::Err("#NUM!"),
+                    (Err(error), _) | (_, Err(error)) => FVal::Err(error),
+                })
+            }
+            "PI" => Ok(if args.is_empty() { FVal::Num(std::f64::consts::PI) } else { FVal::Err("#VALUE!") }),
+            "LEFT" | "RIGHT" | "MID" => {
+                let valid = if name == "MID" { args.len() == 3 } else { (1..=2).contains(&args.len()) };
+                if !valid { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let chars: Vec<char> = value.as_text().chars().collect();
+                let (start, count) = if name == "MID" {
+                    let (Some(start), Some(count)) = (scalar_arg(&args, 1), scalar_arg(&args, 2)) else { return Ok(FVal::Err("#VALUE!")); };
+                    let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                    if start < 1.0 || count < 0.0 { return Ok(FVal::Err("#VALUE!")); }
+                    ((start as usize).saturating_sub(1), count as usize)
+                } else {
+                    let count = match args.get(1) {
+                        Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 0.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
+                        Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                        None => 1,
+                    };
+                    if name == "LEFT" { (0, count) } else { (chars.len().saturating_sub(count), count) }
+                };
+                Ok(FVal::Text(chars.into_iter().skip(start).take(count).collect()))
+            }
+            "REPT" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(value), Some(count)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                match count.as_num() {
+                    Ok(n) if n >= 0.0 && n <= 100_000.0 => {
+                        let text = value.as_text();
+                        if text.len().saturating_mul(n as usize) > 1_000_000 { Ok(FVal::Err("#VALUE!")) }
+                        else { Ok(FVal::Text(text.repeat(n as usize))) }
+                    }
+                    Ok(_) => Ok(FVal::Err("#VALUE!")),
+                    Err(error) => Ok(FVal::Err(error)),
+                }
+            }
+            "EXACT" => {
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(a), Some(b)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(FVal::Bool(a.as_text() == b.as_text()))
+            }
+            "PROPER" | "CLEAN" | "VALUE" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                let text = value.as_text();
+                match name {
+                    "PROPER" => {
+                        let mut new_word = true;
+                        let converted: String = text.chars().map(|ch| {
+                            if ch.is_alphanumeric() {
+                                let result = if new_word { ch.to_uppercase().to_string() } else { ch.to_lowercase().to_string() };
+                                new_word = false;
+                                result
+                            } else {
+                                new_word = true;
+                                ch.to_string()
+                            }
+                        }).collect();
+                        Ok(FVal::Text(converted))
+                    }
+                    "CLEAN" => Ok(FVal::Text(text.chars().filter(|ch| !(*ch as u32 <= 0x1f || (0x7f..=0x9f).contains(&(*ch as u32)))).collect())),
+                    _ => Ok(match text.trim().parse::<f64>() {
+                        Ok(number) => FVal::Num(number),
+                        Err(_) => FVal::Err("#VALUE!"),
+                    }),
+                }
+            }
+            "FIND" | "SEARCH" => {
+                if args.len() < 2 || args.len() > 3 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(needle), Some(haystack)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
+                let start = match args.get(2) {
+                    Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 1.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
+                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    None => 1,
+                };
+                let source = haystack.as_text();
+                let target = needle.as_text();
+                let source_chars: Vec<char> = source.chars().collect();
+                if start > source_chars.len() + 1 { return Ok(FVal::Err("#VALUE!")); }
+                let remainder: String = source_chars.iter().skip(start - 1).collect();
+                let (source_cmp, target_cmp) = if name == "SEARCH" {
+                    (remainder.to_lowercase(), target.to_lowercase())
+                } else { (remainder, target) };
+                Ok(match source_cmp.find(&target_cmp) {
+                    Some(byte_index) => FVal::Num(start as f64 + source_cmp[..byte_index].chars().count() as f64),
+                    None => FVal::Err("#VALUE!"),
+                })
+            }
+            "SUBSTITUTE" => {
+                if args.len() < 3 || args.len() > 4 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(source), Some(old), Some(new)) = (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2)) else { return Ok(FVal::Err("#VALUE!")); };
+                let source = source.as_text();
+                let old = old.as_text();
+                let new = new.as_text();
+                if old.is_empty() { return Ok(FVal::Text(source)); }
+                if let Some(EvalArg::Val(instance)) = args.get(3) {
+                    let Ok(instance) = instance.as_num() else { return Ok(FVal::Err("#VALUE!")); };
+                    let instance = instance as usize;
+                    if instance == 0 { return Ok(FVal::Err("#VALUE!")); }
+                    let mut count = 0usize;
+                    let mut output = String::new();
+                    let mut rest = source.as_str();
+                    while let Some(index) = rest.find(&old) {
+                        output.push_str(&rest[..index]);
+                        count += 1;
+                        if count == instance { output.push_str(&new); }
+                        else { output.push_str(&old); }
+                        rest = &rest[index + old.len()..];
+                    }
+                    output.push_str(rest);
+                    Ok(FVal::Text(output))
+                } else if args.len() == 4 { Ok(FVal::Err("#VALUE!")) }
+                else { Ok(FVal::Text(source.replace(&old, &new))) }
+            }
+            "REPLACE" => {
+                if args.len() != 4 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(source), Some(start), Some(count), Some(replacement)) =
+                    (scalar_arg(&args, 0), scalar_arg(&args, 1), scalar_arg(&args, 2), scalar_arg(&args, 3))
+                    else { return Ok(FVal::Err("#VALUE!")); };
+                let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
+                if start < 1.0 || count < 0.0 { return Ok(FVal::Err("#VALUE!")); }
+                let chars: Vec<char> = source.as_text().chars().collect();
+                let start = (start as usize).saturating_sub(1).min(chars.len());
+                let end = start.saturating_add(count as usize).min(chars.len());
+                let mut output: String = chars[..start].iter().collect();
+                output.push_str(&replacement.as_text());
+                output.extend(chars[end..].iter());
+                Ok(FVal::Text(output))
+            }
             "SUMIF" | "COUNTIF" | "AVERAGEIF" => {
                 if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
                 let criteria_values = match self.values_for_range(&args[0]) {
@@ -1087,6 +1317,13 @@ impl<'a> Evaluator<'a> {
             }
             _ => Err(()),
         }
+    }
+}
+
+fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
+    match args.get(index) {
+        Some(EvalArg::Val(value)) => Some(value),
+        _ => None,
     }
 }
 
@@ -1567,8 +1804,7 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[0][2].text, "42");
         assert_eq!(sheet.rows[0][3].text, "10");
         assert_eq!(sheet.rows[0][4].text, "#DIV/0!");
-        // NA() is intentionally unsupported until its dedicated function is added;
-        // unsupported formulas retain their source cache instead of being overwritten.
+        assert_eq!(sheet.rows[0][5].text, "99");
     }
 
     #[test]
