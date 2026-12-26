@@ -2697,6 +2697,31 @@ mod window_and_decimal_toolbar_regression_tests {
     }
 
     #[test]
+    fn percent_button_toggles_format_on_and_off() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::infer_from_text("0.125".into())]];
+        sheet.col_count = 1;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "percent-toggle.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(&app.workbook.as_ref().unwrap().sheets[0])];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((0, 0));
+
+        app.toggle_selection_percent_format();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt.as_deref(), Some("0.00%"));
+
+        app.toggle_selection_percent_format();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.style_of(sheet.rows[0][0].style_idx).num_fmt, None);
+    }
+
+    #[test]
     fn decimal_adjustment_updates_selected_cells_and_supports_undo() {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![CellValue::infer_from_text("12.345".into())]];
