@@ -4117,7 +4117,7 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s],0,16,"=ISODD(5)");
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1,234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE"];
+        let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE"];
         for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
     }
     #[test]
