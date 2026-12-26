@@ -247,6 +247,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 let n = s.parse::<f64>().map_err(|_| ())?;
+                if !n.is_finite() { return Err(()); }
                 tokens.push(Tok::Num(n));
             }
             _ if c == '$' || c.is_ascii_alphabetic() || c == '_' => {
@@ -1618,7 +1619,7 @@ impl<'a> Evaluator<'a> {
                 Ok(number_result(rounded))
             }
             "GCD" | "LCM" => {
-                let values = match self.collect_numbers(&args) { Ok(v) if !v.is_empty() => v, Ok(_) => return Ok(FVal::Num(0.0)), Err(e) => return Ok(FVal::Err(e)) };
+                let values = match self.collect_numbers(&args) { Ok(v) if !v.is_empty() => v, Ok(_) => return Ok(FVal::Err("#VALUE!")), Err(e) => return Ok(FVal::Err(e)) };
                 let mut result: u128 = if name == "GCD" { 0 } else { 1 };
                 for value in values {
                     if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > u64::MAX as f64 { return Ok(FVal::Err("#NUM!")); }
@@ -1823,7 +1824,7 @@ impl<'a> Evaluator<'a> {
                 let values=self.collect_all_values(&args[2..]);
                 let mut parts=Vec::new();
                 for v in values {
-                    if let FVal::Err(e)=v {return Ok(FVal::Err(e));}
+                    if let FVal::Err(e)=&v {return Ok(FVal::Err(*e));}
                     if ignore && (matches!(v,FVal::Empty)||matches!(v,FVal::Text(ref t) if t.is_empty())) {continue;}
                     parts.push(v.as_text());
                 }
@@ -2469,6 +2470,8 @@ fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let text = text.to_lowercase();
     let mut tokens = Vec::new();
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
@@ -2508,6 +2511,8 @@ fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
         (FVal::Empty,FVal::Num(y)) => 0.0f64.partial_cmp(y),
         (FVal::Empty,FVal::Empty) => Some(Ordering::Equal),
         (FVal::Text(x),FVal::Text(y)) => Some(x.to_lowercase().cmp(&y.to_lowercase())),
+        (FVal::Empty,FVal::Text(y)) => Some(String::new().cmp(&y.to_lowercase())),
+        (FVal::Text(x),FVal::Empty) => Some(x.to_lowercase().cmp("")),
         (FVal::Bool(x),FVal::Bool(y)) => Some(x.cmp(y)),
         _ => { let (ra,rb)=(rank(a),rank(b)); if ra!=rb {Some(ra.cmp(&rb))}
             else if ra==0 { let x=match a {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; let y=match b {FVal::Empty=>0.0,FVal::Num(n)=>*n,_=>0.0}; x.partial_cmp(&y) }
