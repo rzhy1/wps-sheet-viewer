@@ -863,26 +863,28 @@ impl<'a> Evaluator<'a> {
                 EvalArg::Val(v) => match v {
                     FVal::Num(n) => nums.push(*n),
                     FVal::Bool(b) => nums.push(if *b { 1.0 } else { 0.0 }),
-                    FVal::Text(s) => {
-                        if let Ok(n) = s.trim().parse::<f64>() { nums.push(n); }
-                    }
+                    FVal::Text(text) => { if let Some(n) = parse_excel_number(text) { nums.push(n); } }
                     FVal::Empty => {}
                     FVal::Err(e) => return Err(e),
                 },
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                    let max_r = (*r1).min(sheet.rows.len().saturating_sub(1));
-                    let max_c = (*c1).min(sheet.col_count.saturating_sub(1));
-                    if sheet.rows.is_empty() || sheet.col_count == 0 { continue; }
-                    for r in *r0..=max_r {
-                        for c in *c0..=max_c {
-                            let v = self.eval_cell(*sheet_idx, r, c)
-                                .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, r, c));
-                            match v {
-                                FVal::Num(n) => nums.push(n),
-                                FVal::Err(e) => return Err(e),
-                                _ => {}
-                            }
+                    // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
+                    let coords: Vec<(usize, usize)> = {
+                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
+                        sheet.rows.iter().enumerate()
+                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
+                            .flat_map(|(row, values)| {
+                                let last = (*c1).min(values.len().saturating_sub(1));
+                                if values.is_empty() || *c0 > last { Vec::new() }
+                                else { (*c0..=last).map(|col| (row, col)).collect() }
+                            }).collect()
+                    };
+                    for (row, col) in coords {
+                        match self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
+                            FVal::Num(n) => nums.push(n),
+                            FVal::Err(e) => return Err(e),
+                            _ => {}
                         }
                     }
                 }
@@ -897,19 +899,23 @@ impl<'a> Evaluator<'a> {
             match arg {
                 EvalArg::Val(v) => vals.push(v.clone()),
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
-                        vals.push(FVal::Err("#REF!"));
-                        continue;
+                    let coords: Vec<(usize, usize)> = {
+                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                            vals.push(FVal::Err("#REF!"));
+                            continue;
+                        };
+                        sheet.rows.iter().enumerate()
+                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
+                            .flat_map(|(row, values)| {
+                                let last = (*c1).min(values.len().saturating_sub(1));
+                                if values.is_empty() || *c0 > last { Vec::new() }
+                                else { (*c0..=last).map(|col| (row, col)).collect() }
+                            }).collect()
                     };
-                    let max_r = (*r1).min(sheet.rows.len().saturating_sub(1));
-                    let max_c = (*c1).min(sheet.col_count.saturating_sub(1));
-                    if sheet.rows.is_empty() || sheet.col_count == 0 { continue; }
-                    for r in *r0..=max_r {
-                        for c in *c0..=max_c {
-                            let v = self.eval_cell(*sheet_idx, r, c)
-                                .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, r, c));
-                            vals.push(v);
-                        }
+                    for (row, col) in coords {
+                        let value = self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        if !matches!(value, FVal::Empty) { vals.push(value); }
                     }
                 }
             }
@@ -966,7 +972,20 @@ impl<'a> Evaluator<'a> {
 
     fn values_for_range(&mut self, arg: &EvalArg) -> Result<Vec<FVal>, &'static str> {
         match arg {
-            EvalArg::Range { .. } => Ok(self.collect_all_values(std::slice::from_ref(arg))),
+            EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
+                let total = (r1.saturating_sub(*r0).saturating_add(1))
+                    .checked_mul(c1.saturating_sub(*c0).saturating_add(1))
+                    .ok_or("#NUM!")?;
+                if total > 1_000_000 { return Err("#NUM!"); }
+                let mut values = Vec::with_capacity(total);
+                for row in *r0..=*r1 {
+                    for col in *c0..=*c1 {
+                        values.push(self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)));
+                    }
+                }
+                Ok(values)
+            }
             EvalArg::Val(_) => Err("#VALUE!"),
         }
     }
@@ -1978,11 +1997,20 @@ fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
 }
 
 fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
+    let raw = criteria.as_text();
+    let error_code = match raw.trim().to_ascii_uppercase().as_str() {
+        "#NULL!" => Some("#NULL!"), "#DIV/0!" => Some("#DIV/0!"), "#VALUE!" => Some("#VALUE!"),
+        "#REF!" => Some("#REF!"), "#NAME?" => Some("#NAME?"), "#NUM!" => Some("#NUM!"),
+        "#N/A" => Some("#N/A"), "#SPILL!" => Some("#SPILL!"), "#CALC!" => Some("#CALC!"),
+        _ => None,
+    };
+    if let Some(expected) = error_code {
+        return matches!(value, FVal::Err(actual) if actual.eq_ignore_ascii_case(expected));
+    }
     if let FVal::Err(expected) = criteria {
         return matches!(value, FVal::Err(actual) if actual.eq_ignore_ascii_case(expected));
     }
     if let FVal::Err(_) = value { return false; }
-    let raw = criteria.as_text();
     let (operator, expected) = if let Some(rest) = raw.strip_prefix(">=") {
         (">=", rest)
     } else if let Some(rest) = raw.strip_prefix("<=") {
