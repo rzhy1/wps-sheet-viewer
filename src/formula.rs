@@ -920,7 +920,8 @@ impl<'a> Evaluator<'a> {
                 }
             }
             _ => FVal::Err("#VALUE!"),
-        }    }
+        }
+    }
 
     fn range_bounds(arg: &EvalArg) -> Result<(usize, usize, usize, usize, usize), &'static str> {
         match arg {
