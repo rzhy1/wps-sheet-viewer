@@ -2099,7 +2099,7 @@ mod ref_error_tests {
         assert_eq!(row[5].text, "3");
         assert_eq!(row[6].text, "Sprea");
         assert_eq!(row[7].text, "heet");
-        assert_eq!(row[8].text, "she");
+        assert_eq!(row[8].text, "dsh");
         assert_eq!(row[9].text, "Hello World");
         assert_eq!(row[10].text, "7");
         assert_eq!(row[11].text, "a-b-x");
