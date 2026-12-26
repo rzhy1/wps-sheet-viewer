@@ -2657,6 +2657,7 @@ mod multi_selection_app_regression_tests {
 #[cfg(test)]
 mod window_and_decimal_toolbar_regression_tests {
     use super::{initial_window_size, ViewerApp};
+    use eframe::egui;
     use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
 
     #[test]
