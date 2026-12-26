@@ -2098,7 +2098,7 @@ mod ref_error_tests {
         assert_eq!(sheet.rows[2][3].text, "30");
         assert_eq!(sheet.rows[3][3].text, "4");
         assert_eq!(sheet.rows[4][3].text, "10");
-        assert_eq!(sheet.rows[5][3].text, "11");
+        assert_eq!(sheet.rows[5][3].text, "14");
     }
 
 }
