@@ -2379,7 +2379,7 @@ mod ref_error_tests {
     }
 
     #[test]
-    fn coun­ta_counts_formula_empty_text_while_countblank_counts_it_as_blank() {
+    fn counta_counts_formula_empty_text_while_countblank_counts_it_as_blank() {
         let mut workbook = WorkbookData::default();
         let idx = add_sheet(&mut workbook, "S");
         set_formula(&mut workbook.sheets[idx], 0, 0, "=IF(TRUE,\"\",\"x\")");
