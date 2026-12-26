@@ -1280,7 +1280,7 @@ impl<'a> Evaluator<'a> {
         if args.is_empty() { return FVal::Err("#VALUE!"); }
         let mut arrays: Vec<Vec<FVal>> = Vec::new();
         let mut scalar_flags = Vec::new();
-        let mut length = 1usize;
+        let mut range_length: Option<usize> = None;
         for arg in args {
             match arg {
                 EvalArg::Range { .. } => {
@@ -1288,8 +1288,10 @@ impl<'a> Evaluator<'a> {
                         Ok(values) => values,
                         Err(error) => return FVal::Err(error),
                     };
-                    if length != 1 && length != values.len() { return FVal::Err("#VALUE!"); }
-                    length = values.len();
+                    if range_length.is_some_and(|length| length != values.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_length = Some(values.len());
                     arrays.push(values);
                     scalar_flags.push(false);
                 }
@@ -1299,6 +1301,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+        let length = range_length.unwrap_or(1);
         let mut total = 0.0;
         for index in 0..length {
             let mut product = 1.0;
@@ -2063,6 +2066,39 @@ mod ref_error_tests {
         assert_eq!(row[11].text, "a-b-x");
         assert_eq!(row[12].text, "TRUE");
         assert_eq!(row[13].text, "TRUE");
+    }
+
+    #[test]
+    fn evaluates_index_match_vlookup_hlookup_and_sumproduct() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "S");
+        {
+            let sheet = &mut workbook.sheets[idx];
+            for (row, key, amount) in [(0, "A", "10"), (1, "B", "20"), (2, "C", "30")] {
+                set_value(sheet, row, 0, key);
+                set_value(sheet, row, 1, amount);
+            }
+            set_value(sheet, 3, 0, "1");
+            set_value(sheet, 3, 1, "2");
+            set_value(sheet, 4, 0, "3");
+            set_value(sheet, 4, 1, "4");
+            set_formula(sheet, 0, 3, "=INDEX(B1:B3,2)");
+            set_formula(sheet, 1, 3, "=MATCH(\"B\",A1:A3,0)");
+            set_formula(sheet, 2, 3, "=VLOOKUP(\"C\",A1:B3,2,FALSE)");
+            set_formula(sheet, 3, 3, "=HLOOKUP(2,A4:B5,2,FALSE)");
+            set_formula(sheet, 4, 3, "=SUMPRODUCT(A4:B5)");
+            set_formula(sheet, 5, 3, "=SUMPRODUCT(A4:A5,B4:B5)");
+        }
+
+        recalculate_workbook(&mut workbook);
+
+        let sheet = &workbook.sheets[idx];
+        assert_eq!(sheet.rows[0][3].text, "20");
+        assert_eq!(sheet.rows[1][3].text, "2");
+        assert_eq!(sheet.rows[2][3].text, "30");
+        assert_eq!(sheet.rows[3][3].text, "4");
+        assert_eq!(sheet.rows[4][3].text, "10");
+        assert_eq!(sheet.rows[5][3].text, "11");
     }
 
 }
