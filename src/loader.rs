@@ -4380,7 +4380,7 @@ fn verify_saved_sheet_metadata(
             }
             for (row_index, expected_px) in layout.row_heights.iter().enumerate() {
                 if (*expected_px - 24.0).abs() <= 1.0 { continue; }
-                let expected_points = *expected_px / 1.333;
+                let expected_points = f64::from(*expected_px) / 1.333;
                 let actual_points = row_heights.get(&row_index).copied().ok_or_else(|| {
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 行行高记录丢失", row_index + 1)
                 })?;
@@ -4389,7 +4389,7 @@ fn verify_saved_sheet_metadata(
                 }
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
-                let expected_width = ((*expected_px - 10.0) / 7.6).max(1.0);
+                let expected_width = ((f64::from(*expected_px) - 10.0) / 7.6).max(1.0);
                 let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
                     format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
                 })?;
