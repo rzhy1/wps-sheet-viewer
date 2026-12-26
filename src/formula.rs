@@ -3453,3 +3453,216 @@ mod static_dependency_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod formula_semantics_hardening_tests {
+    use super::{
+        apply_formula_results, recalculate_workbook, recalculate_workbook_incremental,
+        recalculate_workbook_with_graph, tokenize, wildcard_match, FVal, FormulaDependencyGraph,
+    };
+    use crate::model::{CellKind, CellValue, SheetData, WorkbookData};
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn compares_excel_scalar_types_in_excel_order() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=1<\"a\"");
+        set_formula(&mut wb.sheets[s],0,1,"=\"a\"<TRUE");
+        set_formula(&mut wb.sheets[s],0,2,"=1=\"1\"");
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        assert_eq!(row[0].text,"TRUE");
+        assert_eq!(row[1].text,"TRUE");
+        assert_eq!(row[2].text,"FALSE");
+    }
+
+    #[test]
+    fn parses_excel_numeric_text_with_grouping_percent_and_exponent() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=\"1,000\"+1");
+        set_formula(&mut wb.sheets[s],0,1,"=\"50%\"*2");
+        set_formula(&mut wb.sheets[s],0,2,"=\"1e3\"+0");
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        assert_eq!(row[0].text,"1001");
+        assert_eq!(row[1].text,"1");
+        assert_eq!(row[2].text,"1000");
+    }
+
+    #[test]
+    fn countif_can_match_error_codes_as_text_criteria() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_value(&mut wb.sheets[s],0,0,"#N/A");
+        wb.sheets[s].rows[0][0].kind=CellKind::Error;
+        set_value(&mut wb.sheets[s],1,0,"#DIV/0!");
+        wb.sheets[s].rows[1][0].kind=CellKind::Error;
+        set_formula(&mut wb.sheets[s],0,1,"=COUNTIF(A1:A2,\"#N/A\")");
+        set_formula(&mut wb.sheets[s],1,1,"=COUNTIF(A1:A2,\"#DIV/0!\")");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][1].text,"1");
+        assert_eq!(wb.sheets[s].rows[1][1].text,"1");
+    }
+
+    #[test]
+    fn arithmetic_non_finite_results_are_error_cells() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=EXP(1000)");
+        set_formula(&mut wb.sheets[s],0,1,"=1/0");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][0].text,"#NUM!");
+        assert_eq!(wb.sheets[s].rows[0][0].kind,CellKind::Error);
+        assert_eq!(wb.sheets[s].rows[0][1].text,"#DIV/0!");
+        assert_eq!(wb.sheets[s].rows[0][1].kind,CellKind::Error);
+    }
+
+    #[test]
+    fn empty_formula_result_is_written_as_empty_cell_not_numeric_zero() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        let mut cache=HashMap::new();
+        cache.insert((s,0,0),Ok(FVal::Empty));
+        apply_formula_results(&mut wb,&[(s,0,0)],&cache);
+        assert_eq!(wb.sheets[s].rows[0][0].kind,CellKind::Empty);
+        assert_eq!(wb.sheets[s].rows[0][0].text,"");
+    }
+
+    #[test]
+    fn wildcard_escape_and_unicode_codepoint_matching() {
+        assert!(wildcard_match("~*","*"));
+        assert!(wildcard_match("~?","?"));
+        assert!(wildcard_match("~~","~"));
+        assert!(wildcard_match("中?","中文"));
+        assert!(!wildcard_match("~*","anything"));
+    }
+
+    #[test]
+    fn parser_rejects_extreme_parenthesis_nesting_without_panicking() {
+        let expr=format!("{}1{}","(".repeat(10_000),")".repeat(10_000));
+        assert!(tokenize(&expr).is_err());
+    }
+
+    #[test]
+    fn sparse_sum_of_entire_column_visits_only_stored_cells() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_value(&mut wb.sheets[s],0,0,"1");
+        set_value(&mut wb.sheets[s],1,0,"2");
+        set_value(&mut wb.sheets[s],2,0,"3");
+        set_formula(&mut wb.sheets[s],0,1,"=SUM(A1:A1048576)");
+        let started=Instant::now();
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][1].text,"6");
+        assert!(started.elapsed().as_millis()<100,"sparse SUM took {:?}",started.elapsed());
+    }
+
+    #[test]
+    fn unicode_len_uses_current_codepoint_semantics_and_left_preserves_chinese() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=LEN(\"😀\")");
+        set_formula(&mut wb.sheets[s],0,1,"=LEFT(\"中文测试\",2)");
+        recalculate_workbook(&mut wb);
+        // 当前引擎按 Unicode scalar value 计数；Excel 的 LEN 按 UTF-16 code unit 计数。
+        assert_eq!(wb.sheets[s].rows[0][0].text,"1");
+        assert_eq!(wb.sheets[s].rows[0][1].text,"中文");
+    }
+
+    #[test]
+    fn absolute_reference_forms_are_resolved() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_value(&mut wb.sheets[s],0,0,"10");
+        set_value(&mut wb.sheets[s],1,1,"20");
+        set_value(&mut wb.sheets[s],2,2,"30");
+        set_formula(&mut wb.sheets[s],3,3,"=$A$1+B$2+$C3");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[3][3].text,"60");
+    }
+
+    #[test]
+    fn aggregate_error_propagates_and_iferror_handles_it() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_value(&mut wb.sheets[s],0,0,"1");
+        set_value(&mut wb.sheets[s],1,0,"#N/A"); wb.sheets[s].rows[1][0].kind=CellKind::Error;
+        set_value(&mut wb.sheets[s],2,0,"3");
+        set_formula(&mut wb.sheets[s],0,1,"=SUM(A1:A3)");
+        set_formula(&mut wb.sheets[s],1,1,"=IFERROR(SUM(A1:A3),0)");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][1].text,"#N/A");
+        assert_eq!(wb.sheets[s].rows[1][1].text,"0");
+    }
+
+    #[test]
+    fn common_math_and_statistics_functions_return_expected_values() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=CEILING(5.2,2)");
+        set_formula(&mut wb.sheets[s],0,1,"=FLOOR(5.9,2)");
+        set_formula(&mut wb.sheets[s],0,2,"=MROUND(5,2)");
+        set_formula(&mut wb.sheets[s],0,3,"=GCD(12,18)");
+        set_formula(&mut wb.sheets[s],0,4,"=LCM(4,6)");
+        set_formula(&mut wb.sheets[s],0,5,"=FACT(5)");
+        set_formula(&mut wb.sheets[s],0,6,"=COMBIN(5,2)");
+        set_formula(&mut wb.sheets[s],0,7,"=PERMUT(5,2)");
+        set_formula(&mut wb.sheets[s],0,8,"=EVEN(3)");
+        set_formula(&mut wb.sheets[s],0,9,"=ODD(2)");
+        set_formula(&mut wb.sheets[s],0,10,"=SUMSQ(3,4)");
+        set_formula(&mut wb.sheets[s],0,11,"=STDEV.P(1,2,3)");
+        set_formula(&mut wb.sheets[s],0,12,"=VAR.P(1,2,3)");
+        set_formula(&mut wb.sheets[s],0,13,"=LARGE(A2:A4,1)");
+        set_formula(&mut wb.sheets[s],0,14,"=SMALL(A2:A4,1)");
+        set_formula(&mut wb.sheets[s],0,15,"=PERCENTILE.INC(A2:A4,0.5)");
+        set_formula(&mut wb.sheets[s],0,16,"=QUARTILE.INC(A2:A4,2)");
+        set_value(&mut wb.sheets[s],1,0,"1"); set_value(&mut wb.sheets[s],2,0,"2"); set_value(&mut wb.sheets[s],3,0,"3");
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        for (index,expected) in ["6","4","6","6","12","120","10","20","4","3","25","0.816496580927726","0.6666666666666666","3","1","2","2"].iter().enumerate() {
+            let actual=row[index].text.parse::<f64>().unwrap();
+            let wanted=expected.parse::<f64>().unwrap();
+            assert!((actual-wanted).abs()<1e-9,"cell {index}: {actual} != {wanted}");
+        }
+    }
+
+    #[test]
+    fn lazy_ifs_switch_and_choose_do_not_evaluate_unselected_arguments() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=IFS(TRUE,11,UNKNOWN_FUNCTION(1),22)");
+        set_formula(&mut wb.sheets[s],0,1,"=SWITCH(2,1,UNKNOWN_FUNCTION(1),2,33,UNKNOWN_FUNCTION(2))");
+        set_formula(&mut wb.sheets[s],0,2,"=CHOOSE(2,UNKNOWN_FUNCTION(1),44,UNKNOWN_FUNCTION(2))");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][0].text,"11");
+        assert_eq!(wb.sheets[s].rows[0][1].text,"33");
+        assert_eq!(wb.sheets[s].rows[0][2].text,"44");
+    }
+
+    #[test]
+    fn incremental_and_full_recalculation_match_after_deterministic_input_changes() {
+        let mut incremental=WorkbookData::default(); let s=add_sheet(&mut incremental,"S");
+        set_value(&mut incremental.sheets[s],0,0,"2");
+        for row in 0..40 {
+            let formula=if row==0 {"=A1+1".to_string()} else {format!("=B{}+{}",row,row%7+1)};
+            set_formula(&mut incremental.sheets[s],row,1,&formula);
+        }
+        let mut full=incremental.clone();
+        let mut graph=FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut incremental,&mut graph);
+        set_value(&mut incremental.sheets[s],0,0,"17");
+        set_value(&mut full.sheets[s],0,0,"17");
+        recalculate_workbook_incremental(&mut incremental,&mut graph,s,0,0);
+        recalculate_workbook(&mut full);
+        for row in 0..40 {
+            assert_eq!(incremental.sheets[s].rows[row][1].text,full.sheets[s].rows[row][1].text,"row {row}");
+        }
+    }
+}
