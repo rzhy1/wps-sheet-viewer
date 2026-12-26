@@ -452,7 +452,8 @@ impl<'a> Evaluator<'a> {
         };
         if let Some(formula) = sheet.formulas.get(&(r, c)).cloned() {
             if self.visiting.contains(&key) { return Ok(FVal::Err("#CYCLE!")); }
-            if self.visiting.len() >= 512 { return Ok(FVal::Err("#NUM!")); }
+            // Windows 测试线程栈较小；保守限制为 64 层，避免深链在保护触发前耗尽栈。
+            if self.visiting.len() >= 64 { return Ok(FVal::Err("#NUM!")); }
             self.visiting.insert(key);
             let previous_sheet = self.current_sheet_idx;
             let previous_formula = self.current_formula;
