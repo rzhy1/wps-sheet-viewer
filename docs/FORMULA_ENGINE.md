@@ -25,6 +25,7 @@
 
 - 当前 LEN、LEFT、RIGHT、MID、FIND 等文本操作按 Rust Unicode scalar value（char）处理。Excel 的部分文本函数按 UTF-16 code unit 计数；例如单个补充平面 emoji 在这里 LEN 为 1，而 Excel 通常为 2。
 - 数值文本转换支持常见千分位逗号、百分号、科学计数法、常见货币符号及前后空格。它是近似 Excel 的通用解析，不等同于 Excel 对所有区域设置、会计格式和本地化分隔符的完整解析。
+- TODAY/NOW 当前以 UTC 系统时间计算序列值，尚未应用 Windows 本地时区偏移；跨时区工作簿应将其视为兼容性限制。
 
 ## 尚未实现或不完整的高级特性
 
