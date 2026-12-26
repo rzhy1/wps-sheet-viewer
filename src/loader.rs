@@ -7132,7 +7132,10 @@ mod export_fallback_regression_tests {
 
     #[test]
     fn xlsx_format_preserves_horizontal_and_vertical_alignment_together() {
-        let path = temp_test_path("combined_alignment.xlsx");
+        let path = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_combined_alignment_{}.xlsx",
+            std::process::id()
+        ));
         let style = CellStyle {
             h_align: HAlign::Center,
             v_align: VAlign::Bottom,
