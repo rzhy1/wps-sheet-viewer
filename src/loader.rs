@@ -7296,10 +7296,37 @@ mod biff8_style_tests {
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
         );
-        assert_eq!(
-            structure_snapshot(&roundtrip),
-            source_structure,
-            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
+        let roundtrip_structure = structure_snapshot(&roundtrip);
+        if roundtrip_structure != source_structure {
+            for (source_sheet, roundtrip_sheet) in source.sheets.iter().zip(roundtrip.sheets.iter()) {
+                let source_widths: Vec<_> = source_sheet.col_widths_hint.iter()
+                    .map(|(index, width)| (*index, *width)).collect();
+                let roundtrip_widths: Vec<_> = roundtrip_sheet.col_widths_hint.iter()
+                    .map(|(index, width)| (*index, *width)).collect();
+                eprintln!(
+                    "[ET roundtrip diagnostic] sheet={} source_rows={} roundtrip_rows={} source_widths={:?} roundtrip_widths={:?}",
+                    source_sheet.name,
+                    source_sheet.rows.len(),
+                    roundtrip_sheet.rows.len(),
+                    source_widths.iter().take(8).collect::<Vec<_>>(),
+                    roundtrip_widths.iter().take(8).collect::<Vec<_>>()
+                );
+            }
+            if let Ok(file) = File::open(&roundtrip_path) {
+                if let Ok(mut archive) = ZipArchive::new(file) {
+                    if let Some(xml) = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml") {
+                        if let Some(start) = xml.find("<cols") {
+                            let end = xml[start..].find("</cols>").map(|offset| start + offset + 7)
+                                .unwrap_or_else(|| (start + 3000).min(xml.len()));
+                            eprintln!("[ET roundtrip diagnostic] sheet1 cols XML={}", &xml[start..end]);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            roundtrip_structure == source_structure,
+            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip; see compact diagnostics above"
         );
         assert_eq!(
             cell_value_snapshot(&roundtrip),
