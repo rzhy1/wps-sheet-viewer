@@ -1500,8 +1500,8 @@ impl<'a> Evaluator<'a> {
                 if old.is_empty() { return Ok(FVal::Text(source)); }
                 if let Some(EvalArg::Val(instance)) = args.get(3) {
                     let Ok(instance) = instance.as_num() else { return Ok(FVal::Err("#VALUE!")); };
-                    let instance = instance as usize;
-                    if instance == 0 { return Ok(FVal::Err("#VALUE!")); }
+                    if instance < 1.0 { return Ok(FVal::Err("#VALUE!")); }
+                    let instance = instance.trunc() as usize;
                     let mut count = 0usize;
                     let mut output = String::new();
                     let mut rest = source.as_str();
@@ -1870,17 +1870,17 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(ch) = chars.next() {
         if ch == '~' {
-            tokens.push(chars.next().unwrap_or('~'));
+            tokens.push((chars.next().unwrap_or('~'), false));
         } else {
-            tokens.push(ch);
+            tokens.push((ch, ch == '*' || ch == '?'));
         }
     }
     let text: Vec<char> = text.chars().collect();
     let mut previous = vec![false; text.len() + 1];
     previous[0] = true;
-    for token in tokens {
+    for (token, is_wildcard) in tokens {
         let mut current = vec![false; text.len() + 1];
-        if token == '*' {
+        if is_wildcard && token == '*' {
             current[0] = previous[0];
             for index in 1..=text.len() {
                 current[index] = previous[index] || current[index - 1];
@@ -1888,7 +1888,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         } else {
             for index in 1..=text.len() {
                 current[index] = previous[index - 1]
-                    && (token == '?' || token == text[index - 1]);
+                    && (is_wildcard && token == '?' || token == text[index - 1]);
             }
         }
         previous = current;
@@ -2473,6 +2473,14 @@ mod ref_error_tests {
         assert_eq!(row[0].text, "0");
         assert_eq!(row[1].text, "FALSE");
         assert_eq!(row[2].text, "9");
+    }
+
+    #[test]
+    fn wildcard_criteria_support_tilde_escaped_metacharacters() {
+        assert!(wildcard_match("a~*", "a*"));
+        assert!(!wildcard_match("a~*", "abc"));
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(wildcard_match("a*c", "abbbc"));
     }
 
 }
