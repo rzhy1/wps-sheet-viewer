@@ -4511,7 +4511,7 @@ mod formula_semantics_hardening_tests {
 
 #[cfg(test)]
 mod formula_change_kind_tests {
-    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph};
+    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph,RangeIndex};
     use crate::model::{SheetData,WorkbookData};
     use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
