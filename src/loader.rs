@@ -3587,7 +3587,7 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(element)) if element.name().as_ref() == b"c" => {
+            Ok(Event::Start(element)) if element.name().as_ref() == "c" => {
                 let mut coordinate = None;
                 let mut style_id = 0usize;
                 let mut numeric_storage = true;
@@ -3596,9 +3596,9 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                         continue;
                     };
                     match attribute.key.as_ref() {
-                        b"r" => coordinate = parse_excel_coord(value),
-                        b"s" => style_id = value.parse::<usize>().unwrap_or(0),
-                        b"t" => numeric_storage = value.is_empty() || value == "n",
+                        "r" => coordinate = parse_excel_coord(value),
+                        "s" => style_id = value.parse::<usize>().unwrap_or(0),
+                        "t" => numeric_storage = value.is_empty() || value == "n",
                         _ => {}
                     }
                 }
@@ -3609,7 +3609,7 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                     })));
                 raw_value.clear();
             }
-            Ok(Event::Start(element)) if element.name().as_ref() == b"v" => {
+            Ok(Event::Start(element)) if element.name().as_ref() == "v" => {
                 in_value = current.is_some();
             }
             Ok(Event::Text(element)) if in_value => {
@@ -3617,10 +3617,10 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                     raw_value.push_str(value);
                 }
             }
-            Ok(Event::End(element)) if element.name().as_ref() == b"v" => {
+            Ok(Event::End(element)) if element.name().as_ref() == "v" => {
                 in_value = false;
             }
-            Ok(Event::End(element)) if element.name().as_ref() == b"c" => {
+            Ok(Event::End(element)) if element.name().as_ref() == "c" => {
                 if let Some((row, col, should_restore)) = current.take() {
                     if should_restore && !sheet.formulas.contains_key(&(row, col)) {
                         if let Ok(value) = raw_value.parse::<f64>() {
