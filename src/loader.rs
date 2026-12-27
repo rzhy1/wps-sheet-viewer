@@ -5125,9 +5125,7 @@ fn patch_error_formula_cells_xml(
         match reader.read_event() {
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 for attribute in element.attributes().flatten() {
-                    let value = std::str::from_utf8(attribute.value.as_ref())
-                        .unwrap_or_default()
-                        .to_string();
+                    let value = attribute.value.as_ref().to_string();
                     match attribute.key.as_ref() {
                         "r" => cell_ref = Some(value),
                         "s" => style_id = Some(value),
