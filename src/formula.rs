@@ -1773,7 +1773,7 @@ impl<'a> Evaluator<'a> {
             EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                 Ok((*sheet_idx, *r0, *c0, *r1, *c1))
             }
-            EvalArg::Val(_) => Err("#VALUE!"),
+            EvalArg::Val(_) | EvalArg::Array { .. } => Err("#VALUE!"),
         }
     }
 
