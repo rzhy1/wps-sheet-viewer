@@ -7058,6 +7058,8 @@ mod text_format_compatibility_tests {
             "=TEXT(0.125,\"0.0%\")",
             "=TEXT(-1234.5,\"(#,##0.00)\")",
             "=TEXT(1234.5,\"0.00E+00\")",
+            "=TEXT(-1234.5,\"$#,##0.00\")",
+            "=TEXT(-1234.5,\"0.00E+00\")",
         ];
         for (col, formula) in formulas.iter().enumerate() {
             sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
@@ -7077,6 +7079,8 @@ mod text_format_compatibility_tests {
             "12.5%",
             "(1,234.50)",
             "1.23E+03",
+            "-$1,234.50",
+            "-1.23E+03",
         ];
         for (col, wanted) in expected.iter().enumerate() {
             assert_eq!(&row[col].text, wanted, "TEXT format result at column {col}");
