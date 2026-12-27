@@ -7509,6 +7509,8 @@ mod biff8_style_tests {
                 let layout = SheetLayoutState::from_sheet(sheet);
                 let mut row_heights: Vec<_> = layout.row_heights.iter()
                     .enumerate()
+                    // 默认 24px 行高不需要写入 XML；只比较有实际版式意义的自定义行高。
+                    .filter(|(_, value)| (**value - 24.0).abs() > 1.0)
                     .map(|(idx, value)| (idx, *value))
                     .collect();
                 let mut col_widths: Vec<_> = layout.col_widths.iter()
