@@ -7407,6 +7407,42 @@ mod tests {
     }
 
     #[test]
+    fn biff_supbook_external_link_parts_survive_xlsx_export_and_reopen() {
+        let path = temp_test_path("biff_supbook_external_link_roundtrip.xlsx");
+        let mut generated = Workbook::new();
+        generated.add_worksheet().write_string(0, 0, "value").unwrap();
+        generated.save(&path).unwrap();
+
+        let encoded_target = "\x01\x01D工作文件\x03源文件.xls";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&(encoded_target.encode_utf16().count() as u16).to_le_bytes());
+        payload.push(1);
+        for unit in encoded_target.encode_utf16() {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+        payload.extend_from_slice(&6u16.to_le_bytes());
+        payload.push(0);
+        payload.extend_from_slice(b"Sheet1");
+
+        let link = parse_biff_supbook(&payload, 1).expect("BIFF SUPBOOK external workbook");
+        assert!(biff_external_links_are_restorable(std::slice::from_ref(&link)));
+        assert_eq!(link.ooxml_part_path.as_deref(), Some("xl/externalLinks/externalLink2.xml"));
+        restore_external_workbook_links(&path, &[link]).unwrap();
+        verify_xlsx_package_integrity(&path).unwrap();
+
+        let reopened = load_spreadsheet(&path).expect("reopen XLSX with restored BIFF external link");
+        assert!(reopened.risk_info.has_external_links);
+        assert!(reopened.risk_info.external_workbook_links.iter().any(|item| {
+            item.target.as_deref() == Some("file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/%E6%BA%90%E6%96%87%E4%BB%B6.xls")
+                && item.sheet_names == vec!["Sheet1".to_string()]
+                && item.ooxml_part_path.as_deref() == Some("xl/externalLinks/externalLink2.xml")
+        }));
+        assert!(!reopened.risk_info.unsupported_features.iter().any(|feature| feature == "外部工作簿链接"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn external_workbook_link_metadata_reads_target_sheets_and_names() {
         let path = temp_test_path("external_link_metadata.xlsx");
         let file = File::create(&path).unwrap();
