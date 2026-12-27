@@ -1343,6 +1343,11 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                     sheet.col_count = sheet.col_count.max(col + 1);
                     continue;
                 };
+                // Calamine 能解码成合法 OOXML 外部引用时，保留公式本身；
+                // BIFF 缓存值只负责当前显示，不应因为本工具不能重算外链而丢弃公式。
+                let preserved_formula = sheet.formulas.get(&(row, col))
+                    .filter(|formula| can_preserve_biff_external_formula(formula))
+                    .cloned();
                 let cell = &mut sheet.rows[row][col];
                 let mut error_formula = None;
                 match result {
@@ -1368,15 +1373,14 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                     }
                 }
                 cell.date_serial = None;
-                match error_formula {
-                    Some(formula) => {
-                        sheet.formulas.insert((row, col), formula);
-                    }
-                    None => {
-                        // 仅保留缓存结果时，清掉 calamine 生成的近似公式，
-                        // 避免内存值与另存为后的文件值不一致。
-                        sheet.formulas.remove(&(row, col));
-                    }
+                if let Some(formula) = preserved_formula {
+                    sheet.formulas.insert((row, col), formula);
+                } else if let Some(formula) = error_formula {
+                    sheet.formulas.insert((row, col), formula);
+                } else {
+                    // 无法确认公式文本可写回时，仅保留 BIFF 缓存结果，避免写出
+                    // Calamine 的 #REF!/Unsupported ptg 占位公式。
+                    sheet.formulas.remove(&(row, col));
                 }
                 sheet.col_count = sheet.col_count.max(col + 1);
             }
@@ -1780,6 +1784,43 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
         i += 1;
     }
     (String::from_utf8(out).unwrap_or_else(|_| formula.to_string()), unresolved)
+}
+
+/// 仅当 Calamine 已将 BIFF 外部引用解码为可写回的 Excel 外部工作簿语法时保留公式。
+/// 方括号必须出现在公式字符串常量之外；PtgNameX/失效引用占位符仍回退到缓存值。
+fn can_preserve_biff_external_formula(formula: &str) -> bool {
+    if is_unsupported_biff_formula(formula) {
+        return false;
+    }
+    let (normalized, unresolved) = normalize_biff_formula(formula);
+    if unresolved
+        || normalized.trim().trim_start_matches('=').trim().eq_ignore_ascii_case("#REF!")
+    {
+        return false;
+    }
+
+    let bytes = normalized.as_bytes();
+    let mut in_string = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                if in_string && bytes.get(index + 1) == Some(&b'"') {
+                    index += 2;
+                    continue;
+                }
+                in_string = !in_string;
+            }
+            b'[' if !in_string => {
+                if bytes[index + 1..].contains(&b']') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Calamine 在读取 BIFF 内置名称时会剥离 OOXML 保留前缀；写回 XLSX 前必须恢复。
@@ -6236,6 +6277,17 @@ mod tests {
         assert!(is_unsupported_biff_formula("Unsupported ptg: 1e"));
         assert!(!is_unsupported_biff_formula("=SUM(A1:A3)"));
         assert!(!is_unsupported_biff_formula("=#REF!"));
+    }
+
+    #[test]
+    fn preserves_only_decoded_biff_external_formula_text() {
+        assert!(can_preserve_biff_external_formula("='[Rates.xlsx]Sheet1'!$B$2"));
+        assert!(can_preserve_biff_external_formula("=SUM('[Book.xlsx]Sheet1'!A1:A3)"));
+        assert!(!can_preserve_biff_external_formula("=\"literal [Book.xlsx]Sheet1\""));
+        assert!(!can_preserve_biff_external_formula("=A1+[PtgNameX]"));
+        assert!(!can_preserve_biff_external_formula("=Unrecognised formula: token 0x1e"));
+        assert!(!can_preserve_biff_external_formula("=#REF!"));
+        assert!(!can_preserve_biff_external_formula("=#REF!A1"));
     }
 
     fn temp_test_path(name: &str) -> PathBuf {
