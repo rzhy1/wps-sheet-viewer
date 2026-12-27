@@ -7734,7 +7734,7 @@ mod biff8_style_tests {
 
     #[test]
     fn xlsx_border_styles_survive_write_and_reopen() {
-        let path = temp_test_path("all_border_styles_roundtrip.xlsx");
+        let path = biff_test_temp_path("all_border_styles_roundtrip.xlsx");
         let styles = [
             BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed, BorderStyle::Dotted,
             BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair, BorderStyle::MediumDashed,
