@@ -5106,7 +5106,7 @@ fn patch_error_formula_cells_xml(
                 if byte == active_quote {
                     quote = None;
                 }
-            } else if byte == b'"' || byte == b'\\'' {
+            } else if byte == b'"' {
                 quote = Some(byte);
             } else if byte == b'>' {
                 break;
