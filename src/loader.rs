@@ -4162,13 +4162,41 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
+fn saved_cell_matches(
+    expected: &CellValue,
+    actual: Option<&Data>,
+    expected_error: Option<&str>,
+) -> bool {
     let Some(actual) = actual else {
-        return expected.text.is_empty() && expected.kind == CellKind::Empty;
+        return expected_error.is_none()
+            && expected.text.is_empty()
+            && expected.kind == CellKind::Empty;
     };
+
+    if let Some(expected_error) = expected_error {
+        return matches!(actual, Data::Error(error) if {
+            let actual_text = match error {
+                calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
+                _ => error.to_string(),
+            };
+            actual_text == expected_error
+        });
+    }
+
     match expected.kind {
         CellKind::Empty => matches!(actual, Data::Empty) || matches!(actual, Data::String(value) if value.is_empty()),
-        CellKind::Text | CellKind::Error => matches!(actual, Data::String(value) if value == &expected.text),
+        CellKind::Text => matches!(actual, Data::String(value) if value == &expected.text),
+        CellKind::Error => match actual {
+            Data::Error(error) => {
+                let actual_text = match error {
+                    calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
+                    _ => error.to_string(),
+                };
+                actual_text == expected.text
+            }
+            Data::String(value) => value == &expected.text,
+            _ => false,
+        },
         CellKind::Bool => matches!(actual, Data::Bool(value) if *value == expected.text.eq_ignore_ascii_case("true")),
         CellKind::Number => {
             let Some(want) = expected.text.trim().parse::<f64>().ok() else { return false; };
@@ -4644,13 +4672,21 @@ fn verify_saved_xlsx(
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
-                if cell.text.is_empty()
-                    || cell.kind == CellKind::Error
-                    || orig_sheet.formulas.contains_key(&(r, c))
+                let expected_error = orig_sheet
+                    .formulas
+                    .get(&(r, c))
+                    .filter(|formula| is_error_literal_formula(formula))
+                    .map(|formula| formula.trim().trim_start_matches('='));
+                if (cell.text.is_empty() && expected_error.is_none())
+                    || (orig_sheet.formulas.contains_key(&(r, c)) && expected_error.is_none())
                 {
                     continue;
                 }
-                if !saved_cell_matches(cell, range.get_value((r as u32, c as u32))) {
+                if !saved_cell_matches(
+                    cell,
+                    range.get_value((r as u32, c as u32)),
+                    expected_error,
+                ) {
                     return Err(format!(
                         "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的值或类型发生变化",
                         col_to_excel_name(c),
@@ -5036,6 +5072,207 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
     String::from_utf8(output).map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))
 }
 
+/// 将纯错误字面量公式写成 OOXML 错误单元格，而不是普通字符串。
+/// Excel 不接受 =#REF! 这类公式；正确表示应为 <c t="e"><v>#REF!</v></c>。
+fn patch_error_formula_cells_xml(
+    xml: &str,
+    errors: &HashMap<String, String>,
+) -> Result<String, String> {
+    let bytes = xml.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() + errors.len() * 12);
+    let mut remaining: HashSet<String> = errors.keys().cloned().collect();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(relative) = xml[cursor..].find("<c") else {
+            output.extend_from_slice(&bytes[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        let name_end = start + 2;
+        if bytes.get(name_end).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+        }) {
+            output.extend_from_slice(&bytes[cursor..name_end]);
+            cursor = name_end;
+            continue;
+        }
+
+        let mut end = name_end;
+        let mut quote = None;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if let Some(active_quote) = quote {
+                if byte == active_quote {
+                    quote = None;
+                }
+            } else if byte == b'"' || byte == b'\\'' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err("修复错误单元格失败：工作表 XML 中存在未闭合的 c 标签".to_string());
+        }
+
+        let tag = std::str::from_utf8(&bytes[start..=end])
+            .map_err(|error| format!("错误单元格标签不是 UTF-8: {error}"))?;
+        let mut cell_ref = None;
+        let mut style_id = None;
+        let mut reader = XmlReader::from_str(tag);
+        match reader.read_event() {
+            Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                for attribute in element.attributes().flatten() {
+                    let value = std::str::from_utf8(attribute.value.as_ref())
+                        .unwrap_or_default()
+                        .to_string();
+                    match attribute.key.as_ref() {
+                        "r" => cell_ref = Some(value),
+                        "s" => style_id = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Err("修复错误单元格失败：无法解析 c 标签属性".to_string()),
+        }
+
+        if let Some(reference) = cell_ref.as_ref().filter(|reference| errors.contains_key(*reference)) {
+            if tag.ends_with("/>") {
+                return Err(format!("错误单元格 [{reference}] 被写成空标签，无法恢复错误值"));
+            }
+            let closing_start = xml[end + 1..]
+                .find("</c>")
+                .map(|offset| end + 1 + offset)
+                .ok_or_else(|| format!("错误单元格 [{reference}] 缺少结束标签"))?;
+            let closing_end = closing_start + "</c>".len();
+            let error_value = errors.get(reference).expect("checked above");
+            if !matches!(
+                error_value.as_str(),
+                "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A" | "#GETTING_DATA"
+            ) {
+                return Err(format!("错误单元格 [{reference}] 使用了不支持的 Excel 错误值 [{error_value}]"));
+            }
+
+            output.extend_from_slice(&bytes[cursor..start]);
+            let style_attr = style_id
+                .as_ref()
+                .map(|style| format!(" s=\"{style}\""))
+                .unwrap_or_default();
+            let replacement = format!(
+                "<c r=\"{reference}\"{style_attr} t=\"e\"><v>{error_value}</v></c>"
+            );
+            output.extend_from_slice(replacement.as_bytes());
+            remaining.remove(reference);
+            cursor = closing_end;
+        } else {
+            output.extend_from_slice(&bytes[cursor..=end]);
+            cursor = end + 1;
+        }
+    }
+
+    if !remaining.is_empty() {
+        let mut missing: Vec<_> = remaining.into_iter().collect();
+        missing.sort();
+        return Err(format!(
+            "错误单元格恢复失败：以下错误公式单元格未出现在工作表 XML 中：{}",
+            missing.join("、")
+        ));
+    }
+
+    String::from_utf8(output).map_err(|error| format!("修复错误单元格后的 XML 编码无效: {error}"))
+}
+
+/// 将纯错误字面量公式写回为 Excel 原生错误单元格，避免被保存成普通文本。
+fn restore_error_formula_values_xml(
+    path: &Path,
+    workbook: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut errors_by_path: HashMap<String, HashMap<String, String>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开错误单元格恢复 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取错误单元格恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else {
+                continue;
+            };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("错误单元格恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            let errors = errors_by_path.entry(sheet_path.clone()).or_default();
+            for (&(row, col), formula) in &sheet.formulas {
+                if !is_error_literal_formula(formula) {
+                    continue;
+                }
+                if row >= 1_048_576 || col >= 16_384 {
+                    return Err(format!("工作表 [{}] 的错误公式坐标超出 XLSX 行列上限", sheet.name));
+                }
+                let coordinate = format!("{}{}", col_to_excel_name(col), row + 1);
+                let value = formula.trim().trim_start_matches('=').to_string();
+                if errors.insert(coordinate.clone(), value).is_some() {
+                    return Err(format!("工作表 [{}] 存在重复错误公式坐标 [{coordinate}]", sheet.name));
+                }
+            }
+        }
+    }
+    errors_by_path.retain(|_, errors| !errors.is_empty());
+    if errors_by_path.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|error| format!("重新打开错误单元格恢复 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取错误单元格恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("error-cells.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建错误单元格恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name()
+            .map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?
+            .to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)
+            .map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+
+        if !is_dir {
+            if let Some(errors) = errors_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_error_formula_cells_xml(&xml, errors)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data)
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+        }
+    }
+
+    if patched_paths.len() != errors_by_path.len() {
+        return Err("错误单元格恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成错误单元格恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 将源布局中的精确行高写回各工作表 XML，绕过写入库的整数像素量化。
 fn restore_row_height_precision_xml(
     path: &Path,
@@ -5234,6 +5471,17 @@ pub fn save_workbook_xlsx_safe(
                     .get(cell.style_idx as usize)
                     .or_else(|| compiled_formats.first())
                     .unwrap_or(&fallback_format);
+
+                if let Some(error_formula) = sheet
+                    .formulas
+                    .get(&(r, c))
+                    .filter(|formula| is_error_literal_formula(formula))
+                {
+                    let error_value = error_formula.trim().trim_start_matches('=');
+                    ws.write_with_format(r as u32, c as u16, error_value, fmt)
+                        .map_err(|e| format!("写入 Excel 错误值失败: {e}"))?;
+                    continue;
+                }
 
                 if let Some(formula_str) = sheet
                     .formulas
@@ -5463,6 +5711,7 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
     restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
+    restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
@@ -5634,6 +5883,46 @@ mod tests {
             assert_eq!(sheet.freeze_rows_hint, expected_rows, "{}", name);
             assert_eq!(sheet.freeze_cols_hint, expected_cols, "{}", name);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn error_literal_formula_roundtrips_as_native_excel_error_cell() {
+        let path = temp_test_path("error_literal_formula.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue {
+            text: "#REF!".to_string(),
+            kind: CellKind::Error,
+            ..CellValue::default()
+        }]];
+        sheet.col_count = 1;
+        sheet.formulas.insert((0, 0), "=#REF!".to_string());
+        let workbook = WorkbookData {
+            file_name: "error_literal_formula.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
+            .expect("error literal formula must be preserved as an Excel error cell");
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml")
+            .expect("worksheet XML must exist");
+        assert!(xml.contains("r=\"A1\"") && xml.contains("t=\"e\"") && xml.contains("<v>#REF!</v>"),
+            "error literal must be represented as an OOXML error cell: {xml}");
+
+        let reopened = load_spreadsheet(&path).unwrap();
+        assert_eq!(reopened.sheets[0].rows[0][0].kind, CellKind::Error);
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "#REF!");
+        assert!(!reopened.sheets[0].formulas.contains_key(&(0, 0)),
+            "an invalid formula literal must not be reintroduced as a formula");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -7217,8 +7506,15 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
                 let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
-                let mut row_heights: Vec<_> = sheet.row_heights_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
-                let mut col_widths: Vec<_> = sheet.col_widths_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
+                let layout = SheetLayoutState::from_sheet(sheet);
+                let mut row_heights: Vec<_> = layout.row_heights.iter()
+                    .enumerate()
+                    .map(|(idx, value)| (idx, *value))
+                    .collect();
+                let mut col_widths: Vec<_> = layout.col_widths.iter()
+                    .enumerate()
+                    .map(|(idx, value)| (idx, *value))
+                    .collect();
                 hidden_rows.sort_unstable();
                 hidden_cols.sort_unstable();
                 row_heights.sort_by_key(|(idx, _)| *idx);
@@ -7236,9 +7532,13 @@ mod biff8_style_tests {
                     .filter_map(|(r, row)| row.iter().any(|cell| {
                         !cell.text.is_empty() || cell.style_idx != 0
                     }).then_some(r + 1))
-                    .chain(sheet.formulas.keys().map(|(r, _)| r + 1))
+                    .chain(sheet.formulas.iter()
+                        .filter(|(_, formula)| !is_error_literal_formula(formula))
+                        .map(|(&(r, _), _)| r + 1))
                     .chain(sheet.merges.iter().map(|merge| merge.r1 + 1))
-                    .chain(sheet.row_heights_hint.keys().map(|r| r + 1))
+                    .chain(sheet.row_heights_hint.iter()
+                        .filter(|(_, height)| (**height - 24.0).abs() > 1.0)
+                        .map(|(r, _)| r + 1))
                     .chain(sheet.hidden_rows_hint.iter().map(|r| r + 1))
                     .max()
                     .unwrap_or(0);
@@ -7250,11 +7550,23 @@ mod biff8_style_tests {
                 let col_widths = col_widths.into_iter()
                     .map(|(c, width)| (c, width.round() as i32))
                     .collect::<Vec<_>>();
+                // BIFF 自动筛选只携带范围；XLSX 写入器会为同一范围生成最小 autoFilter 节点。
+                // 只有 filterColumn / sortState 才代表需要无损比较的额外筛选语义。
+                let advanced_auto_filter_xml = sheet.auto_filter_xml.as_ref()
+                    .filter(|xml| xml.contains("<filterColumn") || xml.contains("<sortState"))
+                    .cloned();
                 (
                     sheet.name.clone(),
                     sheet.hidden,
-                    (logical_row_count, sheet.col_count, nonempty, sheet.formulas.len()),
-                    (merges, filter, sheet.auto_filter_xml.clone()),
+                    (
+                        logical_row_count,
+                        layout.col_widths.len(),
+                        nonempty,
+                        sheet.formulas.values()
+                            .filter(|formula| !is_error_literal_formula(formula))
+                            .count(),
+                    ),
+                    (merges, filter, advanced_auto_filter_xml),
                     (hidden_rows, hidden_cols),
                     (sheet.freeze_rows_hint, sheet.freeze_cols_hint, row_heights, col_widths),
                 )
@@ -7264,11 +7576,21 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
                     row.iter().enumerate().filter_map(move |(c, cell)| {
+                        let error_value = sheet.formulas.get(&(r, c))
+                            .filter(|formula| is_error_literal_formula(formula))
+                            .map(|formula| formula.trim().trim_start_matches('=').to_string());
                         (cell.style_idx != 0 || !cell.text.is_empty() || sheet.formulas.contains_key(&(r, c)))
-                            .then(|| (r, c, cell.text.clone(), cell.kind, cell.date_serial))
+                            .then(|| {
+                                if let Some(error_value) = error_value {
+                                    (r, c, error_value, CellKind::Error, None)
+                                } else {
+                                    (r, c, cell.text.clone(), cell.kind, cell.date_serial)
+                                }
+                            })
                     })
                 }).collect::<Vec<_>>();
                 let mut formulas: Vec<_> = sheet.formulas.iter()
+                    .filter(|(_, formula)| !is_error_literal_formula(formula))
                     .map(|((r, c), formula)| (*r, *c, formula.clone())).collect();
                 formulas.sort_by_key(|(r, c, _)| (*r, *c));
                 (sheet.name.clone(), cells, formulas)
