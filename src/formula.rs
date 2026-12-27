@@ -1823,18 +1823,19 @@ impl<'a> Evaluator<'a> {
                         return FVal::Err("#VALUE!");
                     }
                     match self.values_for_range(&args[2]) {
-                        Ok(values) if values.len() == criteria_values.len() => values,
+                        Ok(values) if values.len() == criteria_values.len() => Some(values),
                         Ok(_) => return FVal::Err("#VALUE!"),
                         Err(error) => return FVal::Err(error),
                     }
                 } else {
-                    criteria_values.clone()
+                    None
                 };
                 let mut sum = 0.0;
                 let mut count = 0usize;
-                for (test, value) in criteria_values.iter().zip(sum_values.iter()) {
+                for (index, test) in criteria_values.iter().enumerate() {
                     if !criteria_matches(test, criteria) { continue; }
                     if name == "COUNTIF" { count += 1; continue; }
+                    let value = sum_values.as_ref().map_or(test, |values| &values[index]);
                     match value {
                         FVal::Num(number) => { sum += number; count += 1; }
                         FVal::Err(error) => return FVal::Err(error),
@@ -1977,7 +1978,7 @@ impl<'a> Evaluator<'a> {
             "MATCH" => {
                 if !(2..=3).contains(&args.len()) { return FVal::Err("#VALUE!"); }
                 let lookup = match scalar_arg(args, 0) {
-                    Some(value) => value.clone(),
+                    Some(value) => value,
                     None => return FVal::Err("#VALUE!"),
                 };
                 let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
@@ -1998,10 +1999,10 @@ impl<'a> Evaluator<'a> {
                     let col = if r0 == r1 { c0 + offset } else { c0 };
                     let value = self.eval_cell(sheet_idx, row, col).unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
                     if match_type == 0 {
-                        if criteria_matches(&value, &lookup) { return FVal::Num((offset + 1) as f64); }
+                        if criteria_matches(&value, lookup) { return FVal::Num((offset + 1) as f64); }
                         continue;
                     }
-                    let ordering = compare_fvals(&value, &lookup);
+                    let ordering = compare_fvals(&value, lookup);
                     let eligible = match (match_type, ordering) {
                         (1, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) => true,
                         (-1, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) => true,
@@ -2023,7 +2024,7 @@ impl<'a> Evaluator<'a> {
             "VLOOKUP" | "HLOOKUP" => {
                 if !(3..=4).contains(&args.len()) { return FVal::Err("#VALUE!"); }
                 let lookup = match scalar_arg(args, 0) {
-                    Some(value) => value.clone(),
+                    Some(value) => value,
                     None => return FVal::Err("#VALUE!"),
                 };
                 let (sheet_idx, r0, c0, r1, c1) = match Self::range_bounds(&args[1]) {
@@ -2049,14 +2050,14 @@ impl<'a> Evaluator<'a> {
                     let col = if vertical { c0 } else { c0 + offset };
                     let candidate = self.eval_cell(sheet_idx, row, col)
                         .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
-                    if criteria_matches(&candidate, &lookup) {
+                    if criteria_matches(&candidate, lookup) {
                         let result_row = if vertical { r0 + offset } else { r0 + index - 1 };
                         let result_col = if vertical { c0 + index - 1 } else { c0 + offset };
                         return self.eval_cell(sheet_idx, result_row, result_col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, result_row, result_col));
                     }
                     if approximate {
-                        let eligible = matches!(compare_fvals(&candidate, &lookup),
+                        let eligible = matches!(compare_fvals(&candidate, lookup),
                             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
                         if eligible {
                             let replace = best.as_ref().is_none_or(|(_, current)| {
@@ -2501,7 +2502,7 @@ impl<'a> Evaluator<'a> {
                 let length=if vertical {lr1-lr0+1}else{lc1-lc0+1};
                 let return_length=if vertical {rr1.saturating_sub(rr0)+1}else{rc1.saturating_sub(rc0)+1};
                 if return_length!=length {return Ok(FVal::Err("#VALUE!"));}
-                let not_found=args.get(3).and_then(|a|if let EvalArg::Val(v)=a{Some(v.clone())}else{None});
+                let not_found=args.get(3).and_then(|a|if let EvalArg::Val(v)=a{Some(v)}else{None});
                 let mode=args.get(4).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(0.0) as i32;
                 let search=args.get(5).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(1.0) as i32;
                 if ![-1,0,1,2].contains(&mode)||![-2,-1,1,2].contains(&search){return Ok(FVal::Err("#VALUE!"));}
@@ -2531,7 +2532,7 @@ impl<'a> Evaluator<'a> {
                 if let Some((offset,_))=best {
                     let (rr,rc)=if vertical {(rr0+offset,rc0)}else{(rr0,rc0+offset)};
                     Ok(self.eval_cell(rs,rr,rc).unwrap_or_else(|_|self.raw_cell_to_fval(rs,rr,rc)))
-                }else{Ok(not_found.map_or(FVal::Err("#N/A"),|v|v))}
+                }else{Ok(not_found.map_or(FVal::Err("#N/A"),|v|v.clone()))}
             }
             "XMATCH" => {
                 if args.len()<2||args.len()>4{return Ok(FVal::Err("#VALUE!"));}
@@ -5745,5 +5746,41 @@ mod sumproduct_move_regression_tests {
         assert_eq!(row[0].text, "10");
         assert_eq!(row[1].text, "20");
         assert_eq!(row[2].text, "32");
+    }
+}
+
+
+#[cfg(test)]
+mod lookup_borrow_regression_tests {
+    use super::recalculate_workbook;
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn lookup_and_criteria_functions_keep_results_after_borrowing_inputs() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        for (row, key, value) in [(0, "1", "one"), (1, "2", "two"), (2, "3", "three")] {
+            sheet.set_cell_text_preserve_style(row, 0, key.to_string());
+            sheet.set_cell_text_preserve_style(row, 1, value.to_string());
+        }
+        let formulas = [
+            "=MATCH(2,A1:A3,0)",
+            "=VLOOKUP(2,A1:B3,2,FALSE)",
+            "=XLOOKUP(9,A1:A3,B1:B3,\"missing\")",
+            "=SUMIF(A1:A3,\">1\")",
+            "=AVERAGEIF(A1:A3,\">1\")",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(4, col, (*formula).to_string());
+            sheet.formulas.insert((4, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+        recalculate_workbook(&mut workbook);
+        let row = &workbook.sheets[0].rows[4];
+        let expected = ["2", "two", "missing", "5", "2.5"];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(row[col].text, *wanted, "lookup result at column {col}");
+        }
     }
 }
