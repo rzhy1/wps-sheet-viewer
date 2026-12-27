@@ -409,23 +409,30 @@ type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
 type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
 /// 遍历矩形范围内实际存储的单元格坐标。仅缓存每个命中行的末列，不构造可能极大的逐单元格坐标数组。
 struct SparseRangeIter {
-    rows: std::vec::IntoIter<(usize, usize)>,
-    start_col: usize,
+    runs: std::vec::IntoIter<(usize, usize, usize)>,
     current: Option<(usize, usize, usize)>,
 }
 
 impl SparseRangeIter {
     fn new(rows: &[Vec<CellValue>], start: (usize, usize), end: (usize, usize)) -> Self {
         let row_count = end.0.saturating_sub(start.0).saturating_add(1);
-        let row_bounds = rows.iter().enumerate()
-            .skip(start.0)
-            .take(row_count)
-            .filter_map(|(row, values)| {
-                let last_col = end.1.min(values.len().saturating_sub(1));
-                (!values.is_empty() && start.1 <= last_col).then_some((row, last_col))
-            })
-            .collect::<Vec<_>>();
-        Self { rows: row_bounds.into_iter(), start_col: start.1, current: None }
+        let mut runs = Vec::new();
+        for (row, values) in rows.iter().enumerate().skip(start.0).take(row_count) {
+            let last_col = end.1.min(values.len().saturating_sub(1));
+            if values.is_empty() || start.1 > last_col { continue; }
+            let mut run_start = None;
+            for col in start.1..=last_col {
+                if values[col].kind != CellKind::Empty {
+                    run_start.get_or_insert(col);
+                } else if let Some(first) = run_start.take() {
+                    runs.push((row, first, col - 1));
+                }
+            }
+            if let Some(first) = run_start {
+                runs.push((row, first, last_col));
+            }
+        }
+        Self { runs: runs.into_iter(), current: None }
     }
 }
 
@@ -441,8 +448,8 @@ impl Iterator for SparseRangeIter {
                 }
                 self.current = None;
             }
-            let (row, last_col) = self.rows.next()?;
-            self.current = Some((row, self.start_col, last_col));
+            let (row, first_col, last_col) = self.runs.next()?;
+            self.current = Some((row, first_col, last_col));
         }
     }
 }
