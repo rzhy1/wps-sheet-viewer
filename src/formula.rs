@@ -1,6 +1,6 @@
 use crate::model::{CellKind, CellValue, WorkbookData};
 use crate::theme::parse_excel_coord;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -425,71 +425,117 @@ enum RefParse {
 
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
-type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
-/// 遍历矩形范围内实际存储的单元格坐标。仅缓存每个命中行的末列，不构造可能极大的逐单元格坐标数组。
-struct SparseRangeIter {
-    runs: std::vec::IntoIter<(usize, usize, usize)>,
-    current: Option<(usize, usize, usize)>,
+/// Excel 最大行数；线段树叶节点与工作表行号一一对应。
+const EXCEL_ROW_COUNT: usize = 1_048_576;
+const RANGE_TREE_BASE: usize = 1_048_576;
+type RangeIndex = HashMap<usize, HashMap<usize, Vec<RangeDependency>>>;
+
+/// 惰性遍历范围内实际存储的单元格，不预先构造 runs/坐标数组。
+/// 对稀疏区域仅保留行列游标，避免一次性分配与命中段数量成比例的临时 Vec。
+type SparseRows<'a> = std::iter::Take<
+    std::iter::Skip<std::iter::Enumerate<std::slice::Iter<'a, Vec<CellValue>>>>,
+>;
+
+struct SparseRangeIter<'a> {
+    rows: SparseRows<'a>,
+    formulas: &'a HashMap<(usize, usize), String>,
+    start: (usize, usize),
+    end: (usize, usize),
+    current: Option<(usize, &'a Vec<CellValue>, usize)>,
 }
 
-impl SparseRangeIter {
-    fn new(rows: &[Vec<CellValue>], formulas: &HashMap<(usize, usize), String>, start: (usize, usize), end: (usize, usize)) -> Self {
+impl<'a> SparseRangeIter<'a> {
+    fn new(
+        rows: &'a [Vec<CellValue>],
+        formulas: &'a HashMap<(usize, usize), String>,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Self {
         let row_count = end.0.saturating_sub(start.0).saturating_add(1);
-        let mut runs = Vec::new();
-        for (row, values) in rows.iter().enumerate().skip(start.0).take(row_count) {
-            let last_col = end.1.min(values.len().saturating_sub(1));
-            if values.is_empty() || start.1 > last_col { continue; }
-            let mut run_start = None;
-            for col in start.1..=last_col {
-                if values[col].kind != CellKind::Empty || formulas.contains_key(&(row, col)) {
-                    run_start.get_or_insert(col);
-                } else if let Some(first) = run_start.take() {
-                    runs.push((row, first, col - 1));
-                }
-            }
-            if let Some(first) = run_start {
-                runs.push((row, first, last_col));
-            }
+        Self {
+            rows: rows.iter().enumerate().skip(start.0).take(row_count),
+            formulas,
+            start,
+            end,
+            current: None,
         }
-        Self { runs: runs.into_iter(), current: None }
     }
 }
 
-impl Iterator for SparseRangeIter {
+impl Iterator for SparseRangeIter<'_> {
     type Item = (usize, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some((row, col, last_col)) = self.current {
-                if col <= last_col {
-                    self.current = Some((row, col.saturating_add(1), last_col));
-                    return Some((row, col));
+            if let Some((row, values, col)) = self.current {
+                let last_col = self.end.1.min(values.len().saturating_sub(1));
+                if !values.is_empty() && col <= last_col {
+                    self.current = Some((row, values, col.saturating_add(1)));
+                    if values[col].kind != CellKind::Empty
+                        || self.formulas.contains_key(&(row, col))
+                    {
+                        return Some((row, col));
+                    }
+                    continue;
                 }
                 self.current = None;
             }
-            let (row, first_col, last_col) = self.runs.next()?;
-            self.current = Some((row, first_col, last_col));
+
+            let (row, values) = self.rows.next()?;
+            self.current = Some((row, values, self.start.1));
         }
     }
 }
 
-
+/// 以行区间线段树索引范围依赖。每个范围仅存储在 O(log 行数) 个规范节点中。
+/// 对某个变更行，只需检查从叶节点到根节点的路径，避免扫描所有起始行早于该行的范围。
 fn index_range_dependency(index: &mut RangeIndex, dependency: RangeDependency) {
-    index.entry(dependency.1).or_default().entry(dependency.2).or_default().push(dependency);
+    let start_row = dependency.2.min(EXCEL_ROW_COUNT - 1);
+    let end_row = dependency.4.min(EXCEL_ROW_COUNT - 1);
+    if start_row > end_row {
+        return;
+    }
+
+    let mut left = RANGE_TREE_BASE + start_row;
+    let mut right = RANGE_TREE_BASE + end_row + 1;
+    let nodes = index.entry(dependency.1).or_default();
+    while left < right {
+        if left & 1 == 1 {
+            nodes.entry(left).or_default().push(dependency);
+            left += 1;
+        }
+        if right & 1 == 1 {
+            right -= 1;
+            nodes.entry(right).or_default().push(dependency);
+        }
+        left >>= 1;
+        right >>= 1;
+    }
 }
 
-/// 返回包含变更单元格的范围依赖；先按工作表和起始行缩小候选集，再精确检查终止行与列。
+/// 点查询只访问线段树的一条根叶路径，再检查列区间；查询复杂度不随已登记范围总数线性增长。
 fn query_range_index(index: &RangeIndex, sheet_idx: usize, row: usize, col: usize) -> Vec<CellKey> {
+    if row >= EXCEL_ROW_COUNT {
+        return Vec::new();
+    }
+    let Some(nodes) = index.get(&sheet_idx) else {
+        return Vec::new();
+    };
+
     let mut formulas = Vec::new();
-    if let Some(rows) = index.get(&sheet_idx) {
-        for (_, ranges) in rows.range(..=row) {
-            for &(formula, _, _, c0, r1, c1) in ranges {
-                if row <= r1 && (c0..=c1).contains(&col) {
+    let mut node = RANGE_TREE_BASE + row;
+    while node > 0 {
+        if let Some(ranges) = nodes.get(&node) {
+            for &(formula, _, _, start_col, _, end_col) in ranges {
+                if (start_col..=end_col).contains(&col) {
                     formulas.push(formula);
                 }
             }
         }
+        node >>= 1;
     }
+    formulas.sort_unstable();
+    formulas.dedup();
     formulas
 }
 
@@ -2160,7 +2206,30 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_all_values(&mut self, args: &[EvalArg]) -> Vec<FVal> {
-        self.collect_all_values_owned(args.to_vec())
+        // Borrow the argument slice directly. Cloning args.to_vec() duplicated
+        // every array payload before the owned collector moved it into results.
+        let mut vals = Vec::new();
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => vals.push(value.clone()),
+                EvalArg::Array { values, .. } => vals.extend(values.iter().cloned()),
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                        vals.push(FVal::Err("#REF!"));
+                        continue;
+                    };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
+                    for (row, col) in coords {
+                        let value = self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        if !matches!(value, FVal::Empty) {
+                            vals.push(value);
+                        }
+                    }
+                }
+            }
+        }
+        vals
     }
 
     /// 消费拥有所有权的参数，直接移动标量 FVal，避免聚合/文本函数重复克隆字符串。
@@ -5914,6 +5983,40 @@ mod formula_range_index_tests {
         assert!(query_range_index(&index, 0, 9, 3).is_empty());
         assert_eq!(query_range_index(&index, 0, 12, 5), vec![(0, 5, 2)]);
         assert_eq!(query_range_index(&index, 1, 12, 5), vec![(1, 4, 2)]);
+    }
+
+    #[test]
+    fn interval_tree_stores_long_ranges_in_logarithmic_nodes_and_queries_boundaries() {
+        let mut index = RangeIndex::new();
+        let full_sheet: RangeDependency = ((0, 0, 0), 0, 0, 0, 1_048_575, 16_383);
+        let middle_rows: RangeDependency = ((0, 1, 0), 0, 250_000, 10, 750_000, 20);
+        let single_row: RangeDependency = ((0, 2, 0), 0, 500_000, 0, 500_000, 100);
+        index_range_dependency(&mut index, full_sheet);
+        index_range_dependency(&mut index, middle_rows);
+        index_range_dependency(&mut index, single_row);
+
+        let stored_nodes: usize = index.get(&0).unwrap().values().map(Vec::len).sum();
+        assert!(stored_nodes <= 42, "three ranges should use O(log N) segment nodes, got {stored_nodes}");
+        assert_eq!(query_range_index(&index, 0, 0, 16_383), vec![(0, 0, 0)]);
+        assert_eq!(
+            query_range_index(&index, 0, 500_000, 15),
+            vec![(0, 0, 0), (0, 1, 0), (0, 2, 0)],
+        );
+        assert_eq!(
+            query_range_index(&index, 0, 750_000, 20),
+            vec![(0, 0, 0), (0, 1, 0)],
+        );
+        assert_eq!(query_range_index(&index, 0, 750_001, 20), vec![(0, 0, 0)]);
+        assert!(query_range_index(&index, 0, 1_048_576, 0).is_empty());
+    }
+
+    #[test]
+    fn interval_tree_deduplicates_formula_hits_on_point_queries() {
+        let mut index = RangeIndex::new();
+        let formula: (usize, usize, usize) = (2, 9, 9);
+        index_range_dependency(&mut index, (formula, 0, 10, 1, 100, 50));
+        index_range_dependency(&mut index, (formula, 0, 20, 1, 90, 50));
+        assert_eq!(query_range_index(&index, 0, 50, 25), vec![formula]);
     }
 
     #[test]
