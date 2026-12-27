@@ -600,7 +600,7 @@ impl ViewerApp {
                             .hint_text("可在此输入内容或 =SUM(B2:B10) 公式后按回车生效")
                             .frame(egui::Frame::NONE),
                     );
-                    if fx_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if fx_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Some((r, c)) = self.focus_cell() {
                             let input = self.formula_bar_text.clone();
                             self.apply_cell_input(r, c, input, true);
