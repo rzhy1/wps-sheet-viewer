@@ -4320,6 +4320,27 @@ mod formula_change_kind_tests {
     }
 
     #[test]
+    fn formula_token_cache_is_shared_and_rebuilt_after_formula_changes() {
+        let mut w = WorkbookData::default();
+        let i = sheet(&mut w);
+        formula(&mut w.sheets[i], 0, 0, "=1+1");
+        formula(&mut w.sheets[i], 1, 0, "=1+1");
+        let mut g = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut w, &mut g);
+        assert_eq!(g.token_cache.len(), 1);
+        assert!(g.token_cache.contains_key("1+1"));
+
+        formula(&mut w.sheets[i], 0, 0, "=2+2");
+        formula(&mut w.sheets[i], 1, 0, "=2+2");
+        recalculate_workbook_incremental_with_kind(
+            &mut w, &mut g, i, 0, 0, ChangeKind::Formula,
+        );
+        assert_eq!(g.token_cache.len(), 1);
+        assert!(!g.token_cache.contains_key("1+1"));
+        assert!(g.token_cache.contains_key("2+2"));
+    }
+
+    #[test]
     fn one_hundred_thousand_cell_dependency_chain_does_not_overflow_the_stack() {
         let mut w = WorkbookData::default();
         let i = sheet(&mut w);
@@ -4478,6 +4499,25 @@ mod formula_diagnostic_tests {
             FormulaError::Parse {
                 pos: 2,
                 expected: "值、引用或函数调用".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn known_but_unimplemented_function_is_reported_as_unsupported() {
+        assert!(matches!(
+            diagnose("=OFFSET(A1,1,1)"),
+            FormulaError::Unsupported { feature } if feature.contains("OFFSET")
+        ));
+    }
+
+    #[test]
+    fn missing_function_closing_parenthesis_reports_parse_position() {
+        assert_eq!(
+            diagnose("=SUM(1"),
+            FormulaError::Parse {
+                pos: 3,
+                expected: "右括号 ')'".to_string(),
             }
         );
     }
