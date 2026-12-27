@@ -5557,8 +5557,9 @@ pub fn save_workbook_xlsx_safe(
                 if !sheet.col_widths_hint.contains_key(&c) && (px - inferred).abs() <= 0.5 {
                     continue;
                 }
-                // rust_xlsxwriter 的像素列宽 API 接收显示像素宽度；保留 5px 单元格内边距。
-                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
+                // rust_xlsxwriter 将像素值按 7px 字符宽度序列化，Excel 显示时再增加 5px 内边距；
+                // 因此写入前减去 5px，保证回读后的显示宽度仍等于模型宽度。
+                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
