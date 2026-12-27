@@ -5985,3 +5985,100 @@ mod lookup_borrow_regression_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod offset_indirect_reference_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn offset_and_indirect_can_supply_ranges_to_aggregate_functions() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        let other = add_sheet(&mut workbook, "Other Sheet");
+        for (row, value) in ["1", "2", "3"].iter().enumerate() {
+            set_value(&mut workbook.sheets[data], row, 0, value);
+        }
+        set_value(&mut workbook.sheets[data], 0, 1, "4");
+        set_value(&mut workbook.sheets[data], 1, 1, "8");
+        set_value(&mut workbook.sheets[other], 0, 0, "10");
+        set_value(&mut workbook.sheets[other], 1, 0, "20");
+
+        let formulas = [
+            (0, 3, "=SUM(OFFSET(A1,1,0,2,1))", "5"),
+            (1, 3, "=SUM(INDIRECT(\"A1:A3\"))", "6"),
+            (2, 3, "=OFFSET(A1,1,1)", "8"),
+            (3, 3, "=SUM(OFFSET(A1,0,0,2,2))", "15"),
+        ];
+        for (row, col, formula, _) in formulas {
+            set_formula(&mut workbook.sheets[data], row, col, formula);
+        }
+        set_formula(&mut workbook.sheets[data], 4, 3, "=SUM(INDIRECT(\"'Other Sheet'!A1:A2\"))");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        for (row, col, _, expected) in formulas {
+            assert_eq!(workbook.sheets[data].rows[row][col].text, expected);
+        }
+        assert_eq!(workbook.sheets[data].rows[4][3].text, "30");
+    }
+
+    #[test]
+    fn dynamic_reference_dependencies_invalidate_on_value_changes() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        set_value(&mut workbook.sheets[data], 0, 0, "1");
+        set_value(&mut workbook.sheets[data], 1, 0, "2");
+        set_value(&mut workbook.sheets[data], 2, 0, "3");
+        set_formula(&mut workbook.sheets[data], 0, 3, "=SUM(OFFSET(A1,1,0,2,1))");
+        set_formula(&mut workbook.sheets[data], 1, 3, "=SUM(INDIRECT(\"A1:A3\"))");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[data].rows[0][3].text, "5");
+        assert_eq!(workbook.sheets[data].rows[1][3].text, "6");
+
+        set_value(&mut workbook.sheets[data], 1, 0, "20");
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, data, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[data].rows[0][3].text, "23");
+        assert_eq!(workbook.sheets[data].rows[1][3].text, "24");
+        assert_eq!(graph.last_recalculated_count, 2);
+    }
+
+    #[test]
+    fn dynamic_reference_functions_return_excel_reference_errors_for_invalid_targets() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        set_value(&mut workbook.sheets[data], 0, 0, "1");
+        set_formula(&mut workbook.sheets[data], 0, 1, "=OFFSET(A1,-1,0)");
+        set_formula(&mut workbook.sheets[data], 1, 1, "=INDIRECT(\"Missing!A1\")");
+        set_formula(&mut workbook.sheets[data], 2, 1, "=OFFSET(A1,0,0,0,1)");
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[data].rows[0][1].text, "#REF!");
+        assert_eq!(workbook.sheets[data].rows[1][1].text, "#REF!");
+        assert_eq!(workbook.sheets[data].rows[2][1].text, "#VALUE!");
+    }
+}
