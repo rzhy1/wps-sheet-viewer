@@ -452,8 +452,9 @@ impl<'a> SparseRangeIter<'a> {
     ) -> Self {
         // 直接切片定位起始行，避免 enumerate().skip(start_row) 从第 0 行线性跳过。
         // 对接近工作表底部的范围，构造迭代器保持 O(1)。
-        let row_slice = if start.0 <= end.0 {
-            rows.get(start.0..=end.0).unwrap_or(&[])
+        let row_slice = if start.0 <= end.0 && start.0 < rows.len() {
+            let last_row = end.0.min(rows.len() - 1);
+            rows.get(start.0..=last_row).unwrap_or(&[])
         } else {
             &[]
         };
