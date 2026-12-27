@@ -7734,6 +7734,63 @@ mod biff8_style_tests {
     }
 
     #[test]
+    fn biff8_font_records_preserve_all_underline_codes() {
+        for (code, expected) in [
+            (0u8, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            let mut stream = synthetic_biff8_stream();
+            let mut position = 0usize;
+            let mut found_font = false;
+            while position + 4 <= stream.len() {
+                let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+                let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+                if record_id == 0x0031 {
+                    stream[position + 4 + 10] = code;
+                    found_font = true;
+                    break;
+                }
+                position += 4 + record_len;
+            }
+            assert!(found_font, "synthetic BIFF stream must contain a FONT record");
+            let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+            let style_idx = parsed.xf_to_style_idx[0] as usize;
+            assert_eq!(parsed.styles[style_idx].underline_style, expected, "BIFF underline {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_font_records_preserve_all_underline_variants() {
+        let xml = r#"<styleSheet>
+            <fonts count="5">
+                <font><u/></font>
+                <font><u val="double"/></font>
+                <font><u val="singleAccounting"/></font>
+                <font><u val="doubleAccounting"/></font>
+                <font><u val="none"/></font>
+            </fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="5">
+                <xf fontId="0" fillId="0" borderId="0"/>
+                <xf fontId="1" fillId="0" borderId="0"/>
+                <xf fontId="2" fillId="0" borderId="0"/>
+                <xf fontId="3" fillId="0" borderId="0"/>
+                <xf fontId="4" fillId="0" borderId="0"/>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &default_office_theme());
+        assert_eq!(styles[0].underline_style, UnderlineStyle::Single);
+        assert_eq!(styles[1].underline_style, UnderlineStyle::Double);
+        assert_eq!(styles[2].underline_style, UnderlineStyle::SingleAccounting);
+        assert_eq!(styles[3].underline_style, UnderlineStyle::DoubleAccounting);
+        assert_eq!(styles[4].underline_style, UnderlineStyle::None);
+    }
+
+    #[test]
     fn biff_and_ooxml_underline_types_are_preserved() {
         for (code, expected) in [
             (0, UnderlineStyle::None),
