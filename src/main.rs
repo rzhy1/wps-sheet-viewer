@@ -1141,9 +1141,13 @@ impl ViewerApp {
                 edit_info = Some((tr, tc, old_cell, old_formula));
             }
             if let Some((tr, tc, old_cell, old_formula)) = edit_info {
-                let formula_changed = wb.sheets.get(sheet_idx)
-                    .and_then(|sheet| sheet.formulas.get(&(tr, tc))) != old_formula.as_ref();
-                if formula_changed {
+                let current_formula = wb.sheets.get(sheet_idx)
+                    .and_then(|sheet| sheet.formulas.get(&(tr, tc)));
+                let formula_changed = current_formula != old_formula.as_ref();
+                // 公式单元格即使重新提交了相同公式，也必须完整重算。
+                // 增量重算入口针对普通输入单元格：它会失效该坐标的缓存，
+                // 但不会把该坐标本身作为公式重新求值，导致公式文本留在单元格中。
+                if formula_changed || current_formula.is_some() {
                     recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 } else {
                     recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, tr, tc);
@@ -2761,3 +2765,40 @@ mod window_and_decimal_toolbar_regression_tests {
     }
 }
 
+#[cfg(test)]
+mod inline_formula_edit_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn recommitting_unchanged_formula_recalculates_cell_value() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default()]];
+        sheet.col_count = 1;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "formula-edit-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.apply_cell_input(0, 0, "=1+1".to_string(), false);
+        assert_eq!(
+            app.workbook.as_ref().unwrap().sheets[0].rows[0][0].text,
+            "2"
+        );
+
+        app.begin_edit_cell(0, 0);
+        assert_eq!(app.editing_text, "=1+1");
+        app.commit_edit_cell(false);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=1+1"));
+        assert_eq!(sheet.rows[0][0].text, "2");
+    }
+}
