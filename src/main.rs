@@ -2765,3 +2765,40 @@ mod window_and_decimal_toolbar_regression_tests {
     }
 }
 
+#[cfg(test)]
+mod inline_formula_edit_regression_tests {
+    use super::ViewerApp;
+    use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn recommitting_unchanged_formula_recalculates_cell_value() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default()]];
+        sheet.col_count = 1;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "formula-edit-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.apply_cell_input(0, 0, "=1+1".to_string(), false);
+        assert_eq!(
+            app.workbook.as_ref().unwrap().sheets[0].rows[0][0].text,
+            "2"
+        );
+
+        app.begin_edit_cell(0, 0);
+        assert_eq!(app.editing_text, "=1+1");
+        app.commit_edit_cell(false);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=1+1"));
+        assert_eq!(sheet.rows[0][0].text, "2");
+    }
+}
