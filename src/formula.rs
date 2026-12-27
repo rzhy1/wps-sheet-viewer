@@ -2197,7 +2197,30 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_all_values(&mut self, args: &[EvalArg]) -> Vec<FVal> {
-        self.collect_all_values_owned(args.to_vec())
+        // Borrow the argument slice directly. Cloning args.to_vec() duplicated
+        // every array payload before the owned collector moved it into results.
+        let mut vals = Vec::new();
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => vals.push(value.clone()),
+                EvalArg::Array { values, .. } => vals.extend(values.iter().cloned()),
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                        vals.push(FVal::Err("#REF!"));
+                        continue;
+                    };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
+                    for (row, col) in coords {
+                        let value = self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        if !matches!(value, FVal::Empty) {
+                            vals.push(value);
+                        }
+                    }
+                }
+            }
+        }
+        vals
     }
 
     /// 消费拥有所有权的参数，直接移动标量 FVal，避免聚合/文本函数重复克隆字符串。
