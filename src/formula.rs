@@ -1,6 +1,7 @@
 use crate::model::{CellKind, CellValue, WorkbookData};
 use crate::theme::parse_excel_coord;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 enum FVal {
@@ -386,6 +387,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     Ok(tokens)
 }
 
+#[derive(Clone)]
 enum EvalArg {
     Val(FVal),
     Range { sheet_idx: usize, start: (usize, usize), end: (usize, usize) },
@@ -404,6 +406,73 @@ enum RefParse {
 
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
+type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
+/// 遍历矩形范围内实际存储的单元格坐标。仅缓存每个命中行的末列，不构造可能极大的逐单元格坐标数组。
+struct SparseRangeIter {
+    runs: std::vec::IntoIter<(usize, usize, usize)>,
+    current: Option<(usize, usize, usize)>,
+}
+
+impl SparseRangeIter {
+    fn new(rows: &[Vec<CellValue>], formulas: &HashMap<(usize, usize), String>, start: (usize, usize), end: (usize, usize)) -> Self {
+        let row_count = end.0.saturating_sub(start.0).saturating_add(1);
+        let mut runs = Vec::new();
+        for (row, values) in rows.iter().enumerate().skip(start.0).take(row_count) {
+            let last_col = end.1.min(values.len().saturating_sub(1));
+            if values.is_empty() || start.1 > last_col { continue; }
+            let mut run_start = None;
+            for col in start.1..=last_col {
+                if values[col].kind != CellKind::Empty || formulas.contains_key(&(row, col)) {
+                    run_start.get_or_insert(col);
+                } else if let Some(first) = run_start.take() {
+                    runs.push((row, first, col - 1));
+                }
+            }
+            if let Some(first) = run_start {
+                runs.push((row, first, last_col));
+            }
+        }
+        Self { runs: runs.into_iter(), current: None }
+    }
+}
+
+impl Iterator for SparseRangeIter {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((row, col, last_col)) = self.current {
+                if col <= last_col {
+                    self.current = Some((row, col.saturating_add(1), last_col));
+                    return Some((row, col));
+                }
+                self.current = None;
+            }
+            let (row, first_col, last_col) = self.runs.next()?;
+            self.current = Some((row, first_col, last_col));
+        }
+    }
+}
+
+
+fn index_range_dependency(index: &mut RangeIndex, dependency: RangeDependency) {
+    index.entry(dependency.1).or_default().entry(dependency.2).or_default().push(dependency);
+}
+
+/// 返回包含变更单元格的范围依赖；先按工作表和起始行缩小候选集，再精确检查终止行与列。
+fn query_range_index(index: &RangeIndex, sheet_idx: usize, row: usize, col: usize) -> Vec<CellKey> {
+    let mut formulas = Vec::new();
+    if let Some(rows) = index.get(&sheet_idx) {
+        for (_, ranges) in rows.range(..=row) {
+            for &(formula, _, _, c0, r1, c1) in ranges {
+                if row <= r1 && (c0..=c1).contains(&col) {
+                    formulas.push(formula);
+                }
+            }
+        }
+    }
+    formulas
+}
 
 /// 与解析器共用的引用识别逻辑，确保静态依赖扫描和运行时求值对引用语法的理解一致。
 fn parse_reference_tokens(
@@ -447,6 +516,7 @@ fn extract_static_dependencies(
     tokens: &[Tok],
     dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &mut HashSet<RangeDependency>,
+    range_index: &mut RangeIndex,
 ) {
 
     let mut pos = 0usize;
@@ -469,14 +539,10 @@ fn extract_static_dependencies(
                         } if end_sheet == sheet_idx => {
                             let start = (row.min(end_row), col.min(end_col));
                             let end = (row.max(end_row), col.max(end_col));
-                            range_dependents.insert((
-                                formula_key,
-                                sheet_idx,
-                                start.0,
-                                start.1,
-                                end.0,
-                                end.1,
-                            ));
+                            let dependency = (formula_key, sheet_idx, start.0, start.1, end.0, end.1);
+                            if range_dependents.insert(dependency) {
+                                index_range_dependency(range_index, dependency);
+                            }
                             pos = end_pos + 1 + end_consumed;
                             continue;
                         }
@@ -577,12 +643,14 @@ pub struct FormulaDependencyGraph {
     /// 静态依赖：由完整公式 token 流提取，覆盖惰性分支。
     static_dependents: HashMap<CellKey, HashSet<CellKey>>,
     static_range_dependents: HashSet<RangeDependency>,
+    static_range_index: RangeIndex,
     /// 动态依赖：由实际求值过程补充，兼容静态扫描未覆盖的表达式形态。
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
+    range_index: RangeIndex,
     cache: HashMap<CellKey, Result<FVal, FormulaError>>,
     /// Formula-text keyed token cache shared by static dependency scanning and evaluation.
-    token_cache: HashMap<String, Result<Vec<Tok>, FormulaError>>,
+    token_cache: HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     valid: bool,
     last_recalculated_count: usize,
 }
@@ -592,9 +660,10 @@ struct Evaluator<'a> {
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
     cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
-    token_cache: &'a mut HashMap<String, Result<Vec<Tok>, FormulaError>>,
+    token_cache: &'a mut HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
+    range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
 }
 
@@ -692,7 +761,7 @@ impl<'a> Evaluator<'a> {
         let tokenized = match self.token_cache.get(expr) {
             Some(cached) => cached.clone(),
             None => {
-                let tokenized = tokenize(expr);
+                let tokenized = tokenize(expr).map(Arc::new);
                 self.token_cache.insert(expr.to_string(), tokenized.clone());
                 tokenized
             }
@@ -868,6 +937,14 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
+                        let value = self.parse_reference_metadata_function(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        return Ok(value);
+                    }
                     if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE") {
                         let value = self.parse_lazy_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
@@ -1099,6 +1176,79 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn parse_reference_metadata_function(
+        &mut self,
+        name: &str,
+        tokens: &[Tok],
+        pos: &mut usize,
+    ) -> Result<FVal, FormulaError> {
+        if tokens.get(*pos) == Some(&Tok::RParen) {
+            return match (name, self.current_formula) {
+                ("ROW", Some((_, row, _))) => Ok(FVal::Num((row + 1) as f64)),
+                ("COLUMN", Some((_, _, col))) => Ok(FVal::Num((col + 1) as f64)),
+                _ => Ok(FVal::Err("#VALUE!")),
+            };
+        }
+
+        let first = *pos;
+        let (sheet_idx, start_ref, end_ref, consumed) =
+            match self.parse_reference_at(tokens, first, self.current_sheet_idx) {
+                RefParse::Valid { sheet_idx, row, col, consumed } => {
+                    let mut end_ref = (row, col);
+                    let mut total_consumed = consumed;
+                    let colon_pos = first + consumed;
+                    if tokens.get(colon_pos) == Some(&Tok::Colon) {
+                        match self.parse_reference_at(tokens, colon_pos + 1, sheet_idx) {
+                            RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
+                                if end_sheet == sheet_idx => {
+                                    end_ref = (end_row, end_col);
+                                    total_consumed += 1 + end_consumed;
+                                }
+                            _ => return Ok(FVal::Err("#REF!")),
+                        }
+                    }
+                    (sheet_idx, (row, col), end_ref, total_consumed)
+                }
+                RefParse::MissingSheet { consumed } => {
+                    *pos += consumed;
+                    if tokens.get(*pos) == Some(&Tok::Colon) {
+                        *pos += 1;
+                        if let RefParse::Valid { consumed, .. } | RefParse::MissingSheet { consumed } =
+                            self.parse_reference_at(tokens, *pos, self.current_sheet_idx) {
+                            *pos += consumed;
+                        }
+                    }
+                    return if matches!(name, "ISREF" | "ISFORMULA") {
+                        Ok(FVal::Bool(false))
+                    } else {
+                        Ok(FVal::Err("#REF!"))
+                    };
+                }
+                RefParse::NotRef => {
+                    let _ = self.parse_cmp(tokens, pos)?;
+                    return if matches!(name, "ISREF" | "ISFORMULA") {
+                        Ok(FVal::Bool(false))
+                    } else {
+                        Ok(FVal::Err("#VALUE!"))
+                    };
+                }
+            };
+        *pos = first + consumed;
+        let start = (start_ref.0.min(end_ref.0), start_ref.1.min(end_ref.1));
+        let end = (start_ref.0.max(end_ref.0), start_ref.1.max(end_ref.1));
+
+        match name {
+            "ISREF" => Ok(FVal::Bool(true)),
+            "ISFORMULA" => Ok(FVal::Bool(self.workbook.sheets.get(sheet_idx)
+                .is_some_and(|sheet| sheet.formulas.contains_key(&start)))),
+            "ROW" => Ok(FVal::Num((start.0 + 1) as f64)),
+            "COLUMN" => Ok(FVal::Num((start.1 + 1) as f64)),
+            "ROWS" => Ok(FVal::Num((end.0 - start.0 + 1) as f64)),
+            "COLUMNS" => Ok(FVal::Num((end.1 - start.1 + 1) as f64)),
+            _ => Ok(FVal::Err("#VALUE!")),
+        }
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
@@ -1112,7 +1262,10 @@ impl<'a> Evaluator<'a> {
                                 let start = (row.min(end_row), col.min(end_col));
                                 let end = (row.max(end_row), col.max(end_col));
                                 if let Some(formula) = self.current_formula {
-                                    self.range_dependents.insert((formula, sheet_idx, start.0, start.1, end.0, end.1));
+                                    let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+                                    if self.range_dependents.insert(dependency) {
+                                        index_range_dependency(self.range_index, dependency);
+                                    }
                                 }
                                 return Ok(EvalArg::Range { sheet_idx, start, end });
                             }
@@ -1161,16 +1314,8 @@ impl<'a> Evaluator<'a> {
                 },
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
-                    let coords: Vec<(usize, usize)> = {
-                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                        sheet.rows.iter().enumerate()
-                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
-                            .flat_map(|(row, values)| {
-                                let last = (*c1).min(values.len().saturating_sub(1));
-                                if values.is_empty() || *c0 > last { Vec::new() }
-                                else { (*c0..=last).map(|col| (row, col)).collect() }
-                            }).collect()
-                    };
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, (*r0, *c0), (*r1, *c1));
                     for (row, col) in coords {
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
@@ -1186,27 +1331,24 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_all_values(&mut self, args: &[EvalArg]) -> Vec<FVal> {
+        self.collect_all_values_owned(args.to_vec())
+    }
+
+    /// 消费拥有所有权的参数，直接移动标量 FVal，避免聚合/文本函数重复克隆字符串。
+    fn collect_all_values_owned(&mut self, args: Vec<EvalArg>) -> Vec<FVal> {
         let mut vals = Vec::new();
         for arg in args {
             match arg {
-                EvalArg::Val(v) => vals.push(v.clone()),
-                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                    let coords: Vec<(usize, usize)> = {
-                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
-                            vals.push(FVal::Err("#REF!"));
-                            continue;
-                        };
-                        sheet.rows.iter().enumerate()
-                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
-                            .flat_map(|(row, values)| {
-                                let last = (*c1).min(values.len().saturating_sub(1));
-                                if values.is_empty() || *c0 > last { Vec::new() }
-                                else { (*c0..=last).map(|col| (row, col)).collect() }
-                            }).collect()
+                EvalArg::Val(value) => vals.push(value),
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
+                        vals.push(FVal::Err("#REF!"));
+                        continue;
                     };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, start, end);
                     for (row, col) in coords {
-                        let value = self.eval_cell(*sheet_idx, row, col)
-                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        let value = self.eval_cell(sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
                         if !matches!(value, FVal::Empty) { vals.push(value); }
                     }
                 }
@@ -1615,6 +1757,81 @@ impl<'a> Evaluator<'a> {
 
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, FormulaError> {
         match name {
+            "ADDRESS" => {
+                if !(2..=5).contains(&args.len()) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let (Some(row_arg), Some(col_arg)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(row_value), Ok(col_value)) = (row_arg.as_num(), col_arg.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let row = row_value.trunc();
+                let col = col_value.trunc();
+                if !(1.0..=1_048_576.0).contains(&row) || !(1.0..=16_384.0).contains(&col) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let abs_num = match args.get(2) {
+                    Some(EvalArg::Val(value)) => value.as_num().unwrap_or(1.0).trunc() as i32,
+                    None => 1,
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                if !(1..=4).contains(&abs_num) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let a1 = match args.get(3) {
+                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
+                    None => true,
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                let sheet_text = match args.get(4) {
+                    Some(EvalArg::Val(value)) => value.as_text(),
+                    None => String::new(),
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                let address = if a1 {
+                    let column_name = excel_column_name(col as usize);
+                    let column_part = if matches!(abs_num, 1 | 3) {
+                        format!("${column_name}")
+                    } else {
+                        column_name
+                    };
+                    let row_part = if matches!(abs_num, 1 | 2) {
+                        format!("${row:.0}")
+                    } else {
+                        format!("{row:.0}")
+                    };
+                    format!("{column_part}{row_part}")
+                } else {
+                    let (base_row, base_col) = self.current_formula
+                        .map(|(_, r, c)| (r as f64 + 1.0, c as f64 + 1.0))
+                        .unwrap_or((1.0, 1.0));
+                    let row_part = if matches!(abs_num, 1 | 2) {
+                        format!("R{row:.0}")
+                    } else {
+                        format!("R[{:.0}]", row - base_row)
+                    };
+                    let col_part = if matches!(abs_num, 1 | 3) {
+                        format!("C{col:.0}")
+                    } else {
+                        format!("C[{:.0}]", col - base_col)
+                    };
+                    format!("{row_part}{col_part}")
+                };
+                if sheet_text.is_empty() {
+                    Ok(FVal::Text(address))
+                } else {
+                    let quoted = sheet_text.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                        && sheet_text.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'));
+                    let sheet = if quoted {
+                        sheet_text
+                    } else {
+                        format!("'{}'", sheet_text.replace('\'', "''"))
+                    };
+                    Ok(FVal::Text(format!("{sheet}!{address}")))
+                }
+            }
             "DATEDIF" => {
                 if args.len()!=3 {return Ok(FVal::Err("#VALUE!"));}
                 let (Some(start),Some(end),Some(unit))=(scalar_arg(&args,0),scalar_arg(&args,1),scalar_arg(&args,2)) else{return Ok(FVal::Err("#VALUE!"));};
@@ -2125,7 +2342,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Num(values[low]+(values[high]-values[low])*(position-low as f64)))
             }
             "AVERAGEA" => {
-                let values=self.collect_all_values(&args);
+                let values=self.collect_all_values_owned(args);
                 let mut sum=0.0; let mut count=0usize;
                 for value in values {match value {
                     FVal::Num(n)=>{sum+=n;count+=1;}
@@ -2164,7 +2381,7 @@ impl<'a> Evaluator<'a> {
             }
             "XOR" => {
                 if args.is_empty() {return Ok(FVal::Err("#VALUE!"));}
-                let values=self.collect_all_values(&args);
+                let values=self.collect_all_values_owned(args);
                 let mut parity=false;
                 for value in values {
                     match value.as_bool() {
@@ -2201,32 +2418,25 @@ impl<'a> Evaluator<'a> {
                 })
             }
             "TEXT" => {
-                if args.len()!=2 {return Ok(FVal::Err("#VALUE!"));}
-                let (Some(value),Some(fmt))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
-                let Ok(number)=value.as_num() else{return Ok(FVal::Err("#VALUE!"));};
-                let format=fmt.as_text();
-                if format.eq_ignore_ascii_case("yyyy-mm-dd") {
-                    let Some((year,month,day))=excel_date_parts(number) else{return Ok(FVal::Err("#VALUE!"));};
-                    Ok(FVal::Text(format!("{year:04}-{month:02}-{day:02}")))
-                } else if format.eq_ignore_ascii_case("hh:mm:ss") {
-                    let seconds=(number.rem_euclid(1.0)*86400.0).round() as u32;
-                    Ok(FVal::Text(format!("{:02}:{:02}:{:02}",(seconds/3600)%24,(seconds/60)%60,seconds%60)))
-                } else {
-                    let percent=format.ends_with('%');
-                    let body=format.trim_end_matches('%');
-                    let decimals=body.split_once('.').map(|(_,d)|d.chars().filter(|c|*c=='0'||*c=='#').count()).unwrap_or(0).min(15);
-                    let scaled=if percent {number*100.0}else{number};
-                    let commas=body.contains(',');
-                    let text=format_grouped_number(scaled,decimals,commas);
-                    Ok(FVal::Text(if percent {format!("{text}%")}else{text}))
+                if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
+                let (Some(value), Some(fmt)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let format = fmt.as_text();
+                let Ok(number) = value.as_num() else {
+                    return if format.contains('@') { Ok(FVal::Text(value.as_text())) } else { Ok(FVal::Err("#VALUE!")) };
+                };
+                if let Some(text) = format_excel_date_text(number, &format) {
+                    return Ok(FVal::Text(text));
                 }
+                Ok(FVal::Text(format_excel_number_text(number, &format)))
             }
             "TEXTJOIN" => {
                 if args.len()<3 {return Ok(FVal::Err("#VALUE!"));}
                 let (Some(delimiter),Some(ignore))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
                 let Ok(ignore)=ignore.as_bool() else{return Ok(FVal::Err("#VALUE!"));};
                 let delimiter=delimiter.as_text();
-                let values=self.collect_all_values(&args[2..]);
+                let values=self.collect_all_values_owned(args.into_iter().skip(2).collect());
                 let mut parts=Vec::new();
                 for v in values {
                     if let FVal::Err(e)=&v {return Ok(FVal::Err(*e));}
@@ -2542,7 +2752,7 @@ impl<'a> Evaluator<'a> {
                 Err(e) => FVal::Err(e),
             }),
             "COUNTA" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
@@ -2649,7 +2859,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(normalized))
             }
             "CONCAT" | "CONCATENATE" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut out = String::new();
                 for v in vals {
                     if let FVal::Err(e) = v {
@@ -2660,7 +2870,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(out))
             }
             "AND" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut res = true;
                 for v in vals {
                     if matches!(v, FVal::Empty) {
@@ -2674,7 +2884,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Bool(res))
             }
             "OR" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut res = false;
                 for v in vals {
                     if matches!(v, FVal::Empty) {
@@ -2700,6 +2910,156 @@ impl<'a> Evaluator<'a> {
             _ => Err(FormulaError::Unsupported { feature: format!("函数 {name} 尚未实现或当前参数形式不受支持") }),
         }
     }
+}
+
+fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
+    let (year, month, day) = excel_date_parts(serial)?;
+    let seconds = (serial.rem_euclid(1.0) * 86_400.0).round() as i64;
+    let seconds = seconds.rem_euclid(86_400);
+    let hour = (seconds / 3_600) as u32;
+    let minute = ((seconds / 60) % 60) as u32;
+    let second = (seconds % 60) as u32;
+    let weekday = excel_weekday_sunday_zero(serial.floor() as i64) as usize;
+    const MONTHS_SHORT: [&str; 12] = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    const MONTHS_LONG: [&str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+    const WEEKDAYS_SHORT: [&str; 7] = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    const WEEKDAYS_LONG: [&str; 7] = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+    let chars: Vec<char> = format.chars().collect();
+    let mut output = String::new();
+    let mut index = 0usize;
+    let mut time_context = false;
+    let mut recognized_date_token = false;
+    while index < chars.len() {
+        if chars[index] == '"' {
+            index += 1;
+            while index < chars.len() && chars[index] != '"' {
+                output.push(chars[index]);
+                index += 1;
+            }
+            index += usize::from(index < chars.len());
+            continue;
+        }
+        if chars[index] == '\\' {
+            index += 1;
+            if index < chars.len() { output.push(chars[index]); index += 1; }
+            continue;
+        }
+        let remaining: String = chars[index..].iter().collect();
+        let upper = remaining.to_ascii_uppercase();
+        if upper.starts_with("AM/PM") {
+            output.push_str(if hour % 24 < 12 { "AM" } else { "PM" });
+            index += 5;
+            continue;
+        }
+        let token = chars[index].to_ascii_lowercase();
+        if matches!(token, 'y' | 'm' | 'd' | 'h' | 's') {
+            recognized_date_token = true;
+            let mut end = index + 1;
+            while end < chars.len() && chars[end].to_ascii_lowercase() == token { end += 1; }
+            let count = end - index;
+            match token {
+                'y' => {
+                    let rendered = if count >= 4 { format!("{year:04}") } else { format!("{:02}", year.rem_euclid(100)) };
+                    output.push_str(&rendered);
+                    time_context = false;
+                }
+                'm' if time_context => {
+                    let rendered = if count >= 2 { format!("{minute:02}") } else { minute.to_string() };
+                    output.push_str(&rendered);
+                }
+                'm' => {
+                    let value = match count {
+                        4.. => MONTHS_LONG[(month.saturating_sub(1)) as usize],
+                        3 => MONTHS_SHORT[(month.saturating_sub(1)) as usize],
+                        2 => { output.push_str(&format!("{month:02}")); index = end; continue; }
+                        _ => { output.push_str(&month.to_string()); index = end; continue; }
+                    };
+                    output.push_str(value);
+                }
+                'd' => {
+                    let value = match count {
+                        4.. => WEEKDAYS_LONG[weekday],
+                        3 => WEEKDAYS_SHORT[weekday],
+                        2 => { output.push_str(&format!("{day:02}")); index = end; time_context = false; continue; }
+                        _ => { output.push_str(&day.to_string()); index = end; time_context = false; continue; }
+                    };
+                    output.push_str(value);
+                    time_context = false;
+                }
+                'h' => {
+                    let display_hour = if upper.contains("AM/PM") { ((hour + 11) % 12) + 1 } else { hour };
+                    let rendered = if count >= 2 { format!("{display_hour:02}") } else { display_hour.to_string() };
+                    output.push_str(&rendered);
+                    time_context = true;
+                }
+                's' => {
+                    let rendered = if count >= 2 { format!("{second:02}") } else { second.to_string() };
+                    output.push_str(&rendered);
+                    time_context = true;
+                }
+                _ => {}
+            }
+            index = end;
+        } else {
+            output.push(chars[index]);
+            if chars[index] != ':' && chars[index] != ' ' { time_context = false; }
+            index += 1;
+        }
+    }
+    recognized_date_token.then_some(output)
+}
+
+fn format_excel_number_text(number: f64, format: &str) -> String {
+    if format.contains('@') || format.eq_ignore_ascii_case("general") {
+        return number.to_string();
+    }
+    let sections: Vec<&str> = format.split(';').collect();
+    let selected = if number < 0.0 && sections.len() > 1 {
+        sections[1]
+    } else if number == 0.0 && sections.len() > 2 {
+        sections[2]
+    } else {
+        sections[0]
+    };
+    let negative = number < 0.0 && sections.len() == 1;
+    let parenthesized = selected.starts_with('(') && selected.ends_with(')');
+    let mut body = selected.trim_matches(|ch: char| ch == '(' || ch == ')').trim().to_string();
+    let mut prefix = String::new();
+    while body.chars().next().is_some_and(|ch| matches!(ch, '$' | '€' | '£' | '¥' | ' ')) {
+        let ch = body.remove(0);
+        prefix.push(ch);
+    }
+    let percent_count = body.chars().filter(|ch| *ch == '%').count();
+    body = body.replace('%', "");
+    let scaled = number.abs() * 100f64.powi(percent_count.min(3) as i32);
+    if let Some((mantissa_format, _)) = body.split_once(['E', 'e']) {
+        let decimals = mantissa_format.split_once('.')
+            .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
+            .unwrap_or(0).min(15);
+        let scientific = format!("{:.*E}", decimals, if parenthesized { number.abs() } else { number });
+        let (mantissa, exponent) = scientific.split_once('E').unwrap_or((&scientific, "0"));
+        let exponent_value = exponent.parse::<i32>().unwrap_or(0);
+        return format!("{prefix}{mantissa}E{}{abs:02}", if exponent_value >= 0 { "+" } else { "-" }, abs = exponent_value.unsigned_abs());
+    }
+    let decimals = body.split_once('.')
+        .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
+        .unwrap_or(0).min(15);
+    let commas = body.contains(',');
+    let formatted = format_grouped_number(if negative || parenthesized { scaled } else if number < 0.0 { -scaled } else { scaled }, decimals, commas);
+    let formatted = if parenthesized && number < 0.0 { format!("({formatted})") } else { formatted };
+    let sign = if negative && !parenthesized { "-" } else { "" };
+    let suffix = if percent_count > 0 { "%".repeat(percent_count) } else { String::new() };
+    format!("{sign}{prefix}{formatted}{suffix}")
+}
+
+fn excel_column_name(mut column: usize) -> String {
+    let mut name = Vec::new();
+    while column > 0 {
+        let digit = (column - 1) % 26;
+        name.push((b'A' + digit as u8) as char);
+        column = (column - 1) / 26;
+    }
+    name.iter().rev().collect()
 }
 
 fn format_grouped_number(value: f64, decimals: usize, commas: bool) -> String {
@@ -3012,8 +3372,10 @@ pub fn recalculate_workbook_with_graph(
     graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
+    graph.static_range_index.clear();
     graph.dependents.clear();
     graph.range_dependents.clear();
+    graph.range_index.clear();
 
     // 先按公式文本静态建图，不依赖 IF/IFERROR/IFNA 本次实际执行了哪个分支。
     for &(sheet_idx, row, col) in &coords {
@@ -3025,7 +3387,7 @@ pub fn recalculate_workbook_with_graph(
             let tokenized = match graph.token_cache.get(expr) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let tokenized = tokenize(expr);
+                    let tokenized = tokenize(expr).map(Arc::new);
                     graph.token_cache.insert(expr.to_string(), tokenized.clone());
                     tokenized
                 }
@@ -3037,6 +3399,7 @@ pub fn recalculate_workbook_with_graph(
                     &tokens,
                     &mut graph.static_dependents,
                     &mut graph.static_range_dependents,
+                    &mut graph.static_range_index,
                 );
             }
         }
@@ -3050,7 +3413,7 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
@@ -3059,6 +3422,7 @@ pub fn recalculate_workbook_with_graph(
             token_cache,
             dependents,
             range_dependents,
+            range_index,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -3107,15 +3471,15 @@ pub fn recalculate_workbook_incremental_with_kind(
                 }
             }
         }
-        for range_map in [&graph.static_range_dependents, &graph.range_dependents] {
-            for &(formula, sheet_idx, r0, c0, r1, c1) in range_map {
-                if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
-                    && workbook.sheets.get(formula.0)
-                        .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
-                    && affected.insert(formula)
-                {
-                    pending.push(formula);
-                }
+        for formula in query_range_index(&graph.static_range_index, key.0, key.1, key.2)
+            .into_iter()
+            .chain(query_range_index(&graph.range_index, key.0, key.1, key.2))
+        {
+            if workbook.sheets.get(formula.0)
+                .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
+                && affected.insert(formula)
+            {
+                pending.push(formula);
             }
         }
     }
@@ -3133,7 +3497,7 @@ pub fn recalculate_workbook_incremental_with_kind(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
@@ -3142,6 +3506,7 @@ pub fn recalculate_workbook_incremental_with_kind(
             token_cache,
             dependents,
             range_dependents,
+            range_index,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -4292,7 +4657,7 @@ mod formula_semantics_hardening_tests {
 
 #[cfg(test)]
 mod formula_change_kind_tests {
-    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph};
+    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph,RangeIndex};
     use crate::model::{SheetData,WorkbookData};
     use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
@@ -4360,6 +4725,7 @@ mod formula_change_kind_tests {
         let mut token_cache = HashMap::new();
         let mut dependents = HashMap::new();
         let mut range_dependents = HashSet::new();
+        let mut range_index = RangeIndex::new();
         let mut visiting = HashSet::new();
         let mut evaluator = Evaluator {
             workbook: &w,
@@ -4369,6 +4735,7 @@ mod formula_change_kind_tests {
             token_cache: &mut token_cache,
             dependents: &mut dependents,
             range_dependents: &mut range_dependents,
+            range_index: &mut range_index,
             visiting: &mut visiting,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
@@ -4570,5 +4937,172 @@ mod clean_float_precision_tests {
         let precise = 1.234567890123_f64;
         assert_eq!(clean_float(precise).parse::<f64>().unwrap().to_bits(), precise.to_bits());
         assert_eq!(format_formula_cell_number(precise), "1.234567890123");
+    }
+}
+
+
+#[cfg(test)]
+mod formula_range_index_tests {
+    use super::{index_range_dependency, query_range_index, RangeDependency, RangeIndex, SparseRangeIter};
+    use crate::model::SheetData;
+
+    #[test]
+    fn range_index_filters_by_sheet_row_and_column() {
+        let mut index = RangeIndex::new();
+        let a: RangeDependency = ((0, 4, 2), 0, 1, 1, 8, 4);
+        let b: RangeDependency = ((0, 5, 2), 0, 10, 0, 20, 10);
+        let c: RangeDependency = ((1, 4, 2), 1, 0, 0, 20, 20);
+        index_range_dependency(&mut index, a);
+        index_range_dependency(&mut index, b);
+        index_range_dependency(&mut index, c);
+
+        assert_eq!(query_range_index(&index, 0, 4, 3), vec![(0, 4, 2)]);
+        assert!(query_range_index(&index, 0, 9, 3).is_empty());
+        assert_eq!(query_range_index(&index, 0, 12, 5), vec![(0, 5, 2)]);
+        assert_eq!(query_range_index(&index, 1, 12, 5), vec![(1, 4, 2)]);
+    }
+
+    #[test]
+    fn sparse_range_iterator_yields_only_stored_cells_in_bounds() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(0, 0, "outside-left".to_string());
+        sheet.set_cell_text_preserve_style(0, 2, "inside".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "inside".to_string());
+        sheet.set_cell_text_preserve_style(3, 5, "outside-right".to_string());
+        // A formula returning an empty value is still a non-blank cell for
+        // COUNTA/ISBLANK semantics and must remain visible to the iterator.
+        sheet.set_cell_text_preserve_style(1, 2, String::new());
+        sheet.formulas.insert((1, 2), "=A1".to_string());
+
+        let cells = SparseRangeIter::new(&sheet.rows, &sheet.formulas, (0, 1), (3, 3)).collect::<Vec<_>>();
+        assert_eq!(cells, vec![(0, 2), (1, 2), (2, 1)]);
+    }
+}
+
+
+#[cfg(test)]
+mod address_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn address_supports_absolute_modes_r1c1_and_sheet_names() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet 1".to_string();
+        for (row, col, formula) in [
+            (0, 0, "=ADDRESS(1,1)"),
+            (1, 1, "=ADDRESS(3,4,4,FALSE)"),
+            (2, 2, "=ADDRESS(2,3,1,FALSE)"),
+            (3, 3, "=ADDRESS(1,1,1,TRUE,\"Sheet 1\")"),
+            (4, 4, "=ADDRESS(1,1,4)"),
+        ] {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][0].text, "$A$1");
+        assert_eq!(rows[1][1].text, "R[1]C[2]");
+        assert_eq!(rows[2][2].text, "R2C3");
+        assert_eq!(rows[3][3].text, "'Sheet 1'!$A$1");
+        assert_eq!(rows[4][4].text, "A1");
+    }
+}
+
+
+#[cfg(test)]
+mod reference_metadata_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn reference_functions_report_reference_and_range_metadata() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            (0, 0, "=1+1"),
+            (0, 1, "=ISREF(A1)"),
+            (0, 2, "=ISFORMULA(A1)"),
+            (0, 3, "=ISFORMULA(A2)"),
+            (0, 4, "=ROW(A1:B3)"),
+            (0, 5, "=COLUMN(A1:B3)"),
+            (0, 6, "=ROWS(A1:B3)"),
+            (0, 7, "=COLUMNS(A1:B3)"),
+            (1, 8, "=ROW()"),
+            (1, 9, "=COLUMN()"),
+            (0, 10, "=ISREF(123)"),
+        ];
+        for (row, col, formula) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][1].text, "TRUE");
+        assert_eq!(rows[0][2].text, "TRUE");
+        assert_eq!(rows[0][3].text, "FALSE");
+        assert_eq!(rows[0][4].text, "1");
+        assert_eq!(rows[0][5].text, "1");
+        assert_eq!(rows[0][6].text, "3");
+        assert_eq!(rows[0][7].text, "2");
+        assert_eq!(rows[1][8].text, "2");
+        assert_eq!(rows[1][9].text, "10");
+        assert_eq!(rows[0][10].text, "FALSE");
+    }
+}
+#[cfg(test)]
+mod text_format_compatibility_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn text_supports_common_date_time_currency_percent_and_scientific_formats() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=TEXT(45292,\"yyyy-mm-dd\")",
+            "=TEXT(45292,\"mm/dd/yyyy\")",
+            "=TEXT(0.5,\"h:mm AM/PM\")",
+            "=TEXT(0.75,\"hh:mm:ss\")",
+            "=TEXT(1234.5,\"$#,##0.00\")",
+            "=TEXT(0.125,\"0.0%\")",
+            "=TEXT(-1234.5,\"(#,##0.00)\")",
+            "=TEXT(1234.5,\"0.00E+00\")",
+            "=TEXT(-1234.5,\"$#,##0.00\")",
+            "=TEXT(-1234.5,\"0.00E+00\")",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
+            sheet.formulas.insert((0, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let row = &workbook.sheets[0].rows[0];
+        let expected = [
+            "2024-01-01",
+            "01/01/2024",
+            "12:00 PM",
+            "18:00:00",
+            "$1,234.50",
+            "12.5%",
+            "(1,234.50)",
+            "1.23E+03",
+            "-$1,234.50",
+            "-1.23E+03",
+        ];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "TEXT format result at column {col}");
+        }
     }
 }
