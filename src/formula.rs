@@ -5271,12 +5271,14 @@ mod whole_row_column_reference_tests {
         assert_eq!(rows[5][3].text, "TRUE");
         assert_eq!(rows[6][3].text, "TRUE");
         assert_eq!(rows[7][3].text, "6");
-        assert_eq!(rows[8][3].text, "13");
+        assert_eq!(rows[8][3].text, "16");
 
         workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
         recalculate_workbook_incremental_with_kind(
             &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
         );
         assert_eq!(workbook.sheets[0].rows[0][3].text, "11");
+        assert_eq!(workbook.sheets[0].rows[2][3].text, "15");
+        assert_eq!(workbook.sheets[0].rows[8][3].text, "40");
     }
 }
