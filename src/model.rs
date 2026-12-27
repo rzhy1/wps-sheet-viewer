@@ -269,6 +269,13 @@ pub enum BorderStyle {
     Dashed,
     Dotted,
     Double,
+    Hair,
+    MediumDashed,
+    DashDot,
+    MediumDashDot,
+    DashDotDot,
+    MediumDashDotDot,
+    SlantDashDot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
