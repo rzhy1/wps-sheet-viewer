@@ -5227,3 +5227,56 @@ mod text_format_compatibility_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod whole_row_column_reference_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn whole_row_and_column_references_work_in_functions() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "1".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "3".to_string());
+        let formulas = [
+            (0, 3, "=SUM(A:A)"),
+            (2, 3, "=SUM(1:1)"),
+            (3, 3, "=ROWS(A:A)"),
+            (4, 3, "=COLUMNS(1:1)"),
+            (5, 3, "=ISREF(A:A)"),
+            (6, 3, "=ISREF(1:1)"),
+            (7, 3, "=SUM(A:C)"),
+            (8, 3, "=SUM(1:3)"),
+        ];
+        for (row, col, formula) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][3].text, "3");
+        assert_eq!(rows[2][3].text, "7");
+        assert_eq!(rows[3][3].text, "1048576");
+        assert_eq!(rows[4][3].text, "16384");
+        assert_eq!(rows[5][3].text, "TRUE");
+        assert_eq!(rows[6][3].text, "TRUE");
+        assert_eq!(rows[7][3].text, "6");
+        assert_eq!(rows[8][3].text, "13");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][3].text, "11");
+    }
+}
