@@ -7949,6 +7949,40 @@ mod biff8_style_tests {
             roundtrip_structure == source_structure,
             "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip; see compact diagnostics above"
         );
+        // 诊断真实 ET 工程编码在 XLSX 导出后的底层 XML 存储形态，避免仅凭 Calamine 显示值推断。
+        if let (Some(source_sheet), Some(roundtrip_sheet)) = (
+            source.sheets.iter().find(|sheet| sheet.name == "调差明细2026.9"),
+            roundtrip.sheets.iter().find(|sheet| sheet.name == "调差明细2026.9"),
+        ) {
+            for (row, col) in [(3usize, 2usize), (4, 2), (5, 2)] {
+                let source_cell = source_sheet.rows.get(row).and_then(|cells| cells.get(col));
+                eprintln!(
+                    "[ET code diagnostic] source={}{} value={:?} kind={:?} style_idx={} num_fmt={:?}; roundtrip={:?}",
+                    col_to_excel_name(col), row + 1,
+                    source_cell.map(|cell| cell.text.as_str()),
+                    source_cell.map(|cell| cell.kind),
+                    source_cell.map(|cell| cell.style_idx).unwrap_or(0),
+                    source_cell.and_then(|cell| source_sheet.styles.get(cell.style_idx as usize)).and_then(|style| style.num_fmt.as_deref()),
+                    roundtrip_sheet.rows.get(row).and_then(|cells| cells.get(col)).map(|cell| (&cell.text, cell.kind, cell.style_idx))
+                );
+            }
+        }
+        if let Ok(file) = File::open(&roundtrip_path) {
+            if let Ok(mut archive) = ZipArchive::new(file) {
+                let meta = parse_workbook_xml_meta(&mut archive);
+                if let Some(path) = meta.sheet_paths.get("调差明细2026.9") {
+                    if let Some(xml) = read_zip_string(&mut archive, path) {
+                        for coordinate in ["C4", "C5", "C6"] {
+                            if let Some(position) = xml.find(&format!("r=\\"{coordinate}\\"")) {
+                                let start = xml[..position].rfind("<c").unwrap_or(position);
+                                let end = xml[position..].find("</c>").map(|offset| position + offset + 4).unwrap_or(position + 160).min(xml.len());
+                                eprintln!("[ET code raw OOXML] {} {}", coordinate, &xml[start..end]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(
             cell_value_snapshot(&roundtrip),
             source_values_and_formulas,
