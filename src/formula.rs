@@ -1,6 +1,7 @@
 use crate::model::{CellKind, CellValue, WorkbookData};
 use crate::theme::parse_excel_coord;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 enum FVal {
@@ -404,6 +405,26 @@ enum RefParse {
 
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
+type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
+
+fn index_range_dependency(index: &mut RangeIndex, dependency: RangeDependency) {
+    index.entry(dependency.1).or_default().entry(dependency.2).or_default().push(dependency);
+}
+
+/// 返回包含变更单元格的范围依赖；先按工作表和起始行缩小候选集，再精确检查终止行与列。
+fn query_range_index(index: &RangeIndex, sheet_idx: usize, row: usize, col: usize) -> Vec<CellKey> {
+    let mut formulas = Vec::new();
+    if let Some(rows) = index.get(&sheet_idx) {
+        for (_, ranges) in rows.range(..=row) {
+            for &(formula, _, _, c0, r1, c1) in ranges {
+                if row <= r1 && (c0..=c1).contains(&col) {
+                    formulas.push(formula);
+                }
+            }
+        }
+    }
+    formulas
+}
 
 /// 与解析器共用的引用识别逻辑，确保静态依赖扫描和运行时求值对引用语法的理解一致。
 fn parse_reference_tokens(
@@ -447,6 +468,7 @@ fn extract_static_dependencies(
     tokens: &[Tok],
     dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &mut HashSet<RangeDependency>,
+    range_index: &mut RangeIndex,
 ) {
 
     let mut pos = 0usize;
@@ -469,14 +491,10 @@ fn extract_static_dependencies(
                         } if end_sheet == sheet_idx => {
                             let start = (row.min(end_row), col.min(end_col));
                             let end = (row.max(end_row), col.max(end_col));
-                            range_dependents.insert((
-                                formula_key,
-                                sheet_idx,
-                                start.0,
-                                start.1,
-                                end.0,
-                                end.1,
-                            ));
+                            let dependency = (formula_key, sheet_idx, start.0, start.1, end.0, end.1);
+                            if range_dependents.insert(dependency) {
+                                index_range_dependency(range_index, dependency);
+                            }
                             pos = end_pos + 1 + end_consumed;
                             continue;
                         }
@@ -577,12 +595,14 @@ pub struct FormulaDependencyGraph {
     /// 静态依赖：由完整公式 token 流提取，覆盖惰性分支。
     static_dependents: HashMap<CellKey, HashSet<CellKey>>,
     static_range_dependents: HashSet<RangeDependency>,
+    static_range_index: RangeIndex,
     /// 动态依赖：由实际求值过程补充，兼容静态扫描未覆盖的表达式形态。
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
+    range_index: RangeIndex,
     cache: HashMap<CellKey, Result<FVal, FormulaError>>,
     /// Formula-text keyed token cache shared by static dependency scanning and evaluation.
-    token_cache: HashMap<String, Result<Vec<Tok>, FormulaError>>,
+    token_cache: HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     valid: bool,
     last_recalculated_count: usize,
 }
@@ -592,9 +612,10 @@ struct Evaluator<'a> {
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
     cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
-    token_cache: &'a mut HashMap<String, Result<Vec<Tok>, FormulaError>>,
+    token_cache: &'a mut HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
+    range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
 }
 
@@ -692,7 +713,7 @@ impl<'a> Evaluator<'a> {
         let tokenized = match self.token_cache.get(expr) {
             Some(cached) => cached.clone(),
             None => {
-                let tokenized = tokenize(expr);
+                let tokenized = tokenize(expr).map(Arc::new);
                 self.token_cache.insert(expr.to_string(), tokenized.clone());
                 tokenized
             }
@@ -1112,7 +1133,10 @@ impl<'a> Evaluator<'a> {
                                 let start = (row.min(end_row), col.min(end_col));
                                 let end = (row.max(end_row), col.max(end_col));
                                 if let Some(formula) = self.current_formula {
-                                    self.range_dependents.insert((formula, sheet_idx, start.0, start.1, end.0, end.1));
+                                    let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+                                    if self.range_dependents.insert(dependency) {
+                                        index_range_dependency(self.range_index, dependency);
+                                    }
                                 }
                                 return Ok(EvalArg::Range { sheet_idx, start, end });
                             }
@@ -3012,8 +3036,10 @@ pub fn recalculate_workbook_with_graph(
     graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
+    graph.static_range_index.clear();
     graph.dependents.clear();
     graph.range_dependents.clear();
+    graph.range_index.clear();
 
     // 先按公式文本静态建图，不依赖 IF/IFERROR/IFNA 本次实际执行了哪个分支。
     for &(sheet_idx, row, col) in &coords {
@@ -3037,6 +3063,7 @@ pub fn recalculate_workbook_with_graph(
                     &tokens,
                     &mut graph.static_dependents,
                     &mut graph.static_range_dependents,
+                    &mut graph.static_range_index,
                 );
             }
         }
@@ -3050,7 +3077,7 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
@@ -3059,6 +3086,7 @@ pub fn recalculate_workbook_with_graph(
             token_cache,
             dependents,
             range_dependents,
+            range_index,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -3107,15 +3135,15 @@ pub fn recalculate_workbook_incremental_with_kind(
                 }
             }
         }
-        for range_map in [&graph.static_range_dependents, &graph.range_dependents] {
-            for &(formula, sheet_idx, r0, c0, r1, c1) in range_map {
-                if sheet_idx == key.0 && (r0..=r1).contains(&key.1) && (c0..=c1).contains(&key.2)
-                    && workbook.sheets.get(formula.0)
-                        .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
-                    && affected.insert(formula)
-                {
-                    pending.push(formula);
-                }
+        for formula in query_range_index(&graph.static_range_index, key.0, key.1, key.2)
+            .into_iter()
+            .chain(query_range_index(&graph.range_index, key.0, key.1, key.2))
+        {
+            if workbook.sheets.get(formula.0)
+                .is_some_and(|sheet| sheet.formulas.contains_key(&(formula.1, formula.2)))
+                && affected.insert(formula)
+            {
+                pending.push(formula);
             }
         }
     }
@@ -3133,7 +3161,7 @@ pub fn recalculate_workbook_incremental_with_kind(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
@@ -3142,6 +3170,7 @@ pub fn recalculate_workbook_incremental_with_kind(
             token_cache,
             dependents,
             range_dependents,
+            range_index,
             visiting: &mut visiting,
         };
         for &(sheet_idx, r, c) in &coords {
@@ -4360,6 +4389,7 @@ mod formula_change_kind_tests {
         let mut token_cache = HashMap::new();
         let mut dependents = HashMap::new();
         let mut range_dependents = HashSet::new();
+        let mut range_index = RangeIndex::new();
         let mut visiting = HashSet::new();
         let mut evaluator = Evaluator {
             workbook: &w,
@@ -4369,6 +4399,7 @@ mod formula_change_kind_tests {
             token_cache: &mut token_cache,
             dependents: &mut dependents,
             range_dependents: &mut range_dependents,
+            range_index: &mut range_index,
             visiting: &mut visiting,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
