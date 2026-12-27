@@ -2077,7 +2077,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_sumproduct(&mut self, args: &[EvalArg]) -> FVal {
+    fn eval_sumproduct(&mut self, args: Vec<EvalArg>) -> FVal {
         if args.is_empty() { return FVal::Err("#VALUE!"); }
         let mut arrays: Vec<Vec<FVal>> = Vec::new();
         let mut scalar_flags = Vec::new();
@@ -2085,28 +2085,44 @@ impl<'a> Evaluator<'a> {
         let mut range_shape: Option<(usize, usize)> = None;
         for arg in args {
             match arg {
-                EvalArg::Range { .. } | EvalArg::Array { .. } => {
-                    let shape = match Self::range_shape(arg) {
+                EvalArg::Array { values, rows, cols } => {
+                    let shape = (rows, cols);
+                    if range_shape.is_some_and(|expected| expected != shape) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    if range_length.is_some_and(|length| length != values.len()) {
+                        return FVal::Err("#VALUE!");
+                    }
+                    range_shape = Some(shape);
+                    range_length = Some(values.len());
+                    // The argument vector is owned here: move array elements instead of cloning them.
+                    arrays.push(values);
+                    scalar_flags.push(false);
+                }
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let range = EvalArg::Range { sheet_idx, start, end };
+                    let shape = match Self::range_shape(&range) {
                         Ok(shape) => shape,
                         Err(error) => return FVal::Err(error),
                     };
                     if range_shape.is_some_and(|expected| expected != shape) {
                         return FVal::Err("#VALUE!");
                     }
-                    range_shape = Some(shape);
-                    let values = match self.values_for_range(arg) {
+                    let values = match self.values_for_range(&range) {
                         Ok(values) => values,
                         Err(error) => return FVal::Err(error),
                     };
                     if range_length.is_some_and(|length| length != values.len()) {
                         return FVal::Err("#VALUE!");
                     }
+                    range_shape = Some(shape);
                     range_length = Some(values.len());
                     arrays.push(values);
                     scalar_flags.push(false);
                 }
                 EvalArg::Val(value) => {
-                    arrays.push(vec![value.clone()]);
+                    // Scalar arguments are moved into their one-element buffer.
+                    arrays.push(vec![value]);
                     scalar_flags.push(true);
                 }
             }
@@ -2570,7 +2586,7 @@ impl<'a> Evaluator<'a> {
                 }else{Ok(FVal::Err("#N/A"))}
             }
             "INDEX" | "MATCH" | "VLOOKUP" | "HLOOKUP" => Ok(self.eval_lookup_function(name, &args)),
-            "SUMPRODUCT" => Ok(self.eval_sumproduct(&args)),
+            "SUMPRODUCT" => Ok(self.eval_sumproduct(args)),
             "NA" => Ok(if args.is_empty() { FVal::Err("#N/A") } else { FVal::Err("#VALUE!") }),
             "ISERROR" | "ISERR" | "ISNA" | "ISBLANK" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" => {
                 if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
@@ -5113,11 +5129,10 @@ mod formula_change_kind_tests {
             visiting: &mut visiting,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
-        match result {
-            FVal::Err("#NUM!") => {}
-            FVal::Num(value) if value == 100_000.0 => {}
-            other => panic!("unexpected 100k dependency-chain result: {other:?}"),
-        }
+        assert!(
+            matches!(result, FVal::Err("#NUM!")),
+            "a 100k recursive dependency chain must stop at the explicit depth guard, got {result:?}"
+        );
     }
 }
 
@@ -5701,5 +5716,34 @@ mod defined_name_lazy_dependency_tests {
         assert_eq!(workbook.sheets[0].rows[0][1].text, "0");
         assert_eq!(graph.last_recalculated_count, 1,
             "static dependency expansion must retain named ranges in unselected IF branches");
+    }
+}
+
+
+#[cfg(test)]
+mod sumproduct_move_regression_tests {
+    use super::recalculate_workbook;
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn sumproduct_preserves_array_and_scalar_broadcast_semantics() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=SUMPRODUCT({1,2;3,4},{1,1;1,1})",
+            "=SUMPRODUCT({1,2;3,4},2)",
+            "=SUMPRODUCT({1,2,3},{4,5,6})",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
+            sheet.formulas.insert((0, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+        recalculate_workbook(&mut workbook);
+        let row = &workbook.sheets[0].rows[0];
+        assert_eq!(row[0].text, "10");
+        assert_eq!(row[1].text, "20");
+        assert_eq!(row[2].text, "32");
     }
 }
