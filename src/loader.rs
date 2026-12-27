@@ -5011,6 +5011,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
         let mut position = 4usize;
         let mut row_number = None;
         let mut height_value = None;
+        let mut custom_height_value = None;
         while position < tag.len() - 1 {
             while position < tag.len() - 1
                 && (tag[position].is_ascii_whitespace() || tag[position] == b'/')
@@ -5059,6 +5060,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
                         .and_then(|value| value.parse::<usize>().ok());
                 }
                 b"ht" => height_value = Some((value_start, position)),
+                b"customHeight" => custom_height_value = Some((value_start, position)),
                 _ => {}
             }
             position += 1;
@@ -5072,6 +5074,36 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
             let exact_value = format!("{exact_height:.4}");
             if let Some((value_start, value_end)) = height_value {
                 tag.splice(value_start..value_end, exact_value.bytes());
+                // 对于与工作簿默认行高接近的值，写入库可能省略 customHeight；
+                // 必须显式设为 1，否则读取端会把该行误判为默认高度。
+                let updated = std::str::from_utf8(&tag)
+                    .map_err(|error| format!("修复行高 row 标签编码无效: {error}"))?;
+                let mut reader = XmlReader::from_str(updated);
+                let custom_height = match reader.read_event() {
+                    Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                        element.attributes().flatten().find_map(|attribute| {
+                            if attribute.key.as_ref() == b"customHeight" {
+                                Some((
+                                    attribute.value.as_ref().as_ptr() as usize
+                                        - tag.as_ptr() as usize,
+                                    attribute.value.as_ref().len(),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((value_start, value_len)) = custom_height {
+                    let tag_start = tag.as_ptr() as usize;
+                    let value_start = value_start.saturating_sub(tag_start);
+                    tag.splice(value_start..value_start + value_len, b"1".iter().copied());
+                } else {
+                    let insert_at = tag.len() - 1
+                        - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
+                    tag.splice(insert_at..insert_at, b" customHeight=\"1\"".iter().copied());
+                }
             } else {
                 let insert_at = tag.len() - 1
                     - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
