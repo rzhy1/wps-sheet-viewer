@@ -7973,7 +7973,7 @@ mod biff8_style_tests {
                 if let Some(path) = meta.sheet_paths.get("调差明细2026.9") {
                     if let Some(xml) = read_zip_string(&mut archive, path) {
                         for coordinate in ["C4", "C5", "C6"] {
-                            if let Some(position) = xml.find(&format!("r=\\"{coordinate}\\"")) {
+                            if let Some(position) = xml.find(&format!("r=\"{coordinate}\"")) {
                                 let start = xml[..position].rfind("<c").unwrap_or(position);
                                 let end = xml[position..].find("</c>").map(|offset| position + offset + 4).unwrap_or(position + 160).min(xml.len());
                                 eprintln!("[ET code raw OOXML] {} {}", coordinate, &xml[start..end]);
