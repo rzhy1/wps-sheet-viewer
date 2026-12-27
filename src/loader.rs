@@ -7675,11 +7675,19 @@ mod biff8_style_tests {
                     .map(|(index, width)| (*index, *width)).collect();
                 let roundtrip_widths: Vec<_> = roundtrip_sheet.col_widths_hint.iter()
                     .map(|(index, width)| (*index, *width)).collect();
+                let source_heights: Vec<_> = source_sheet.row_heights_hint.iter().map(|(index, height)| (*index, *height)).collect();
+                let roundtrip_heights: Vec<_> = roundtrip_sheet.row_heights_hint.iter().map(|(index, height)| (*index, *height)).collect();
+                let source_hidden: Vec<_> = source_sheet.hidden_rows_hint.iter().copied().collect();
+                let roundtrip_hidden: Vec<_> = roundtrip_sheet.hidden_rows_hint.iter().copied().collect();
                 eprintln!(
-                    "[ET roundtrip diagnostic] sheet={} source_rows={} roundtrip_rows={} source_widths={:?} roundtrip_widths={:?}",
+                    "[ET roundtrip diagnostic] sheet={} source_rows={} roundtrip_rows={} source_hidden={:?} roundtrip_hidden={:?} source_heights={:?} roundtrip_heights={:?} source_widths={:?} roundtrip_widths={:?}",
                     source_sheet.name,
                     source_sheet.rows.len(),
                     roundtrip_sheet.rows.len(),
+                    source_hidden,
+                    roundtrip_hidden,
+                    source_heights,
+                    roundtrip_heights,
                     source_widths.iter().take(8).collect::<Vec<_>>(),
                     roundtrip_widths.iter().take(8).collect::<Vec<_>>()
                 );
@@ -7691,6 +7699,13 @@ mod biff8_style_tests {
                             let end = xml[start..].find("</cols>").map(|offset| start + offset + 7)
                                 .unwrap_or_else(|| (start + 3000).min(xml.len()));
                             eprintln!("[ET roundtrip diagnostic] sheet1 cols XML={}", &xml[start..end]);
+                        }
+                        let row_tags: Vec<_> = xml.split("<row").skip(1).filter_map(|part| {
+                            let end = part.find('>')?;
+                            let tag = &part[..end + 1];
+                            (tag.contains("hidden") || tag.contains("r=\\"13\\"") || tag.contains("r=\\"19\\"") || tag.contains("r=\\"20\\"") || tag.contains("r=\\"21\\"") || tag.contains("r=\\"22\\"") || tag.contains("r=\\"23\\"")).then(|| format!("<row{tag}"))
+                        }).collect();
+                        eprintln!("[ET roundtrip diagnostic] sheet1 relevant row tags={:?}", row_tags);
                         }
                     }
                 }
