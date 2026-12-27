@@ -414,7 +414,7 @@ struct SparseRangeIter {
 }
 
 impl SparseRangeIter {
-    fn new(rows: &[Vec<CellValue>], start: (usize, usize), end: (usize, usize)) -> Self {
+    fn new(rows: &[Vec<CellValue>], formulas: &HashMap<(usize, usize), String>, start: (usize, usize), end: (usize, usize)) -> Self {
         let row_count = end.0.saturating_sub(start.0).saturating_add(1);
         let mut runs = Vec::new();
         for (row, values) in rows.iter().enumerate().skip(start.0).take(row_count) {
@@ -422,7 +422,7 @@ impl SparseRangeIter {
             if values.is_empty() || start.1 > last_col { continue; }
             let mut run_start = None;
             for col in start.1..=last_col {
-                if values[col].kind != CellKind::Empty {
+                if values[col].kind != CellKind::Empty || formulas.contains_key(&(row, col)) {
                     run_start.get_or_insert(col);
                 } else if let Some(first) = run_start.take() {
                     runs.push((row, first, col - 1));
@@ -1315,7 +1315,7 @@ impl<'a> Evaluator<'a> {
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
                     let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                    let coords = SparseRangeIter::new(&sheet.rows, (*r0, *c0), (*r1, *c1));
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, (*r0, *c0), (*r1, *c1));
                     for (row, col) in coords {
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
@@ -1345,7 +1345,7 @@ impl<'a> Evaluator<'a> {
                         vals.push(FVal::Err("#REF!"));
                         continue;
                     };
-                    let coords = SparseRangeIter::new(&sheet.rows, start, end);
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, start, end);
                     for (row, col) in coords {
                         let value = self.eval_cell(sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
@@ -4936,9 +4936,13 @@ mod formula_range_index_tests {
         sheet.set_cell_text_preserve_style(0, 2, "inside".to_string());
         sheet.set_cell_text_preserve_style(2, 1, "inside".to_string());
         sheet.set_cell_text_preserve_style(3, 5, "outside-right".to_string());
+        // A formula returning an empty value is still a non-blank cell for
+        // COUNTA/ISBLANK semantics and must remain visible to the iterator.
+        sheet.set_cell_text_preserve_style(1, 2, String::new());
+        sheet.formulas.insert((1, 2), "=A1".to_string());
 
-        let cells = SparseRangeIter::new(&sheet.rows, (0, 1), (3, 3)).collect::<Vec<_>>();
-        assert_eq!(cells, vec![(0, 2), (2, 1)]);
+        let cells = SparseRangeIter::new(&sheet.rows, &sheet.formulas, (0, 1), (3, 3)).collect::<Vec<_>>();
+        assert_eq!(cells, vec![(0, 2), (1, 2), (2, 1)]);
     }
 }
 
