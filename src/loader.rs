@@ -7692,17 +7692,38 @@ mod biff8_style_tests {
                     roundtrip_widths.iter().take(8).collect::<Vec<_>>()
                 );
             }
-            let approval_xml = File::open(&roundtrip_path)
-                .ok()
-                .and_then(|file| ZipArchive::new(file).ok())
-                .and_then(|mut archive| read_zip_string(&mut archive, "xl/worksheets/sheet2.xml"));
-            if let Some(xml) = approval_xml {
-                let hidden_row_tags: Vec<_> = xml.split("<row").skip(1)
-                    .filter_map(|part| part.split('>').next())
-                    .filter(|tag| tag.contains("hidden"))
-                    .map(|tag| format!("<row{tag}>"))
-                    .collect();
-                eprintln!("[ET roundtrip diagnostic] approval sheet2 hidden row tags={:?}", hidden_row_tags);
+            if let Ok(file) = File::open(&roundtrip_path) {
+                if let Ok(mut archive) = ZipArchive::new(file) {
+                    let meta = parse_workbook_xml_meta(&mut archive);
+                    let approval_path = meta.sheet_paths.get("审批表").cloned();
+                    eprintln!(
+                        "[ET roundtrip diagnostic] approval sheet path={:?}; sheet paths={:?}",
+                        approval_path,
+                        meta.sheet_paths
+                    );
+                    if let Some(path) = approval_path {
+                        if let Some(xml) = read_zip_string(&mut archive, &path) {
+                            let row_tags: Vec<_> = xml
+                                .split("<row")
+                                .skip(1)
+                                .filter_map(|part| part.split('>').next())
+                                .filter(|tag| {
+                                    tag.contains("hidden")
+                                        || tag.contains("r=\"19\"")
+                                        || tag.contains("r=\"20\"")
+                                        || tag.contains("r=\"21\"")
+                                        || tag.contains("r=\"22\"")
+                                        || tag.contains("r=\"23\"")
+                                })
+                                .map(|tag| format!("<row{tag}>"))
+                                .collect();
+                            eprintln!(
+                                "[ET roundtrip diagnostic] approval resolved XML row tags={:?}",
+                                row_tags
+                            );
+                        }
+                    }
+                }
             }
         }
         assert!(
