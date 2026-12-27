@@ -7200,7 +7200,7 @@ mod tests {
             encoded_link.ooxml_part_path.as_deref(),
             Some("xl/externalLinks/externalLink2.xml")
         );
-        assert!(encoded_link.ooxml_xml.as_ref().unwrap().windows(14).any(|w| w == b"<sheetNames>"));
+        assert!(encoded_link.ooxml_xml.as_ref().unwrap().windows(12).any(|w| w == b"<sheetNames>"));
         assert!(String::from_utf8(encoded_link.ooxml_rels_xml.clone().unwrap())
             .unwrap().contains("file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/%E6%BA%90%E6%96%87%E4%BB%B6.xls"));
 
