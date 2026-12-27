@@ -4286,8 +4286,9 @@ mod formula_semantics_hardening_tests {
 
 #[cfg(test)]
 mod formula_change_kind_tests {
-    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,FormulaDependencyGraph};
+    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph};
     use crate::model::{SheetData,WorkbookData};
+    use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
     fn formula(s:&mut SheetData,r:usize,c:usize,v:&str){val(s,r,c,v);s.formulas.insert((r,c),v.into());}
@@ -4317,16 +4318,36 @@ mod formula_change_kind_tests {
         let mut w = WorkbookData::default();
         let i = sheet(&mut w);
         for row in 0..100_000 {
-            let f = if row == 99_999 {
+            let formula = if row == 99_999 {
                 "=1".to_string()
             } else {
                 format!("=A{}+1", row + 2)
             };
-            formula(&mut w.sheets[i], row, 0, &f);
+            w.sheets[i].formulas.insert((row, 0), formula);
         }
-        let mut g = FormulaDependencyGraph::default();
-        recalculate_workbook_with_graph(&mut w, &mut g);
-        assert!(matches!(w.sheets[i].rows[0][0].text.as_str(), "#NUM!" | "100000"));
+
+        // Evaluate the head directly: the workbook contains the full 100k
+        // dependency chain, while the evaluator's explicit depth guard must
+        // stop recursion safely before exhausting the Windows thread stack.
+        let mut cache = HashMap::new();
+        let mut dependents = HashMap::new();
+        let mut range_dependents = HashSet::new();
+        let mut visiting = HashSet::new();
+        let mut evaluator = Evaluator {
+            workbook: &w,
+            current_sheet_idx: 0,
+            current_formula: None,
+            cache: &mut cache,
+            dependents: &mut dependents,
+            range_dependents: &mut range_dependents,
+            visiting: &mut visiting,
+        };
+        let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
+        match result {
+            FVal::Err("#NUM!") => {}
+            FVal::Num(value) if value == 100_000.0 => {}
+            other => panic!("unexpected 100k dependency-chain result: {other:?}"),
+        }
     }
 }
 
