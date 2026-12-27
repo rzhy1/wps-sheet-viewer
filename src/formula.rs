@@ -560,6 +560,99 @@ fn parse_reference_tokens(
     }
 }
 
+/// 解析 Excel 3-D 引用。支持 Sheet1:Sheet3!A1、'First Sheet:Last Sheet'!A1，
+/// 以及其矩形、整列和整行区域形式。返回工作表区间和端点区域。
+fn parse_3d_reference_tokens(
+    workbook: &WorkbookData,
+    tokens: &[Tok],
+    pos: usize,
+) -> Option<(usize, usize, (usize, usize), (usize, usize), usize)> {
+    let (first_name, last_name, endpoint_pos, prefix_consumed) =
+        match tokens.get(pos) {
+            Some(Tok::QuotedIdent(span)) if tokens.get(pos + 1) == Some(&Tok::Bang) => {
+                let (first, last) = span.split_once(':')?;
+                (first, last, pos + 2, 2)
+            }
+            Some(Tok::Ident(first) | Tok::QuotedIdent(first))
+                if tokens.get(pos + 1) == Some(&Tok::Colon)
+                    && tokens.get(pos + 3) == Some(&Tok::Bang) =>
+            {
+                let last = match tokens.get(pos + 2) {
+                    Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
+                    _ => return None,
+                };
+                (first.as_str(), last, pos + 4, 4)
+            }
+            _ => return None,
+        };
+    let find_sheet = |name: &str| {
+        workbook.sheets.iter().position(|sheet| sheet.name.eq_ignore_ascii_case(name))
+    };
+    let first_sheet = find_sheet(first_name)?;
+    let last_sheet = find_sheet(last_name)?;
+    if first_sheet > last_sheet {
+        return None;
+    }
+    let (endpoint_sheet, first, end, consumed) =
+        parse_reference_range_tokens_in_workbook(workbook, tokens, endpoint_pos, first_sheet)?;
+    if endpoint_sheet != first_sheet {
+        return None;
+    }
+    Some((
+        first_sheet,
+        last_sheet,
+        first,
+        end,
+        prefix_consumed + consumed,
+    ))
+}
+
+fn parse_reference_range_tokens_in_workbook(
+    workbook: &WorkbookData,
+    tokens: &[Tok],
+    pos: usize,
+    default_sheet: usize,
+) -> Option<(usize, (usize, usize), (usize, usize), usize)> {
+    let first = parse_reference_tokens(workbook, tokens, pos, default_sheet);
+    match first {
+        RefParse::Valid { sheet_idx, row, col, consumed } => {
+            let mut end = (row, col);
+            let mut total = consumed;
+            if tokens.get(pos + consumed) == Some(&Tok::Colon) {
+                match parse_reference_tokens(workbook, tokens, pos + consumed + 1, sheet_idx) {
+                    RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: n }
+                        if end_sheet == sheet_idx => {
+                            end = (end_row, end_col);
+                            total += 1 + n;
+                        }
+                    _ => return None,
+                }
+            }
+            Some((sheet_idx, (row.min(end.0), col.min(end.1)),
+                (row.max(end.0), col.max(end.1)), total))
+        }
+        RefParse::FullColumn { sheet_idx, col, consumed } => {
+            if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+            match parse_reference_tokens(workbook, tokens, pos + consumed + 1, sheet_idx) {
+                RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: n }
+                    if end_sheet == sheet_idx => Some((sheet_idx, (0, col.min(end_col)),
+                        (1_048_575, col.max(end_col)), consumed + 1 + n)),
+                _ => None,
+            }
+        }
+        RefParse::FullRow { sheet_idx, row, consumed } => {
+            if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+            match parse_reference_tokens(workbook, tokens, pos + consumed + 1, sheet_idx) {
+                RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: n }
+                    if end_sheet == sheet_idx => Some((sheet_idx, (row.min(end_row), 0),
+                        (row.max(end_row), 16_383), consumed + 1 + n)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Excel 中 LOG10 等标识符也可能符合 A1 地址的词法形状；紧跟左括号时必须视为函数名。
 fn is_function_call(tokens: &[Tok], pos: usize) -> bool {
     matches!(
@@ -610,6 +703,18 @@ fn extract_static_dependencies_inner(
     if depth > 32 { return; }
     let mut pos = 0usize;
     while pos < tokens.len() {
+        if let Some((first_sheet, last_sheet, start, end, consumed)) =
+            parse_3d_reference_tokens(workbook, tokens, pos)
+        {
+            for sheet_idx in first_sheet..=last_sheet {
+                let dependency = (formula_key, sheet_idx, start.0, start.1, end.0, end.1);
+                if range_dependents.insert(dependency) {
+                    index_range_dependency(range_index, dependency);
+                }
+            }
+            pos += consumed;
+            continue;
+        }
         if is_function_call(tokens, pos) {
             pos += 1;
             continue;
@@ -1691,37 +1796,7 @@ impl<'a> Evaluator<'a> {
         tokens: &[Tok],
         pos: usize,
     ) -> Option<(usize, usize, (usize, usize), (usize, usize), usize)> {
-        let (first_name, last_name, endpoint_pos, prefix_consumed) =
-            match tokens.get(pos) {
-                // Excel quotes the complete 3-D sheet span when either sheet name
-                // contains spaces or punctuation: 'First Sheet:Last Sheet'!A1.
-                Some(Tok::QuotedIdent(span)) if tokens.get(pos + 1) == Some(&Tok::Bang) => {
-                    let (first, last) = span.split_once(':')?;
-                    (first, last, pos + 2, 2)
-                }
-                Some(Tok::Ident(first) | Tok::QuotedIdent(first))
-                    if tokens.get(pos + 1) == Some(&Tok::Colon)
-                        && tokens.get(pos + 3) == Some(&Tok::Bang) =>
-                {
-                    let last = match tokens.get(pos + 2) {
-                        Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
-                        _ => return None,
-                    };
-                    (first.as_str(), last, pos + 4, 4)
-                }
-                _ => return None,
-            };
-        let first_sheet = self.find_sheet(first_name)?;
-        let last_sheet = self.find_sheet(last_name)?;
-        if first_sheet > last_sheet {
-            return None;
-        }
-        let (endpoint_sheet, start, end, consumed) =
-            self.parse_reference_range_tokens(tokens, endpoint_pos, first_sheet)?;
-        if endpoint_sheet != first_sheet {
-            return None;
-        }
-        Some((first_sheet, last_sheet, start, end, prefix_consumed + consumed))
+        parse_3d_reference_tokens(self.workbook, tokens, pos)
     }
 
     fn collect_3d_reference_argument(
@@ -6486,5 +6561,85 @@ mod quoted_three_dimensional_reference_tests {
 
         recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
         assert_eq!(workbook.sheets[3].rows[0][0].text, "6");
+    }
+}
+
+
+#[cfg(test)]
+mod static_three_dimensional_dependency_tests {
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn lazy_if_branch_registers_quoted_3d_dependencies_on_every_sheet() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "First Sheet");
+        let middle = add_sheet(&mut workbook, "Middle Data");
+        let last = add_sheet(&mut workbook, "Last Sheet");
+        set_value(&mut workbook.sheets[first], 0, 0, "1");
+        set_value(&mut workbook.sheets[middle], 0, 0, "2");
+        set_value(&mut workbook.sheets[last], 0, 0, "3");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(
+            &mut workbook.sheets[summary],
+            0,
+            0,
+            "=IF(FALSE,SUM('First Sheet:Last Sheet'!A1),0)",
+        );
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "0");
+        assert_eq!(graph.static_range_dependents.len(), 3);
+        assert!(graph.static_range_dependents.iter().any(|entry| entry.1 == first));
+        assert!(graph.static_range_dependents.iter().any(|entry| entry.1 == middle));
+        assert!(graph.static_range_dependents.iter().any(|entry| entry.1 == last));
+
+        set_value(&mut workbook.sheets[middle], 0, 0, "20");
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, middle, 0, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "0");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
+    fn unquoted_3d_full_column_dependency_is_indexed_for_each_sheet() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let middle = add_sheet(&mut workbook, "Sheet2");
+        let last = add_sheet(&mut workbook, "Sheet3");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(
+            &mut workbook.sheets[summary],
+            0,
+            0,
+            "=IF(FALSE,SUM(Sheet1:Sheet3!A:A),0)",
+        );
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(graph.static_range_dependents.len(), 3);
+        assert!(graph.static_range_dependents.iter().all(|entry| {
+            entry.2 == 0 && entry.3 == 0 && entry.4 == 1_048_575 && entry.5 == 0
+        }));
+        assert!([first, middle, last].iter().all(|sheet| {
+            graph.static_range_dependents.iter().any(|entry| entry.1 == *sheet)
+        }));
     }
 }
