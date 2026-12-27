@@ -801,9 +801,8 @@ impl<'a> Evaluator<'a> {
             match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
-                return self.eval_cell(sheet_idx, row, col)
-                    .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, row, col)))
-                    .map_err(|_| ());
+                return Ok(self.eval_cell(sheet_idx, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col)));
             }
             RefParse::MissingSheet { consumed } => {
                 *p += consumed;
