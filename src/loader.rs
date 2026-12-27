@@ -1103,6 +1103,9 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut pending_string_formula: Option<(usize, usize)> = None;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
+            if record_id != 0x0207 {
+                pending_string_formula = None;
+            }
             let record_len = biff_u16(stream, sheet_pos + 2)? as usize;
             let payload_start = sheet_pos + 4;
             let payload_end = payload_start.checked_add(record_len)?;
@@ -7810,7 +7813,7 @@ mod biff8_style_tests {
         assert_eq!(parse_biff8_string_record(&[3, 0, 0, b'a', b'b', b'c']).as_deref(), Some("abc"));
         assert_eq!(
             parse_biff8_string_record(&[2, 0, 1, b'\x2D', 0x4E, b'\x87', 0x65]).as_deref(),
-            Some("中文本")
+            Some("中文")
         );
         assert_eq!(
             parse_biff8_string_record(&[2, 0, 0x08, 1, 0, b'x', b'y']).as_deref(),
@@ -7819,6 +7822,37 @@ mod biff8_style_tests {
         assert_eq!(
             parse_biff8_string_record(&[1, 0, 0x04, 4, 0, 0, 0, b'z']).as_deref(),
             Some("z")
+        );
+    }
+
+    #[test]
+    fn biff_formula_string_cache_is_associated_with_its_formula_record() {
+        let mut stream = synthetic_biff8_stream();
+        let mut position = 0usize;
+        let mut inserted = false;
+        while position + 4 <= stream.len() {
+            let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+            let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+            let payload_start = position + 4;
+            let record_end = payload_start + record_len;
+            if record_id == 0x0006 {
+                stream[payload_start + 6] = 0;
+                stream[payload_start + 12] = 0xFF;
+                stream[payload_start + 13] = 0xFF;
+                let string_payload = [4u8, 0, 0, b't', b'e', b's', b't'];
+                let mut string_record = vec![0x07, 0x02, string_payload.len() as u8, 0];
+                string_record.extend_from_slice(&string_payload);
+                stream.splice(record_end..record_end, string_record);
+                inserted = true;
+                break;
+            }
+            position = record_end;
+        }
+        assert!(inserted, "synthetic BIFF stream must contain a FORMULA record");
+        let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+        assert_eq!(
+            parsed.cached_formula_values_by_sheet.get("Sheet1").and_then(|values| values.get(&(3, 1))),
+            Some(&BiffCachedResult::String("test".to_string()))
         );
     }
 
