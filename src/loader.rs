@@ -7835,7 +7835,10 @@ mod biff8_style_tests {
             let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
             let payload_start = position + 4;
             let record_end = payload_start + record_len;
-            if record_id == 0x0006 {
+            if record_id == 0x0006
+                && u16::from_le_bytes([stream[payload_start], stream[payload_start + 1]]) == 3
+                && u16::from_le_bytes([stream[payload_start + 2], stream[payload_start + 3]]) == 1
+            {
                 stream[payload_start + 6] = 0;
                 stream[payload_start + 12] = 0xFF;
                 stream[payload_start + 13] = 0xFF;
@@ -7851,7 +7854,7 @@ mod biff8_style_tests {
         assert!(inserted, "synthetic BIFF stream must contain a FORMULA record");
         let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
         assert_eq!(
-            parsed.cached_formula_values_by_sheet.get("Sheet1").and_then(|values| values.get(&(3, 1))),
+            parsed.cached_formula_values_by_sheet.get("S").and_then(|values| values.get(&(3, 1))),
             Some(&BiffCachedResult::String("test".to_string()))
         );
     }
