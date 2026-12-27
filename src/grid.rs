@@ -682,10 +682,9 @@ pub fn draw_spreadsheet_grid(
                         .inner_margin(egui::Margin::symmetric(4, 2))
                         .show(ui, |ui| {
                             ui.set_min_size(inner_size);
-                            let te = ui.add(
+                            let te = ui.add_sized(
+                                inner_size,
                                 egui::TextEdit::singleline(editing_text)
-                                    .desired_width(inner_size.x)
-                                    .desired_height(inner_size.y)
                                     .vertical_align(egui::Align::Center)
                                     .frame(egui::Frame::NONE),
                             );
