@@ -1634,7 +1634,8 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(values)
             }
-            EvalArg::Val(_) | EvalArg::Array { .. } => Err("#VALUE!"),
+            EvalArg::Array { values, .. } => Ok(values.clone()),
+            EvalArg::Val(_) => Err("#VALUE!"),
         }
     }
 
@@ -1781,6 +1782,7 @@ impl<'a> Evaluator<'a> {
             EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
                 Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
             }
+            EvalArg::Array { rows, cols, .. } => Ok((*rows, *cols)),
             EvalArg::Val(_) => Err("#VALUE!"),
         }
     }
