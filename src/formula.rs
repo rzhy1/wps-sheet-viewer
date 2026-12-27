@@ -39,7 +39,7 @@ impl FVal {
 
     fn as_text(&self) -> String {
         match self {
-            FVal::Num(n) => clean_float(*n),
+            FVal::Num(n) => format_formula_cell_number(*n),
             FVal::Text(s) => s.clone(),
             FVal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             FVal::Empty => String::new(),
@@ -4335,7 +4335,7 @@ mod clean_float_precision_tests {
     }
 
     #[test]
-    fn formula_cell_format_keeps_legacy_ten_decimal_display_without_changing_cached_precision() {
+    fn formula_cell_format_uses_excel_significant_precision_without_changing_cached_precision() {
         use super::format_formula_cell_number;
         assert_eq!(format_formula_cell_number(1.0 / 24.0), "0.0416666666666667");
         assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.14159265358979");
