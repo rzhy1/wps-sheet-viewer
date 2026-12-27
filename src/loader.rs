@@ -3577,8 +3577,9 @@ fn unsupported_part_label(part: &str) -> String {
     label.to_string()
 }
 
-/// Calamine 可能把应用纯零占位格式的数值单元格返回为格式化文本。
-/// 以 OOXML 的原始存储类型和值为准，恢复其真实数值语义；显示前导零仍由 numFmt 控制。
+/// Calamine 可能把 OOXML 中以数值类型存储、但带有自定义显示格式的单元格返回为文本。
+/// OOXML 的 c/@t 缺省或为 "n" 时，单元格底层值就是数值；应以原始 <v> 为准恢复类型，
+/// 不应依赖解析后的样式表判断（样式映射可能因第三方格式或自定义格式而不完整）。
 fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
     let mut reader = XmlReader::from_str(xml);
     let mut current: Option<(usize, usize, bool)> = None;
@@ -3589,7 +3590,6 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
         match reader.read_event() {
             Ok(Event::Start(element)) if element.name().as_ref() == "c" => {
                 let mut coordinate = None;
-                let mut style_id = 0usize;
                 let mut numeric_storage = true;
                 for attribute in element.attributes().flatten() {
                     let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else {
@@ -3597,17 +3597,13 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                     };
                     match attribute.key.as_ref() {
                         "r" => coordinate = parse_excel_coord(value),
-                        "s" => style_id = value.parse::<usize>().unwrap_or(0),
                         "t" => numeric_storage = value.is_empty() || value == "n",
                         _ => {}
                     }
                 }
-                current = coordinate.map(|(row, col)| (row, style_id, numeric_storage, col))
-                    .map(|(row, style_id, numeric_storage, col)| (row, col, numeric_storage && style_id < sheet.styles.len() && sheet.styles[style_id].num_fmt.as_deref().is_some_and(|fmt| {
-                        let section = fmt.split(';').next().unwrap_or("").trim();
-                        section.len() > 1 && section.chars().all(|ch| ch == '0')
-                    })));
+                current = coordinate.map(|(row, col)| (row, col, numeric_storage));
                 raw_value.clear();
+                in_value = false;
             }
             Ok(Event::Start(element)) if element.name().as_ref() == "v" => {
                 in_value = current.is_some();
@@ -3619,8 +3615,8 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                 in_value = false;
             }
             Ok(Event::End(element)) if element.name().as_ref() == "c" => {
-                if let Some((row, col, should_restore)) = current.take() {
-                    if should_restore && !sheet.formulas.contains_key(&(row, col)) {
+                if let Some((row, col, numeric_storage)) = current.take() {
+                    if numeric_storage && !sheet.formulas.contains_key(&(row, col)) {
                         if let Ok(value) = raw_value.parse::<f64>() {
                             if value.is_finite() {
                                 if let Some(cell) = sheet.rows.get_mut(row).and_then(|cells| cells.get_mut(col)) {
@@ -3634,6 +3630,7 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                     }
                 }
                 raw_value.clear();
+                in_value = false;
             }
             Ok(Event::Eof) => break,
             Err(_) => break,
