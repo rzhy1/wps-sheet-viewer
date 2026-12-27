@@ -7159,11 +7159,11 @@ mod tests {
     fn biff_external_workbook_path_encoding_becomes_file_uri() {
         assert_eq!(
             biff_external_target_uri("\x01\x01D工作文件\x031.SG5-6标\x03计量支付\x03源文件.xls").unwrap(),
-            "file:///D:/工作文件/1.SG5-6标/计量支付/源文件.xls"
+            "file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/1.SG5-6%E6%A0%87/%E8%AE%A1%E9%87%8F%E6%94%AF%E4%BB%98/%E6%BA%90%E6%96%87%E4%BB%B6.xls"
         );
         assert_eq!(
             biff_external_target_uri("\x01\x01@NTS01\x03共享\x03源文件.xls").unwrap(),
-            "file://NTS01/共享/源文件.xls"
+            "file://NTS01/%E5%85%B1%E4%BA%AB/%E6%BA%90%E6%96%87%E4%BB%B6.xls"
         );
     }
 
