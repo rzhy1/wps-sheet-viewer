@@ -5154,7 +5154,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
             let existing_row = match reader.read_event() {
                 Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                     element.attributes().flatten().find_map(|attribute| {
-                        if attribute.key.as_ref() == b"r" {
+                        if attribute.key.as_ref() == "r" {
                             std::str::from_utf8(attribute.value.as_bytes())
                                 .ok()
                                 .and_then(|value| value.parse::<usize>().ok())
