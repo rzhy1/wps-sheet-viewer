@@ -579,6 +579,7 @@ fn biff_external_target_uri(target: &str) -> Result<String, String> {
 }
 
 /// 忽略 BIFF/OOXML 容器级索引和原始部件字节，比较外部链接的语义信息。
+#[cfg(test)]
 fn external_workbook_link_snapshot(
     links: &[ExternalWorkbookLink],
 ) -> Vec<(Option<String>, Vec<String>, Vec<(String, String)>)> {
@@ -4084,7 +4085,6 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                         }
                         if style_id != 0 && (style_id as usize) < sheet.styles.len() {
                             if let Some((r, c)) = coord {
-                                let st = &sheet.styles[style_id as usize];
                                 // Explicit styled blank cells may carry font, alignment, or
                                 // number-format semantics even without a fill or border. Restore
                                 // every bounded OOXML cell record so trailing formatted rows survive

@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod formula;
+pub mod formula;
 mod grid;
 mod loader;
 mod model;
