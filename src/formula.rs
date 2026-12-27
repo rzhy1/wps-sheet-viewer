@@ -425,7 +425,6 @@ enum RefParse {
 
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
-type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
 /// Excel 最大行数；线段树叶节点与工作表行号一一对应。
 const EXCEL_ROW_COUNT: usize = 1_048_576;
 const RANGE_TREE_BASE: usize = 1_048_576;
