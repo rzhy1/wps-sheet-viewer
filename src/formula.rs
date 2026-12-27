@@ -1071,6 +1071,8 @@ impl<'a> Evaluator<'a> {
                 Tok::LParen=>depth+=1,
                 Tok::RParen if depth==0=>return false,
                 Tok::RParen=>depth-=1,
+                Tok::LBrace=>depth+=1,
+                Tok::RBrace=>depth=depth.saturating_sub(1),
                 Tok::Comma if depth==0=>return true,
                 _=>{}
             }
@@ -1088,6 +1090,8 @@ impl<'a> Evaluator<'a> {
                 Tok::LParen => depth += 1,
                 Tok::RParen if depth == 0 => break,
                 Tok::RParen => depth -= 1,
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth = depth.saturating_sub(1),
                 Tok::Comma if depth == 0 => break,
                 _ => {}
             }
@@ -1498,6 +1502,17 @@ impl<'a> Evaluator<'a> {
                     FVal::Empty => {}
                     FVal::Err(e) => return Err(e),
                 },
+                EvalArg::Array { values, .. } => {
+                    for value in values {
+                        match value {
+                            FVal::Num(number) => nums.push(*number),
+                            FVal::Bool(boolean) => nums.push(if *boolean { 1.0 } else { 0.0 }),
+                            FVal::Text(text) => if let Some(number) = parse_excel_number(text) { nums.push(number); },
+                            FVal::Empty => {}
+                            FVal::Err(error) => return Err(error),
+                        }
+                    }
+                }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
                     let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
@@ -1526,6 +1541,7 @@ impl<'a> Evaluator<'a> {
         for arg in args {
             match arg {
                 EvalArg::Val(value) => vals.push(value),
+                EvalArg::Array { values, .. } => vals.extend(values),
                 EvalArg::Range { sheet_idx, start, end } => {
                     let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
                         vals.push(FVal::Err("#REF!"));
@@ -1557,6 +1573,13 @@ impl<'a> Evaluator<'a> {
                         || matches!(value, FVal::Text(text) if text.is_empty())
                     {
                         blank_count = blank_count.checked_add(1).ok_or_else(count_overflow)?;
+                    }
+                }
+                EvalArg::Array { values, .. } => {
+                    for value in values {
+                        if matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty()) {
+                            blank_count = blank_count.checked_add(1).ok_or_else(count_overflow)?;
+                        }
                     }
                 }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
@@ -1611,7 +1634,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(values)
             }
-            EvalArg::Val(_) => Err("#VALUE!"),
+            EvalArg::Val(_) | EvalArg::Array { .. } => Err("#VALUE!"),
         }
     }
 
