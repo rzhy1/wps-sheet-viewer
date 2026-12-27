@@ -3577,6 +3577,73 @@ fn unsupported_part_label(part: &str) -> String {
     label.to_string()
 }
 
+/// Calamine 可能把应用纯零占位格式的数值单元格返回为格式化文本。
+/// 以 OOXML 的原始存储类型和值为准，恢复其真实数值语义；显示前导零仍由 numFmt 控制。
+fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
+    let mut reader = XmlReader::from_str(xml);
+    let mut current: Option<(usize, usize, bool)> = None;
+    let mut in_value = false;
+    let mut raw_value = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) if element.name().as_ref() == b"c" => {
+                let mut coordinate = None;
+                let mut style_id = 0usize;
+                let mut numeric_storage = true;
+                for attribute in element.attributes().flatten() {
+                    let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else {
+                        continue;
+                    };
+                    match attribute.key.as_ref() {
+                        b"r" => coordinate = parse_excel_coord(value),
+                        b"s" => style_id = value.parse::<usize>().unwrap_or(0),
+                        b"t" => numeric_storage = value.is_empty() || value == "n",
+                        _ => {}
+                    }
+                }
+                current = coordinate.map(|(row, col)| (row, style_id, numeric_storage, col))
+                    .map(|(row, style_id, numeric_storage, col)| (row, col, numeric_storage && style_id < sheet.styles.len() && sheet.styles[style_id].num_fmt.as_deref().is_some_and(|fmt| {
+                        let section = fmt.split(';').next().unwrap_or("").trim();
+                        section.len() > 1 && section.chars().all(|ch| ch == '0')
+                    })));
+                raw_value.clear();
+            }
+            Ok(Event::Start(element)) if element.name().as_ref() == b"v" => {
+                in_value = current.is_some();
+            }
+            Ok(Event::Text(element)) if in_value => {
+                if let Ok(value) = std::str::from_utf8(element.as_ref()) {
+                    raw_value.push_str(value);
+                }
+            }
+            Ok(Event::End(element)) if element.name().as_ref() == b"v" => {
+                in_value = false;
+            }
+            Ok(Event::End(element)) if element.name().as_ref() == b"c" => {
+                if let Some((row, col, should_restore)) = current.take() {
+                    if should_restore && !sheet.formulas.contains_key(&(row, col)) {
+                        if let Ok(value) = raw_value.parse::<f64>() {
+                            if value.is_finite() {
+                                if let Some(cell) = sheet.rows.get_mut(row).and_then(|cells| cells.get_mut(col)) {
+                                    if cell.kind == CellKind::Text {
+                                        cell.text = format_plain_number(value);
+                                        cell.kind = CellKind::Number;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                raw_value.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
 fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let Ok(file) = File::open(path) else {
         workbook.risk_info.metadata_scan_incomplete = true;
@@ -3768,6 +3835,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             workbook.risk_info.metadata_scan_incomplete = true;
             continue;
         };
+        restore_zero_padded_numeric_cells(sheet, &sheet_xml);
         // 保留完整 autoFilter 子树，避免只读取范围而丢失具体筛选条件和排序状态。
         match xml_element_range(&sheet_xml, b"autoFilter") {
             Ok(Some((start, end))) => sheet.auto_filter_xml = Some(sheet_xml[start..end].to_string()),
@@ -6496,6 +6564,27 @@ mod tests {
         risk.has_unsupported_parts = true;
         assert!(risk.requires_safe_save_as(SourceFormat::Xlsx));
         assert!(risk.loss_warnings(SourceFormat::Xlsx).iter().any(|w| w.contains("无法完整保留")));
+    }
+
+    #[test]
+    fn xlsx_zero_padded_numeric_cells_keep_numeric_storage_semantics() {
+        let path = temp_test_path("zero_padded_numeric.xlsx");
+        let mut workbook = Workbook::new();
+        let format = Format::new().set_num_format("000000000000");
+        workbook.add_worksheet()
+            .write_with_format(0, 0, 80202001001.0, &format)
+            .unwrap();
+        workbook.save(&path).unwrap();
+
+        let loaded = load_spreadsheet(&path).unwrap();
+        let cell = &loaded.sheets[0].rows[0][0];
+        assert_eq!(cell.kind, CellKind::Number);
+        assert_eq!(cell.text, "80202001001");
+        assert_eq!(
+            loaded.sheets[0].style_of(cell.style_idx).num_fmt.as_deref(),
+            Some("000000000000")
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
