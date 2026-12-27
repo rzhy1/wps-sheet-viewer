@@ -1141,9 +1141,13 @@ impl ViewerApp {
                 edit_info = Some((tr, tc, old_cell, old_formula));
             }
             if let Some((tr, tc, old_cell, old_formula)) = edit_info {
-                let formula_changed = wb.sheets.get(sheet_idx)
-                    .and_then(|sheet| sheet.formulas.get(&(tr, tc))) != old_formula.as_ref();
-                if formula_changed {
+                let current_formula = wb.sheets.get(sheet_idx)
+                    .and_then(|sheet| sheet.formulas.get(&(tr, tc)));
+                let formula_changed = current_formula != old_formula.as_ref();
+                // 公式单元格即使重新提交了相同公式，也必须完整重算。
+                // 增量重算入口针对普通输入单元格：它会失效该坐标的缓存，
+                // 但不会把该坐标本身作为公式重新求值，导致公式文本留在单元格中。
+                if formula_changed || current_formula.is_some() {
                     recalculate_workbook_with_graph(wb, &mut self.formula_graph);
                 } else {
                     recalculate_workbook_incremental(wb, &mut self.formula_graph, sheet_idx, tr, tc);
