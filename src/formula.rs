@@ -4747,3 +4747,37 @@ mod formula_range_index_tests {
         assert_eq!(cells, vec![(0, 2), (2, 1)]);
     }
 }
+
+
+#[cfg(test)]
+mod address_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn address_supports_absolute_modes_r1c1_and_sheet_names() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet 1".to_string();
+        for (row, col, formula) in [
+            (0, 0, "=ADDRESS(1,1)"),
+            (1, 1, "=ADDRESS(3,4,4,FALSE)"),
+            (2, 2, "=ADDRESS(2,3,1,FALSE)"),
+            (3, 3, "=ADDRESS(1,1,1,TRUE,\"Sheet 1\")"),
+            (4, 4, "=ADDRESS(1,1,4)"),
+        ] {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][0].text, "$A$1");
+        assert_eq!(rows[1][1].text, "R[1]C[2]");
+        assert_eq!(rows[2][2].text, "R2C3");
+        assert_eq!(rows[3][3].text, "'Sheet 1'!$A$1");
+        assert_eq!(rows[4][4].text, "A1");
+    }
+}
