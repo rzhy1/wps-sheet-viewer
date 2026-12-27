@@ -1577,11 +1577,26 @@ fn convert_cell(cell: &Data, date1904: bool) -> CellValue {
             date_serial: None,
         },
         Data::Error(e) => CellValue {
-            text: format!("#{e:?}"),
+            text: calamine_error_text(e),
             kind: CellKind::Error,
             style_idx: 0,
             date_serial: None,
         },
+    }
+}
+
+/// 将 Calamine 的错误枚举转换为 Excel 规范错误标记，避免 Debug 名称（如 Ref）泄漏到单元格文本。
+fn calamine_error_text(error: &calamine::CellErrorType) -> String {
+    match error {
+        calamine::CellErrorType::Div0 => "#DIV/0!".to_string(),
+        calamine::CellErrorType::NA => "#N/A".to_string(),
+        calamine::CellErrorType::Name => "#NAME?".to_string(),
+        calamine::CellErrorType::Null => "#NULL!".to_string(),
+        calamine::CellErrorType::Num => "#NUM!".to_string(),
+        calamine::CellErrorType::Ref => "#REF!".to_string(),
+        calamine::CellErrorType::Value => "#VALUE!".to_string(),
+        calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
+        _ => error.to_string(),
     }
 }
 
@@ -4175,11 +4190,7 @@ fn saved_cell_matches(
 
     if let Some(expected_error) = expected_error {
         return matches!(actual, Data::Error(error) if {
-            let actual_text = match error {
-                calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
-                _ => error.to_string(),
-            };
-            actual_text == expected_error
+            calamine_error_text(error) == expected_error
         });
     }
 
@@ -4188,11 +4199,7 @@ fn saved_cell_matches(
         CellKind::Text => matches!(actual, Data::String(value) if value == &expected.text),
         CellKind::Error => match actual {
             Data::Error(error) => {
-                let actual_text = match error {
-                    calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
-                    _ => error.to_string(),
-                };
-                actual_text == expected.text
+                calamine_error_text(error) == expected.text
             }
             Data::String(value) => value == &expected.text,
             _ => false,
