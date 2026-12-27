@@ -530,6 +530,74 @@ fn read_biff8_unicode_string(data: &[u8], offset: usize) -> Option<(String, usiz
     Some((value, end))
 }
 
+/// 将 BIFF8 SUPBOOK 编码路径转换为 OOXML externalLink 所需的 file URI。
+fn biff_external_target_uri(target: &str) -> Result<String, String> {
+    let mut chars = target.chars();
+    if chars.next() != Some('\x01') {
+        return Err(format!("不支持的 BIFF 外部工作簿路径编码: {target:?}"));
+    }
+    let marker = chars.next().ok_or_else(|| format!("BIFF 外部工作簿路径不完整: {target:?}"))?;
+    let mut path = String::new();
+    match marker {
+        '\x01' => {
+            let root = chars.next().ok_or_else(|| format!("BIFF 外部工作簿路径缺少驱动器或服务器: {target:?}"))?;
+            if root == '@' {
+                let remainder: String = chars.collect();
+                let (server, rest) = remainder.split_once('\x03')
+                    .ok_or_else(|| format!("BIFF UNC 外部工作簿路径缺少共享目录: {target:?}"))?;
+                if server.is_empty() || rest.is_empty() {
+                    return Err(format!("BIFF UNC 外部工作簿路径无效: {target:?}"));
+                }
+                path.push_str("file://");
+                path.push_str(server);
+                path.push('/');
+                path.push_str(&rest.replace('\x03', "/"));
+            } else if root.is_ascii_alphabetic() {
+                path.push_str("file:///");
+                path.push(root);
+                path.push_str(":/");
+                let remainder: String = chars.collect();
+                path.push_str(&remainder.replace('\x03', "/"));
+            } else {
+                return Err(format!("BIFF 外部工作簿驱动器标记无效: {target:?}"));
+            }
+        }
+        _ => return Err(format!("暂不支持该 BIFF 外部工作簿路径类型（标记 U+{:04X}）: {target:?}", marker as u32)),
+    }
+    let mut uri = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':' | b'@'
+                | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=')
+        {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Ok(uri)
+}
+
+/// 忽略 BIFF/OOXML 容器级索引和原始部件字节，比较外部链接的语义信息。
+fn external_workbook_link_snapshot(
+    links: &[ExternalWorkbookLink],
+) -> Vec<(Option<String>, Vec<String>, Vec<(String, String)>)> {
+    links.iter().map(|link| {
+        let target = link.target.as_deref().map(|value| {
+            if value.starts_with('\x01') {
+                biff_external_target_uri(value).unwrap_or_else(|_| value.to_string())
+            } else {
+                value.to_string()
+            }
+        });
+        let mut names: Vec<_> = link.defined_names.iter()
+            .map(|name| (name.name.clone(), name.formula.clone()))
+            .collect();
+        names.sort();
+        (target, link.sheet_names.clone(), names)
+    }).collect()
+}
+
 fn parse_biff_supbook(payload: &[u8], supbook_index: u16) -> Option<ExternalWorkbookLink> {
     if payload.len() < 5 { return None; }
     let sheet_count = biff_u16(payload, 0)? as usize;
@@ -547,14 +615,33 @@ fn parse_biff_supbook(payload: &[u8], supbook_index: u16) -> Option<ExternalWork
         sheet_names.push(name);
         offset = next;
     }
+    let (ooxml_part_path, ooxml_xml, ooxml_rels_xml) =
+        if let Ok(uri) = biff_external_target_uri(&target) {
+            let part = format!("xl/externalLinks/externalLink{}.xml", supbook_index + 1);
+            let mut sheet_nodes = String::new();
+            for sheet_name in &sheet_names {
+                let escaped = quick_xml::escape::escape(sheet_name).to_string();
+                sheet_nodes.push_str(&format!(r#"<sheetName val="{escaped}"/>"#));
+            }
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalBook r:id="rId1"><sheetNames>{sheet_nodes}</sheetNames></externalBook></externalLink>"#
+            ).into_bytes();
+            let escaped_uri = quick_xml::escape::escape(&uri).to_string();
+            let rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath" Target="{escaped_uri}" TargetMode="External"/></Relationships>"#
+            ).into_bytes();
+            (Some(part), Some(xml), Some(rels))
+        } else {
+            (None, None, None)
+        };
     Some(ExternalWorkbookLink {
         supbook_index: Some(supbook_index),
         target: Some(target),
         sheet_names,
         defined_names: Vec::new(),
-        ooxml_part_path: None,
-        ooxml_xml: None,
-        ooxml_rels_xml: None,
+        ooxml_part_path,
+        ooxml_xml,
+        ooxml_rels_xml,
     })
 }
 
@@ -914,8 +1001,8 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             unresolved_defined_name_count += 1;
         }
         defined_names.push(DefinedName {
-            name: name.clone(),
-            formula,
+            name: canonical_defined_name(name),
+            formula: normalize_defined_name_formula(&formula),
             local_sheet_id: *local_sheet_id,
             hidden: *hidden,
         });
@@ -1577,11 +1664,26 @@ fn convert_cell(cell: &Data, date1904: bool) -> CellValue {
             date_serial: None,
         },
         Data::Error(e) => CellValue {
-            text: format!("#{e:?}"),
+            text: calamine_error_text(e),
             kind: CellKind::Error,
             style_idx: 0,
             date_serial: None,
         },
+    }
+}
+
+/// 将 Calamine 的错误枚举转换为 Excel 规范错误标记，避免 Debug 名称（如 Ref）泄漏到单元格文本。
+fn calamine_error_text(error: &calamine::CellErrorType) -> String {
+    match error {
+        calamine::CellErrorType::Div0 => "#DIV/0!".to_string(),
+        calamine::CellErrorType::NA => "#N/A".to_string(),
+        calamine::CellErrorType::Name => "#NAME?".to_string(),
+        calamine::CellErrorType::Null => "#NULL!".to_string(),
+        calamine::CellErrorType::Num => "#NUM!".to_string(),
+        calamine::CellErrorType::Ref => "#REF!".to_string(),
+        calamine::CellErrorType::Value => "#VALUE!".to_string(),
+        calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
+        _ => error.to_string(),
     }
 }
 
@@ -1679,6 +1781,27 @@ fn normalize_biff_formula(formula: &str) -> (String, bool) {
     (String::from_utf8(out).unwrap_or_else(|_| formula.to_string()), unresolved)
 }
 
+/// Calamine 在读取 BIFF 内置名称时会剥离 OOXML 保留前缀；写回 XLSX 前必须恢复。
+fn canonical_defined_name(name: &str) -> String {
+    match name {
+        "Print_Area" => "_xlnm.Print_Area".to_string(),
+        "Print_Titles" => "_xlnm.Print_Titles".to_string(),
+        "_FilterDatabase" => "_xlnm._FilterDatabase".to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// BIFF 损坏/失效引用可能被解码成相邻的多个 #REF! 或带工作表前缀的错误 token。
+/// Excel 的 definedName 文本必须是合法公式；将这些纯失效引用规范为单个 #REF!。
+fn normalize_defined_name_formula(formula: &str) -> String {
+    let trimmed = formula.trim();
+    let formula = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
+    if formula == "#REF!#REF!" || formula.ends_with("!#REF!") {
+        return "#REF!".to_string();
+    }
+    formula.to_string()
+}
+
 fn extract_from_reader<R, RS>(
     wb: &mut R,
     file_name: String,
@@ -1713,8 +1836,8 @@ where
                 formula.clone()
             };
             DefinedName {
-                name: name.clone(),
-                formula,
+                name: canonical_defined_name(name),
+                formula: normalize_defined_name_formula(&formula),
                 ..DefinedName::default()
             }
         })
@@ -3369,7 +3492,7 @@ fn restore_defined_name_hidden_in_workbook_xml(
 /// SpreadsheetML 的合法内置名称，必须作为 OOXML 节点写入，而不能改名或丢弃。
 fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName]) -> Result<(), String> {
     let builtins: Vec<_> = defined_names.iter()
-        .filter(|name| name.name.starts_with("_xlnm."))
+        .filter(|name| canonical_defined_name(&name.name).starts_with("_xlnm."))
         .collect();
     if builtins.is_empty() {
         return Ok(());
@@ -3400,15 +3523,15 @@ fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName])
 
             for expected in &builtins {
                 if let Some(actual) = current.iter().find(|actual| {
-                    actual.name == expected.name
+                    canonical_defined_name(&actual.name) == canonical_defined_name(&expected.name)
                         && actual.local_sheet_id == expected.local_sheet_id
                 }) {
-                    let expected_formula = expected.formula.strip_prefix('=').unwrap_or(&expected.formula);
-                    let actual_formula = actual.formula.strip_prefix('=').unwrap_or(&actual.formula);
+                    let expected_formula = normalize_defined_name_formula(&expected.formula);
+                    let actual_formula = normalize_defined_name_formula(&actual.formula);
                     // 自动筛选名称由 rust_xlsxwriter 根据工作表 autoFilter
                     // 自动生成；其公式引号格式可能与 BIFF 原始公式不同。
                     // 名称、作用域与 hidden 仍由后续完整性校验严格核对。
-                    if expected.name != "_xlnm._FilterDatabase"
+                    if canonical_defined_name(&expected.name) != "_xlnm._FilterDatabase"
                         && expected_formula != actual_formula
                     {
                         return Err(format!(
@@ -3419,10 +3542,10 @@ fn restore_builtin_defined_names_xml(path: &Path, defined_names: &[DefinedName])
                     continue;
                 }
 
-                let name = quick_xml::escape::escape(&expected.name);
-                let formula = quick_xml::escape::escape(
-                    expected.formula.strip_prefix('=').unwrap_or(&expected.formula)
-                );
+                let canonical_name = canonical_defined_name(&expected.name);
+                let name = quick_xml::escape::escape(&canonical_name);
+                let normalized_formula = normalize_defined_name_formula(&expected.formula);
+                let formula = quick_xml::escape::escape(&normalized_formula);
                 let mut attrs = format!("name=\"{name}\"");
                 if let Some(sheet_id) = expected.local_sheet_id {
                     attrs.push_str(&format!(" localSheetId=\"{sheet_id}\""));
@@ -3539,6 +3662,68 @@ fn unsupported_part_label(part: &str) -> String {
         return format!("扩展部件（{part}）");
     };
     label.to_string()
+}
+
+/// Calamine 可能把 OOXML 中以数值类型存储、但带有自定义显示格式的单元格返回为文本。
+/// OOXML 的 c/@t 缺省或为 "n" 时，单元格底层值就是数值；应以原始 <v> 为准恢复类型，
+/// 不应依赖解析后的样式表判断（样式映射可能因第三方格式或自定义格式而不完整）。
+fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
+    let mut reader = XmlReader::from_str(xml);
+    let mut current: Option<(usize, usize, bool)> = None;
+    let mut in_value = false;
+    let mut raw_value = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) if element.name().as_ref() == "c" => {
+                let mut coordinate = None;
+                let mut numeric_storage = true;
+                for attribute in element.attributes().flatten() {
+                    let Ok(value) = std::str::from_utf8(attribute.value.as_bytes()) else {
+                        continue;
+                    };
+                    match attribute.key.as_ref() {
+                        "r" => coordinate = parse_excel_coord(value),
+                        "t" => numeric_storage = value.is_empty() || value == "n",
+                        _ => {}
+                    }
+                }
+                current = coordinate.map(|(row, col)| (row, col, numeric_storage));
+                raw_value.clear();
+                in_value = false;
+            }
+            Ok(Event::Start(element)) if element.name().as_ref() == "v" => {
+                in_value = current.is_some();
+            }
+            Ok(Event::Text(element)) if in_value => {
+                raw_value.push_str(element.as_ref());
+            }
+            Ok(Event::End(element)) if element.name().as_ref() == "v" => {
+                in_value = false;
+            }
+            Ok(Event::End(element)) if element.name().as_ref() == "c" => {
+                if let Some((row, col, numeric_storage)) = current.take() {
+                    if numeric_storage && !sheet.formulas.contains_key(&(row, col)) {
+                        if let Ok(value) = raw_value.parse::<f64>() {
+                            if value.is_finite() {
+                                if let Some(cell) = sheet.rows.get_mut(row).and_then(|cells| cells.get_mut(col)) {
+                                    if cell.kind == CellKind::Text {
+                                        cell.text = format_plain_number(value);
+                                        cell.kind = CellKind::Number;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                raw_value.clear();
+                in_value = false;
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
 }
 
 fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
@@ -3732,6 +3917,7 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
             workbook.risk_info.metadata_scan_incomplete = true;
             continue;
         };
+        restore_zero_padded_numeric_cells(sheet, &sheet_xml);
         // 保留完整 autoFilter 子树，避免只读取范围而丢失具体筛选条件和排序状态。
         match xml_element_range(&sheet_xml, b"autoFilter") {
             Ok(Some((start, end))) => sheet.auto_filter_xml = Some(sheet_xml[start..end].to_string()),
@@ -3899,14 +4085,13 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                         if style_id != 0 && (style_id as usize) < sheet.styles.len() {
                             if let Some((r, c)) = coord {
                                 let st = &sheet.styles[style_id as usize];
-                                let has_visible_box = st.bg_color.is_some()
-                                    || st.border_left.style != BorderStyle::None
-                                    || st.border_right.style != BorderStyle::None
-                                    || st.border_top.style != BorderStyle::None
-                                    || st.border_bottom.style != BorderStyle::None;
+                                // Explicit styled blank cells may carry font, alignment, or
+                                // number-format semantics even without a fill or border. Restore
+                                // every bounded OOXML cell record so trailing formatted rows survive
+                                // Calamine's used-range truncation.
                                 if r < sheet.rows.len() && c < sheet.rows[r].len() {
                                     sheet.rows[r][c].style_idx = style_id;
-                                } else if has_visible_box && r < 20_000 && c < 500 {
+                                } else if r < 20_000 && c < 500 {
                                     if sheet.rows.len() <= r {
                                         sheet.rows.resize_with(r + 1, Vec::new);
                                     }
@@ -4142,13 +4327,33 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn saved_cell_matches(expected: &CellValue, actual: Option<&Data>) -> bool {
+fn saved_cell_matches(
+    expected: &CellValue,
+    actual: Option<&Data>,
+    expected_error: Option<&str>,
+) -> bool {
     let Some(actual) = actual else {
-        return expected.text.is_empty() && expected.kind == CellKind::Empty;
+        return expected_error.is_none()
+            && expected.text.is_empty()
+            && expected.kind == CellKind::Empty;
     };
+
+    if let Some(expected_error) = expected_error {
+        return matches!(actual, Data::Error(error) if {
+            calamine_error_text(error) == expected_error
+        });
+    }
+
     match expected.kind {
         CellKind::Empty => matches!(actual, Data::Empty) || matches!(actual, Data::String(value) if value.is_empty()),
-        CellKind::Text | CellKind::Error => matches!(actual, Data::String(value) if value == &expected.text),
+        CellKind::Text => matches!(actual, Data::String(value) if value == &expected.text),
+        CellKind::Error => match actual {
+            Data::Error(error) => {
+                calamine_error_text(error) == expected.text
+            }
+            Data::String(value) => value == &expected.text,
+            _ => false,
+        },
         CellKind::Bool => matches!(actual, Data::Bool(value) if *value == expected.text.eq_ignore_ascii_case("true")),
         CellKind::Number => {
             let Some(want) = expected.text.trim().parse::<f64>().ok() else { return false; };
@@ -4624,13 +4829,21 @@ fn verify_saved_xlsx(
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
-                if cell.text.is_empty()
-                    || cell.kind == CellKind::Error
-                    || orig_sheet.formulas.contains_key(&(r, c))
+                let expected_error = orig_sheet
+                    .formulas
+                    .get(&(r, c))
+                    .filter(|formula| is_error_literal_formula(formula))
+                    .map(|formula| formula.trim().trim_start_matches('='));
+                if (cell.text.is_empty() && expected_error.is_none())
+                    || (orig_sheet.formulas.contains_key(&(r, c)) && expected_error.is_none())
                 {
                     continue;
                 }
-                if !saved_cell_matches(cell, range.get_value((r as u32, c as u32))) {
+                if !saved_cell_matches(
+                    cell,
+                    range.get_value((r as u32, c as u32)),
+                    expected_error,
+                ) {
                     return Err(format!(
                         "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的值或类型发生变化",
                         col_to_excel_name(c),
@@ -4763,6 +4976,12 @@ fn verify_saved_xlsx(
 /// 该操作只复制经过加载阶段验证的 externalLink XML 和其关系文件，
 /// 并在新工作簿中重建 externalReferences、workbook relationship 与 Content Type 声明。
 fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) -> Result<(), String> {
+    if let Some(link) = links.iter().find(|link| link.supbook_index.is_some() && link.ooxml_part_path.is_none()) {
+        return Err(format!(
+            "无法安全导出 BIFF 外部工作簿链接：SUPBOOK {} 的路径编码尚不支持，已阻止静默丢失链接",
+            link.supbook_index.unwrap_or_default()
+        ));
+    }
     let links: Vec<_> = links.iter().filter(|link| link.ooxml_part_path.is_some()).collect();
     if links.is_empty() {
         return Ok(());
@@ -4898,7 +5117,8 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
 /// 在 XLSX 写出后直接恢复 SpreadsheetML 的精确 ht 值，避免静默改变源行高。
 fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<String, String> {
     let bytes = xml.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 12);
+    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 48);
+    let mut remaining = heights.clone();
     let mut cursor = 0usize;
 
     while cursor < bytes.len() {
@@ -4940,6 +5160,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
         let mut position = 4usize;
         let mut row_number = None;
         let mut height_value = None;
+        let mut custom_height_value = None;
         while position < tag.len() - 1 {
             while position < tag.len() - 1
                 && (tag[position].is_ascii_whitespace() || tag[position] == b'/')
@@ -4988,6 +5209,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
                         .and_then(|value| value.parse::<usize>().ok());
                 }
                 b"ht" => height_value = Some((value_start, position)),
+                b"customHeight" => custom_height_value = Some((value_start, position)),
                 _ => {}
             }
             position += 1;
@@ -4995,17 +5217,35 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
 
         if let Some((row_index, exact_height)) = row_number
             .filter(|row| *row > 0)
-            .and_then(|row| heights.get(&(row - 1)).map(|height| (row, *height)))
+            .and_then(|row| heights.get(&(row - 1)).map(|height| (row - 1, *height)))
         {
-            let _ = row_index;
+            remaining.remove(&row_index);
             let exact_value = format!("{exact_height:.4}");
+            // 先从右向左替换属性值，避免前面的长度变化使后续字节偏移失效。
+            let mut replacements = Vec::with_capacity(2);
             if let Some((value_start, value_end)) = height_value {
-                tag.splice(value_start..value_end, exact_value.bytes());
-            } else {
+                replacements.push((value_start, value_end, exact_value.clone()));
+            }
+            if let Some((value_start, value_end)) = custom_height_value {
+                replacements.push((value_start, value_end, "1".to_string()));
+            }
+            replacements.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+            for (value_start, value_end, value) in replacements {
+                tag.splice(value_start..value_end, value.bytes());
+            }
+
+            // 即使写入库将 15pt 左右的行高视为默认值，也必须显式保留 BIFF ROW 记录。
+            let mut missing_attributes = String::new();
+            if height_value.is_none() {
+                missing_attributes.push_str(&format!(" ht=\"{exact_value}\""));
+            }
+            if custom_height_value.is_none() {
+                missing_attributes.push_str(" customHeight=\"1\"");
+            }
+            if !missing_attributes.is_empty() {
                 let insert_at = tag.len() - 1
                     - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
-                let attribute = format!(" ht=\"{exact_value}\"");
-                tag.splice(insert_at..insert_at, attribute.bytes());
+                tag.splice(insert_at..insert_at, missing_attributes.bytes());
             }
         }
 
@@ -5013,7 +5253,418 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
         cursor = end + 1;
     }
 
-    String::from_utf8(output).map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))
+    let mut patched = String::from_utf8(output)
+        .map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))?;
+    if remaining.is_empty() {
+        return Ok(patched);
+    }
+
+    // 写入库可能省略与默认 15pt 相同的空白行，也可能省略末尾没有单元格的行。
+    // 这些行仍可能来自 BIFF ROW 记录，必须显式插入 OOXML row 节点，才能保留源元数据。
+    let sheet_data_start = patched
+        .find("<sheetData")
+        .ok_or_else(|| "修复行高失败：工作表 XML 缺少 sheetData".to_string())?;
+    let sheet_data_open_end = patched[sheet_data_start..]
+        .find('>')
+        .map(|offset| sheet_data_start + offset + 1)
+        .ok_or_else(|| "修复行高失败：sheetData 起始标签未闭合".to_string())?;
+    let sheet_data_end = patched[sheet_data_open_end..]
+        .find("</sheetData>")
+        .map(|offset| sheet_data_open_end + offset)
+        .ok_or_else(|| "修复行高失败：sheetData 缺少结束标签".to_string())?;
+
+    let mut missing: Vec<_> = remaining.into_iter().collect();
+    missing.sort_unstable_by_key(|(row, _)| *row);
+    let mut insertions: Vec<(usize, usize, String)> = Vec::with_capacity(missing.len());
+
+    for (row_index, points) in missing {
+        let row_number = row_index + 1;
+        let mut search = sheet_data_open_end;
+        let mut insertion_at = sheet_data_end;
+
+        while search < sheet_data_end {
+            let Some(relative) = patched[search..sheet_data_end].find("<row") else {
+                break;
+            };
+            let row_start = search + relative;
+            let name_end = row_start + 4;
+            if patched.as_bytes().get(name_end).is_some_and(|byte| {
+                !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+            }) {
+                search = name_end;
+                continue;
+            }
+            let Some(tag_end_relative) = patched[row_start..sheet_data_end].find('>') else {
+                return Err("修复行高失败：工作表 XML 中存在未闭合的 row 标签".to_string());
+            };
+            let tag_end = row_start + tag_end_relative;
+            let tag = &patched[row_start..=tag_end];
+            let mut reader = XmlReader::from_str(tag);
+            let existing_row = match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                    element.attributes().flatten().find_map(|attribute| {
+                        if attribute.key.as_ref() == "r" {
+                            std::str::from_utf8(attribute.value.as_bytes())
+                                .ok()
+                                .and_then(|value| value.parse::<usize>().ok())
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if existing_row.is_some_and(|existing| existing > row_number) {
+                insertion_at = row_start;
+                break;
+            }
+            search = tag_end + 1;
+        }
+
+        insertions.push((
+            insertion_at,
+            row_number,
+            format!("<row r=\"{row_number}\" ht=\"{points:.4}\" customHeight=\"1\"/>"),
+        ));
+    }
+
+    insertions.sort_unstable_by_key(|(position, row, _)| (*position, *row));
+    let mut result = String::with_capacity(patched.len() + insertions.iter().map(|(_, _, tag)| tag.len()).sum::<usize>());
+    let mut copied_until = 0usize;
+    let mut index = 0usize;
+    while index < insertions.len() {
+        let position = insertions[index].0;
+        result.push_str(&patched[copied_until..position]);
+        while index < insertions.len() && insertions[index].0 == position {
+            result.push_str(&insertions[index].2);
+            index += 1;
+        }
+        copied_until = position;
+    }
+    result.push_str(&patched[copied_until..]);
+    patched = result;
+    Ok(patched)
+}
+
+/// 将纯错误字面量公式写成 OOXML 错误单元格，而不是普通字符串。
+/// Excel 不接受 =#REF! 这类公式；正确表示应为 <c t="e"><v>#REF!</v></c>。
+fn patch_error_formula_cells_xml(
+    xml: &str,
+    errors: &HashMap<String, String>,
+) -> Result<String, String> {
+    let bytes = xml.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() + errors.len() * 12);
+    let mut remaining: HashSet<String> = errors.keys().cloned().collect();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let Some(relative) = xml[cursor..].find("<c") else {
+            output.extend_from_slice(&bytes[cursor..]);
+            break;
+        };
+        let start = cursor + relative;
+        let name_end = start + 2;
+        if bytes.get(name_end).is_some_and(|byte| {
+            !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+        }) {
+            output.extend_from_slice(&bytes[cursor..name_end]);
+            cursor = name_end;
+            continue;
+        }
+
+        let mut end = name_end;
+        let mut quote = None;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if let Some(active_quote) = quote {
+                if byte == active_quote {
+                    quote = None;
+                }
+            } else if byte == b'"' {
+                quote = Some(byte);
+            } else if byte == b'>' {
+                break;
+            }
+            end += 1;
+        }
+        if end >= bytes.len() {
+            return Err("修复错误单元格失败：工作表 XML 中存在未闭合的 c 标签".to_string());
+        }
+
+        let tag = std::str::from_utf8(&bytes[start..=end])
+            .map_err(|error| format!("错误单元格标签不是 UTF-8: {error}"))?;
+        let mut cell_ref = None;
+        let mut style_id = None;
+        let mut reader = XmlReader::from_str(tag);
+        match reader.read_event() {
+            Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                for attribute in element.attributes().flatten() {
+                    let value = attribute.value.as_ref().to_string();
+                    match attribute.key.as_ref() {
+                        "r" => cell_ref = Some(value),
+                        "s" => style_id = Some(value),
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Err("修复错误单元格失败：无法解析 c 标签属性".to_string()),
+        }
+
+        if let Some(reference) = cell_ref.as_ref().filter(|reference| errors.contains_key(*reference)) {
+            if tag.ends_with("/>") {
+                return Err(format!("错误单元格 [{reference}] 被写成空标签，无法恢复错误值"));
+            }
+            let closing_start = xml[end + 1..]
+                .find("</c>")
+                .map(|offset| end + 1 + offset)
+                .ok_or_else(|| format!("错误单元格 [{reference}] 缺少结束标签"))?;
+            let closing_end = closing_start + "</c>".len();
+            let error_value = errors.get(reference).expect("checked above");
+            if !matches!(
+                error_value.as_str(),
+                "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A" | "#GETTING_DATA"
+            ) {
+                return Err(format!("错误单元格 [{reference}] 使用了不支持的 Excel 错误值 [{error_value}]"));
+            }
+
+            output.extend_from_slice(&bytes[cursor..start]);
+            let style_attr = style_id
+                .as_ref()
+                .map(|style| format!(" s=\"{style}\""))
+                .unwrap_or_default();
+            let replacement = format!(
+                "<c r=\"{reference}\"{style_attr} t=\"e\"><v>{error_value}</v></c>"
+            );
+            output.extend_from_slice(replacement.as_bytes());
+            remaining.remove(reference);
+            cursor = closing_end;
+        } else {
+            output.extend_from_slice(&bytes[cursor..=end]);
+            cursor = end + 1;
+        }
+    }
+
+    if !remaining.is_empty() {
+        let mut missing: Vec<_> = remaining.into_iter().collect();
+        missing.sort();
+        return Err(format!(
+            "错误单元格恢复失败：以下错误公式单元格未出现在工作表 XML 中：{}",
+            missing.join("、")
+        ));
+    }
+
+    String::from_utf8(output).map_err(|error| format!("修复错误单元格后的 XML 编码无效: {error}"))
+}
+
+/// 将纯错误字面量公式写回为 Excel 原生错误单元格，避免被保存成普通文本。
+/// 为公式的文本型缓存结果补齐 OOXML t="str"。Formula::set_result() 在部分
+/// 写入路径下会省略该属性，导致 Calamine/Excel 将以数字字符开头的文本结果误读为数值。
+fn patch_formula_string_result_cells_xml(
+    xml: &str,
+    coordinates: &HashSet<String>,
+) -> Result<String, String> {
+    let mut output = xml.to_string();
+    let mut missing = Vec::new();
+    let mut ordered: Vec<_> = coordinates.iter().collect();
+    ordered.sort();
+    for coordinate in ordered {
+        let attribute = format!("r=\"{coordinate}\"");
+        let Some(attribute_pos) = output.find(&attribute) else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let Some(cell_start) = output[..attribute_pos].rfind("<c") else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let Some(relative_end) = output[attribute_pos..].find('>') else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let opening_end = attribute_pos + relative_end;
+        let Some(cell_end_rel) = output[opening_end..].find("</c>") else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let cell_end = opening_end + cell_end_rel + 4;
+        if !output[cell_start..cell_end].contains("<f") {
+            return Err(format!("公式文本缓存类型恢复失败：单元格 [{coordinate}] 不含公式节点"));
+        }
+        let opening = &output[cell_start..=opening_end];
+        if opening.contains(" t=") {
+            if !opening.contains("t=\"str\"") {
+                return Err(format!("公式文本缓存类型冲突：单元格 [{coordinate}] 已有非 str 类型属性"));
+            }
+            continue;
+        }
+        output.insert_str(opening_end, " t=\"str\"");
+    }
+    if !missing.is_empty() {
+        return Err(format!("公式文本缓存类型恢复失败：找不到单元格 {}", missing.join("、")));
+    }
+    Ok(output)
+}
+
+/// 将模型中标记为文本的公式缓存结果明确写为 OOXML 字符串类型。
+fn restore_formula_string_result_types_xml(
+    path: &Path,
+    workbook: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut coordinates_by_path: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开公式结果类型恢复 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取公式结果类型恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else { continue; };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("公式结果类型恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            for (&(row, col), formula) in &sheet.formulas {
+                if is_error_literal_formula(formula) { continue; }
+                if sheet.rows.get(row).and_then(|cells| cells.get(col)).is_some_and(|cell| cell.kind == CellKind::Text && !cell.text.is_empty()) {
+                    if row >= 1_048_576 || col >= 16_384 {
+                        return Err(format!("工作表 [{}] 的文本公式坐标超出 XLSX 行列上限", sheet.name));
+                    }
+                    coordinates_by_path.entry(sheet_path.clone()).or_default()
+                        .insert(format!("{}{}", col_to_excel_name(col), row + 1));
+                }
+            }
+        }
+    }
+    coordinates_by_path.retain(|_, coordinates| !coordinates.is_empty());
+    if coordinates_by_path.is_empty() { return Ok(()); }
+
+    let source = File::open(path).map_err(|error| format!("重新打开公式结果类型恢复 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取公式结果类型恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("formula-result-types.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建公式结果类型恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name().map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+        if !is_dir {
+            if let Some(coordinates) = coordinates_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_formula_string_result_cells_xml(&xml, coordinates)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data).map_err(|error| format!("写入 XLSX 部件内容失败: {error}"))?;
+        }
+    }
+    if patched_paths.len() != coordinates_by_path.len() {
+        return Err("公式结果类型恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成公式结果类型恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
+fn restore_error_formula_values_xml(
+    path: &Path,
+    workbook: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut errors_by_path: HashMap<String, HashMap<String, String>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开错误单元格恢复 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取错误单元格恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else {
+                continue;
+            };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("错误单元格恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            let errors = errors_by_path.entry(sheet_path.clone()).or_default();
+            for (&(row, col), formula) in &sheet.formulas {
+                if !is_error_literal_formula(formula) {
+                    continue;
+                }
+                if row >= 1_048_576 || col >= 16_384 {
+                    return Err(format!("工作表 [{}] 的错误公式坐标超出 XLSX 行列上限", sheet.name));
+                }
+                let coordinate = format!("{}{}", col_to_excel_name(col), row + 1);
+                let value = formula.trim().trim_start_matches('=').to_string();
+                if errors.insert(coordinate.clone(), value).is_some() {
+                    return Err(format!("工作表 [{}] 存在重复错误公式坐标 [{coordinate}]", sheet.name));
+                }
+            }
+        }
+    }
+    errors_by_path.retain(|_, errors| !errors.is_empty());
+    if errors_by_path.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path).map_err(|error| format!("重新打开错误单元格恢复 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取错误单元格恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("error-cells.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建错误单元格恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name()
+            .map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?
+            .to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)
+            .map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+
+        if !is_dir {
+            if let Some(errors) = errors_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_error_formula_cells_xml(&xml, errors)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data)
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+        }
+    }
+
+    if patched_paths.len() != errors_by_path.len() {
+        return Err("错误单元格恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成错误单元格恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
 }
 
 /// 将源布局中的精确行高写回各工作表 XML，绕过写入库的整数像素量化。
@@ -5215,6 +5866,17 @@ pub fn save_workbook_xlsx_safe(
                     .or_else(|| compiled_formats.first())
                     .unwrap_or(&fallback_format);
 
+                if let Some(error_formula) = sheet
+                    .formulas
+                    .get(&(r, c))
+                    .filter(|formula| is_error_literal_formula(formula))
+                {
+                    let error_value = error_formula.trim().trim_start_matches('=');
+                    ws.write_with_format(r as u32, c as u16, error_value, fmt)
+                        .map_err(|e| format!("写入 Excel 错误值失败: {e}"))?;
+                    continue;
+                }
+
                 if let Some(formula_str) = sheet
                     .formulas
                     .get(&(r, c))
@@ -5281,6 +5943,18 @@ pub fn save_workbook_xlsx_safe(
 
         for (&(r, c), formula_str) in &sheet.formulas {
             if is_error_literal_formula(formula_str) {
+                // 公式坐标可能超出 Calamine 返回的 used range；即使 rows 中没有该单元格，
+                // 也必须创建 XML 错误单元格，后续才能恢复为 t="e"。
+                let in_rows = sheet.rows.get(r).and_then(|row| row.get(c)).is_some();
+                if !in_rows {
+                    if r >= 1_048_576 || c >= 16_384 {
+                        return Err(format!("工作表 [{}] 的错误公式坐标超出 XLSX 行列上限", sheet.name));
+                    }
+                    let fmt = compiled_formats.first().unwrap_or(&fallback_format);
+                    let error_value = formula_str.trim().trim_start_matches('=');
+                    ws.write_with_format(r as u32, c as u16, error_value, fmt)
+                        .map_err(|e| format!("写入范围外 Excel 错误值失败: {e}"))?;
+                }
                 continue;
             }
             if r >= 1_048_576 || c >= 16_384 {
@@ -5404,10 +6078,12 @@ pub fn save_workbook_xlsx_safe(
     for defined_name in &wb.risk_info.defined_names {
         // Excel 保留名称不能通过 rust_xlsxwriter::define_name() 写入；
         // 这些名称在工作簿保存后以 OOXML definedName 节点恢复。
-        if defined_name.name.starts_with("_xlnm.") {
+        let canonical_name = canonical_defined_name(&defined_name.name);
+        let normalized_formula = normalize_defined_name_formula(&defined_name.formula);
+        if canonical_name.starts_with("_xlnm.") {
             continue;
         }
-        if defined_name.name.trim().is_empty() || defined_name.formula.trim().is_empty() {
+        if canonical_name.trim().is_empty() || normalized_formula.trim().is_empty() {
             return Err(format!(
                 "命名区域 [{}] 缺少名称或引用公式，已取消保存以避免静默丢失",
                 defined_name.name
@@ -5420,18 +6096,18 @@ pub fn save_workbook_xlsx_safe(
                     defined_name.name, sheet_idx
                 )
             })?;
-            format!("'{}'!{}", sheet_name.replace('\'', "''"), defined_name.name)
+            format!("'{}'!{}", sheet_name.replace('\'', "''"), canonical_name)
         } else {
-            defined_name.name.clone()
+            canonical_name.clone()
         };
-        let formula = if defined_name.formula.trim_start().starts_with('=') {
-            defined_name.formula.clone()
+        let formula = if normalized_formula.starts_with('=') {
+            normalized_formula
         } else {
-            format!("={}", defined_name.formula)
+            format!("={normalized_formula}")
         };
         out_wb
             .define_name(scoped_name, &formula)
-            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", defined_name.name))?;
+            .map_err(|e| format!("写入命名区域 [{}] 失败: {e}", canonical_name))?;
     }
 
     // 1. 写入临时文件
@@ -5441,6 +6117,8 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
     restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
+    restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
+    restore_formula_string_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
@@ -5616,13 +6294,97 @@ mod tests {
     }
 
     #[test]
+    fn formula_text_cached_result_is_written_as_ooxml_string() {
+        let path = temp_test_path("formula_text_cached_result.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue {
+            text: "080202001001".to_string(),
+            kind: CellKind::Text,
+            ..CellValue::default()
+        }]];
+        sheet.col_count = 1;
+        sheet.formulas.insert((0, 0), "=A2".to_string());
+        let workbook = WorkbookData {
+            file_name: "formula_text_cached_result.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        let cell_xml = xml
+            .split("<c ")
+            .find(|part| part.starts_with("r=\"A1\""))
+            .and_then(|part| part.split("</c>").next())
+            .expect("A1 cell XML must exist");
+        assert!(
+            cell_xml.contains(" t=\"str\"")
+                && cell_xml.contains("<f>A2</f><v>080202001001</v>"),
+            "text formula result must be stored as OOXML t=\"str\": {cell_xml}"
+        );
+        let reopened = load_spreadsheet(&path).unwrap();
+        let cell = &reopened.sheets[0].rows[0][0];
+        assert_eq!(cell.kind, CellKind::Text);
+        assert_eq!(cell.text, "080202001001");
+        assert_eq!(reopened.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some("=A2"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn error_literal_formula_roundtrips_as_native_excel_error_cell() {
+        let path = temp_test_path("error_literal_formula.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue {
+            text: "#REF!".to_string(),
+            kind: CellKind::Error,
+            ..CellValue::default()
+        }]];
+        sheet.col_count = 1;
+        sheet.formulas.insert((0, 0), "=#REF!".to_string());
+        let workbook = WorkbookData {
+            file_name: "error_literal_formula.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect::<Vec<_>>();
+
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
+            .expect("error literal formula must be preserved as an Excel error cell");
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml")
+            .expect("worksheet XML must exist");
+        assert!(xml.contains("r=\"A1\"") && xml.contains("t=\"e\"") && xml.contains("<v>#REF!</v>"),
+            "error literal must be represented as an OOXML error cell: {xml}");
+
+        let reopened = load_spreadsheet(&path).unwrap();
+        assert_eq!(reopened.sheets[0].rows[0][0].kind, CellKind::Error);
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "#REF!");
+        assert!(!reopened.sheets[0].formulas.contains_key(&(0, 0)),
+            "an invalid formula literal must not be reintroduced as a formula");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn preserves_row_height_metadata_beyond_used_cell_range() {
         let path = temp_test_path("tail_row_height.xlsx");
         let mut sheet = SheetData::default();
         sheet.name = "Sheet1".to_string();
         sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
         sheet.col_count = 1;
-        sheet.row_heights_hint.insert(10, 48.0);
+        // 20.0px / 20.2px are close to the XLSX writer's 15pt default and
+        // were previously omitted from sheetData even though BIFF stores them explicitly.
+        sheet.row_heights_hint.insert(10, 20.0);
+        sheet.row_heights_hint.insert(12, 20.2);
         let workbook = WorkbookData {
             file_name: "tail_row_height.et".to_string(),
             source_format: SourceFormat::EtOle2,
@@ -5633,9 +6395,30 @@ mod tests {
 
         save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
         let reopened = load_spreadsheet(&path).unwrap();
-        let actual = reopened.sheets[0].row_heights_hint.get(&10).copied();
-        assert!(actual.is_some_and(|height| (height - 48.0).abs() < 0.1), "tail row height was not preserved: {actual:?}");
+        let actual_10 = reopened.sheets[0].row_heights_hint.get(&10).copied();
+        let actual_12 = reopened.sheets[0].row_heights_hint.get(&12).copied();
+        assert!(actual_10.is_some_and(|height| (height - 20.0).abs() < 0.1),
+            "15pt default-like tail row height was not preserved: {actual_10:?}");
+        assert!(actual_12.is_some_and(|height| (height - 20.2).abs() < 0.1),
+            "15.15pt default-like tail row height was not preserved: {actual_12:?}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn row_height_xml_inserts_missing_rows_in_numeric_order() {
+        let xml = "<worksheet><sheetData><row r=\"1\"/><row r=\"4\"/></sheetData></worksheet>";
+        let heights = [(1usize, 15.0f32), (2, 22.5), (3, 30.0)]
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let patched = patch_row_height_xml(xml, &heights).unwrap();
+        let row1 = patched.find("<row r=\"1\"").unwrap();
+        let row2 = patched.find("<row r=\"2\"").unwrap();
+        let row3 = patched.find("<row r=\"3\"").unwrap();
+        let row4 = patched.find("<row r=\"4\"").unwrap();
+        assert!(row1 < row2 && row2 < row3 && row3 < row4, "row order changed: {patched}");
+        assert!(patched.contains("<row r=\"2\" ht=\"15.0000\" customHeight=\"1\"/>"));
+        assert!(patched.contains("<row r=\"3\" ht=\"22.5000\" customHeight=\"1\"/>"));
+        assert!(patched.contains("<row r=\"4\" ht=\"30.0000\" customHeight=\"1\"/>"));
     }
 
     #[test]
@@ -6036,6 +6819,27 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_zero_padded_numeric_cells_keep_numeric_storage_semantics() {
+        let path = temp_test_path("zero_padded_numeric.xlsx");
+        let mut workbook = Workbook::new();
+        let format = Format::new().set_num_format("000000000000");
+        workbook.add_worksheet()
+            .write_with_format(0, 0, 80202001001.0, &format)
+            .unwrap();
+        workbook.save(&path).unwrap();
+
+        let loaded = load_spreadsheet(&path).unwrap();
+        let cell = &loaded.sheets[0].rows[0][0];
+        assert_eq!(cell.kind, CellKind::Number);
+        assert_eq!(cell.text, "80202001001");
+        assert_eq!(
+            loaded.sheets[0].style_of(cell.style_idx).num_fmt.as_deref(),
+            Some("000000000000")
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn test_float_precision_and_csv_leading_zero_identifiers() {
         let value = convert_cell(&Data::Float(0.123456789012345), false);
         assert_eq!(value.text, "0.123456789012345");
@@ -6352,6 +7156,18 @@ mod tests {
 
 
     #[test]
+    fn biff_external_workbook_path_encoding_becomes_file_uri() {
+        assert_eq!(
+            biff_external_target_uri("\x01\x01D工作文件\x031.SG5-6标\x03计量支付\x03源文件.xls").unwrap(),
+            "file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/1.SG5-6%E6%A0%87/%E8%AE%A1%E9%87%8F%E6%94%AF%E4%BB%98/%E6%BA%90%E6%96%87%E4%BB%B6.xls"
+        );
+        assert_eq!(
+            biff_external_target_uri("\x01\x01@NTS01\x03共享\x03源文件.xls").unwrap(),
+            "file://NTS01/%E5%85%B1%E4%BA%AB/%E6%BA%90%E6%96%87%E4%BB%B6.xls"
+        );
+    }
+
+    #[test]
     fn biff_supbook_parses_external_workbook_path_and_sheet_names() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&1u16.to_le_bytes()); // one external sheet
@@ -6367,6 +7183,26 @@ mod tests {
         assert_eq!(link.target.as_deref(), Some("Book.xlsx"));
         assert_eq!(link.sheet_names, vec!["Sheet1"]);
         assert!(link.defined_names.is_empty());
+
+        let encoded_target = "\x01\x01D工作文件\x03源文件.xls";
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&1u16.to_le_bytes());
+        encoded.extend_from_slice(&(encoded_target.encode_utf16().count() as u16).to_le_bytes());
+        encoded.push(1);
+        for unit in encoded_target.encode_utf16() {
+            encoded.extend_from_slice(&unit.to_le_bytes());
+        }
+        encoded.extend_from_slice(&6u16.to_le_bytes());
+        encoded.push(0);
+        encoded.extend_from_slice(b"Sheet1");
+        let encoded_link = parse_biff_supbook(&encoded, 1).unwrap();
+        assert_eq!(
+            encoded_link.ooxml_part_path.as_deref(),
+            Some("xl/externalLinks/externalLink2.xml")
+        );
+        assert!(encoded_link.ooxml_xml.as_ref().unwrap().windows(12).any(|w| w == b"<sheetNames>"));
+        assert!(String::from_utf8(encoded_link.ooxml_rels_xml.clone().unwrap())
+            .unwrap().contains("file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/%E6%BA%90%E6%96%87%E4%BB%B6.xls"));
 
         let mut internal = Vec::new();
         internal.extend_from_slice(&1u16.to_le_bytes());
@@ -7080,30 +7916,32 @@ mod biff8_style_tests {
         let mut snapshot: Vec<_> = names
             .iter()
             .map(|name| {
-                let mut formula = name.formula.trim_start_matches('=').to_string();
-                // Excel permits both S!A1 and 'S'!A1 for a simple sheet name.
-                // rust_xlsxwriter may normalize the generated filter name by
-                // removing unnecessary quotes, which does not change meaning.
-                if name.name == "_xlnm._FilterDatabase" && formula.starts_with('\'') {
-                    if let Some(separator) = formula.find("'!") {
-                        let sheet = &formula[1..separator];
-                        if !sheet.is_empty()
-                            && sheet.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        {
-                            formula = format!("{}{}", sheet, &formula[separator + 1..]);
-                        }
+                let canonical_name = canonical_defined_name(&name.name);
+                let mut formula = normalize_defined_name_formula(&name.formula);
+                // _FilterDatabase 的 localSheetId 已明确作用域，公式可带或不带工作表前缀。
+                if canonical_name == "_xlnm._FilterDatabase" {
+                    if let Some((_, range)) = formula.rsplit_once('!') {
+                        formula = range.to_string();
                     }
                 }
-                (
-                    name.name.clone(),
-                    formula,
-                    name.local_sheet_id,
-                    name.hidden,
-                )
+                (canonical_name, formula, name.local_sheet_id, name.hidden)
             })
             .collect();
         snapshot.sort();
         snapshot
+    }
+
+    #[test]
+    fn defined_name_aliases_and_broken_biff_refs_are_excel_safe() {
+        assert_eq!(canonical_defined_name("Print_Area"), "_xlnm.Print_Area");
+        assert_eq!(canonical_defined_name("Print_Titles"), "_xlnm.Print_Titles");
+        assert_eq!(canonical_defined_name("_FilterDatabase"), "_xlnm._FilterDatabase");
+        assert_eq!(normalize_defined_name_formula("#REF!#REF!"), "#REF!");
+        assert_eq!(normalize_defined_name_formula("封面!#REF!"), "#REF!");
+        assert_eq!(
+            normalize_defined_name_formula("IF(A1=\"#REF!\",#REF!,0)"),
+            "IF(A1=\"#REF!\",#REF!,0)"
+        );
     }
 
     #[test]
@@ -7193,8 +8031,17 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
                 let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
-                let mut row_heights: Vec<_> = sheet.row_heights_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
-                let mut col_widths: Vec<_> = sheet.col_widths_hint.iter().map(|(idx, value)| (*idx, *value)).collect();
+                let layout = SheetLayoutState::from_sheet(sheet);
+                let mut row_heights: Vec<_> = layout.row_heights.iter()
+                    .enumerate()
+                    // 默认 24px 行高不需要写入 XML；只比较有实际版式意义的自定义行高。
+                    .filter(|(_, value)| (**value - 24.0).abs() > 1.0)
+                    .map(|(idx, value)| (idx, *value))
+                    .collect();
+                let mut col_widths: Vec<_> = layout.col_widths.iter()
+                    .enumerate()
+                    .map(|(idx, value)| (idx, *value))
+                    .collect();
                 hidden_rows.sort_unstable();
                 hidden_cols.sort_unstable();
                 row_heights.sort_by_key(|(idx, _)| *idx);
@@ -7204,11 +8051,49 @@ mod biff8_style_tests {
                 merges.sort_unstable();
                 let filter = sheet.auto_filter_range.map(|r| (r.r0, r.c0, r.r1, r.c1));
                 let nonempty = sheet.rows.iter().flatten().filter(|cell| !cell.text.is_empty()).count();
+                // BIFF ROW records can extend the in-memory vector with trailing blank rows.
+                // Those rows are not part of the logical used range unless they carry cell
+                // content/style, formulas, merges, or explicit row metadata. Cell/style and
+                // metadata snapshots below verify those meaningful records independently.
+                let logical_row_count = sheet.rows.iter().enumerate()
+                    .filter_map(|(r, row)| row.iter().any(|cell| {
+                        !cell.text.is_empty() || cell.style_idx != 0
+                    }).then_some(r + 1))
+                    .chain(sheet.formulas.iter()
+                        .filter(|(_, formula)| !is_error_literal_formula(formula))
+                        .map(|(&(r, _), _)| r + 1))
+                    .chain(sheet.merges.iter().map(|merge| merge.r1 + 1))
+                    .chain(sheet.row_heights_hint.iter()
+                        .filter(|(_, height)| (**height - 24.0).abs() > 1.0)
+                        .map(|(r, _)| r + 1))
+                    .chain(sheet.hidden_rows_hint.iter().map(|r| r + 1))
+                    .max()
+                    .unwrap_or(0);
+                // OOXML column widths are quantized to 1/256 character units; compare
+                // their resulting display widths at pixel precision, not raw f32 values.
+                let row_heights = row_heights.into_iter()
+                    .map(|(r, height)| (r, (height * 10.0).round() as i32))
+                    .collect::<Vec<_>>();
+                let col_widths = col_widths.into_iter()
+                    .map(|(c, width)| (c, width.round() as i32))
+                    .collect::<Vec<_>>();
+                // BIFF 自动筛选只携带范围；XLSX 写入器会为同一范围生成最小 autoFilter 节点。
+                // 只有 filterColumn / sortState 才代表需要无损比较的额外筛选语义。
+                let advanced_auto_filter_xml = sheet.auto_filter_xml.as_ref()
+                    .filter(|xml| xml.contains("<filterColumn") || xml.contains("<sortState"))
+                    .cloned();
                 (
                     sheet.name.clone(),
                     sheet.hidden,
-                    (sheet.rows.len(), sheet.col_count, nonempty, sheet.formulas.len()),
-                    (merges, filter, sheet.auto_filter_xml.clone()),
+                    (
+                        logical_row_count,
+                        layout.col_widths.len(),
+                        nonempty,
+                        sheet.formulas.values()
+                            .filter(|formula| !is_error_literal_formula(formula))
+                            .count(),
+                    ),
+                    (merges, filter, advanced_auto_filter_xml),
                     (hidden_rows, hidden_cols),
                     (sheet.freeze_rows_hint, sheet.freeze_cols_hint, row_heights, col_widths),
                 )
@@ -7218,22 +8103,54 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
                     row.iter().enumerate().filter_map(move |(c, cell)| {
+                        let error_value = sheet.formulas.get(&(r, c))
+                            .filter(|formula| is_error_literal_formula(formula))
+                            .map(|formula| formula.trim().trim_start_matches('=').to_string());
                         (cell.style_idx != 0 || !cell.text.is_empty() || sheet.formulas.contains_key(&(r, c)))
-                            .then(|| (r, c, cell.text.clone(), cell.kind, cell.date_serial))
+                            .then(|| {
+                                if let Some(error_value) = error_value {
+                                    (r, c, error_value, CellKind::Error, None)
+                                } else {
+                                    (r, c, cell.text.clone(), cell.kind, cell.date_serial)
+                                }
+                            })
                     })
                 }).collect::<Vec<_>>();
                 let mut formulas: Vec<_> = sheet.formulas.iter()
+                    .filter(|(_, formula)| !is_error_literal_formula(formula))
                     .map(|((r, c), formula)| (*r, *c, formula.clone())).collect();
                 formulas.sort_by_key(|(r, c, _)| (*r, *c));
                 (sheet.name.clone(), cells, formulas)
             }).collect::<Vec<_>>()
+        };
+        // BIFF 的 0x7FFF 字体颜色表示自动颜色（模型中为 None）。
+        // rust_xlsxwriter 写出的默认 Office 主题字体可能显式解析为黑色 RGB。
+        // 在默认 Office 主题下两者视觉等效，比较前统一为自动默认色，避免把
+        // OOXML 对默认字体颜色的显式序列化误判成样式变化。
+        // Excel 的换行与缩小字体填充属于互斥的对齐行为；当两者同时存在时，
+        // XLSX 写入器按换行优先输出。与 style_is_preserved 的校验规则保持一致，
+        // 仅在换行已启用时忽略 shrinkToFit 的冗余标志，其他样式字段仍严格比较。
+        let canonicalize_style = |mut style: CellStyle| {
+            if style.font_color == Some([0, 0, 0]) {
+                style.font_color = None;
+            }
+            if style.wrap_text {
+                style.shrink_to_fit = false;
+            }
+            style
         };
         let cell_style_snapshot = |workbook: &WorkbookData| {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
                     row.iter().enumerate().filter_map(move |(c, cell)| {
                         (cell.style_idx != 0 || !cell.text.is_empty())
-                            .then(|| (r, c, sheet.style_of(cell.style_idx).clone()))
+                            .then(|| {
+                                (
+                                    r,
+                                    c,
+                                    canonicalize_style(sheet.style_of(cell.style_idx).clone()),
+                                )
+                            })
                     })
                 }).collect::<Vec<_>>();
                 (sheet.name.clone(), cells)
@@ -7271,25 +8188,166 @@ mod biff8_style_tests {
             source_names,
             "defined names changed after ET -> XLSX -> reopen"
         );
-        assert_eq!(
-            structure_snapshot(&roundtrip),
-            source_structure,
-            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip"
+        let roundtrip_structure = structure_snapshot(&roundtrip);
+        if roundtrip_structure != source_structure {
+            for (index, (source_item, roundtrip_item)) in source_structure.iter()
+                .zip(roundtrip_structure.iter()).enumerate()
+            {
+                if source_item != roundtrip_item {
+                    eprintln!(
+                        "[ET snapshot diff] sheet_index={} source={:?} roundtrip={:?}",
+                        index, source_item, roundtrip_item
+                    );
+                }
+            }
+            for (source_sheet, roundtrip_sheet) in source.sheets.iter().zip(roundtrip.sheets.iter()) {
+                let source_widths: Vec<_> = source_sheet.col_widths_hint.iter()
+                    .map(|(index, width)| (*index, *width)).collect();
+                let roundtrip_widths: Vec<_> = roundtrip_sheet.col_widths_hint.iter()
+                    .map(|(index, width)| (*index, *width)).collect();
+                let source_heights: Vec<_> = source_sheet.row_heights_hint.iter().map(|(index, height)| (*index, *height)).collect();
+                let roundtrip_heights: Vec<_> = roundtrip_sheet.row_heights_hint.iter().map(|(index, height)| (*index, *height)).collect();
+                let source_hidden: Vec<_> = source_sheet.hidden_rows_hint.iter().copied().collect();
+                let roundtrip_hidden: Vec<_> = roundtrip_sheet.hidden_rows_hint.iter().copied().collect();
+                eprintln!(
+                    "[ET roundtrip diagnostic] sheet={} source_rows={} roundtrip_rows={} source_hidden={:?} roundtrip_hidden={:?} source_heights={:?} roundtrip_heights={:?} source_widths={:?} roundtrip_widths={:?}",
+                    source_sheet.name,
+                    source_sheet.rows.len(),
+                    roundtrip_sheet.rows.len(),
+                    &source_hidden.iter().take(20).collect::<Vec<_>>(),
+                    &roundtrip_hidden.iter().take(20).collect::<Vec<_>>(),
+                    format!("len={} first20={:?}", source_heights.len(), source_heights.iter().take(20).collect::<Vec<_>>()),
+                    format!("len={} first20={:?}", roundtrip_heights.len(), roundtrip_heights.iter().take(20).collect::<Vec<_>>()),
+                    format!("len={} first8={:?}", source_widths.len(), source_widths.iter().take(8).collect::<Vec<_>>()),
+                    format!("len={} first8={:?}", roundtrip_widths.len(), roundtrip_widths.iter().take(8).collect::<Vec<_>>())
+                );
+            }
+            if let Ok(file) = File::open(&roundtrip_path) {
+                if let Ok(mut archive) = ZipArchive::new(file) {
+                    let meta = parse_workbook_xml_meta(&mut archive);
+                    let approval_path = meta.sheet_paths.get("审批表").cloned();
+                    eprintln!(
+                        "[ET roundtrip diagnostic] approval sheet path={:?}; sheet paths={:?}",
+                        approval_path,
+                        meta.sheet_paths
+                    );
+                    if let Some(path) = approval_path {
+                        if let Some(xml) = read_zip_string(&mut archive, &path) {
+                            let row_tags: Vec<_> = xml
+                                .split("<row")
+                                .skip(1)
+                                .filter_map(|part| part.split('>').next())
+                                .filter(|tag| {
+                                    tag.contains("hidden")
+                                        || tag.contains("r=\"19\"")
+                                        || tag.contains("r=\"20\"")
+                                        || tag.contains("r=\"21\"")
+                                        || tag.contains("r=\"22\"")
+                                        || tag.contains("r=\"23\"")
+                                })
+                                .map(|tag| format!("<row{tag}>"))
+                                .collect();
+                            eprintln!(
+                                "[ET roundtrip diagnostic] approval resolved XML row tags={:?}",
+                                row_tags
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            roundtrip_structure == source_structure,
+            "sheet visibility, values, formulas, merges, filters, hidden rows/columns, freeze panes, or dimensions changed after ET roundtrip; see compact diagnostics above"
         );
-        assert_eq!(
-            cell_value_snapshot(&roundtrip),
-            source_values_and_formulas,
+        // 诊断真实 ET 工程编码在 XLSX 导出后的底层 XML 存储形态，避免仅凭 Calamine 显示值推断。
+        if let (Some(source_sheet), Some(roundtrip_sheet)) = (
+            source.sheets.iter().find(|sheet| sheet.name == "调差明细2026.9"),
+            roundtrip.sheets.iter().find(|sheet| sheet.name == "调差明细2026.9"),
+        ) {
+            for (row, col) in [(3usize, 2usize), (4, 2), (5, 2)] {
+                let source_cell = source_sheet.rows.get(row).and_then(|cells| cells.get(col));
+                eprintln!(
+                    "[ET code diagnostic] source={}{} value={:?} kind={:?} style_idx={} num_fmt={:?}; roundtrip={:?}",
+                    col_to_excel_name(col), row + 1,
+                    source_cell.map(|cell| cell.text.as_str()),
+                    source_cell.map(|cell| cell.kind),
+                    source_cell.map(|cell| cell.style_idx).unwrap_or(0),
+                    source_cell.and_then(|cell| source_sheet.styles.get(cell.style_idx as usize)).and_then(|style| style.num_fmt.as_deref()),
+                    roundtrip_sheet.rows.get(row).and_then(|cells| cells.get(col)).map(|cell| (&cell.text, cell.kind, cell.style_idx))
+                );
+            }
+        }
+        if let Ok(file) = File::open(&roundtrip_path) {
+            if let Ok(mut archive) = ZipArchive::new(file) {
+                let meta = parse_workbook_xml_meta(&mut archive);
+                if let Some(path) = meta.sheet_paths.get("调差明细2026.9") {
+                    if let Some(xml) = read_zip_string(&mut archive, path) {
+                        for coordinate in ["C4", "C5", "C6"] {
+                            if let Some(position) = xml.find(&format!("r=\"{coordinate}\"")) {
+                                let start = xml[..position].rfind("<c").unwrap_or(position);
+                                let end = xml[position..].find("</c>").map(|offset| position + offset + 4).unwrap_or(position + 160).min(xml.len());
+                                eprintln!("[ET code raw OOXML] {} {}", coordinate, &xml[start..end]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let roundtrip_values_and_formulas = cell_value_snapshot(&roundtrip);
+        if roundtrip_values_and_formulas != source_values_and_formulas {
+            for (index, (source_sheet, actual_sheet)) in source_values_and_formulas.iter()
+                .zip(roundtrip_values_and_formulas.iter()).enumerate()
+            {
+                let (source_name, source_cells, source_formulas) = source_sheet;
+                let (actual_name, actual_cells, actual_formulas) = actual_sheet;
+                let cell_diffs = source_cells.iter().zip(actual_cells.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                let formula_diffs = source_formulas.iter().zip(actual_formulas.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                if source_cells != actual_cells || source_formulas != actual_formulas {
+                    eprintln!(
+                        "[ET value diff] sheet_index={} source_sheet={:?} actual_sheet={:?} source_cells={} actual_cells={} source_formulas={} actual_formulas={} cell_diffs={:?} formula_diffs={:?} source_cell_tail={:?} actual_cell_tail={:?}",
+                        index, source_name, actual_name, source_cells.len(), actual_cells.len(),
+                        source_formulas.len(), actual_formulas.len(), cell_diffs, formula_diffs,
+                        source_cells.iter().rev().take(5).collect::<Vec<_>>(),
+                        actual_cells.iter().rev().take(5).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        assert!(
+            roundtrip_values_and_formulas == source_values_and_formulas,
             "individual cell values, types, date serials, or formula coordinates/text changed after ET roundtrip"
         );
-        assert_eq!(
-            cell_style_snapshot(&roundtrip),
-            source_cell_styles,
+        let roundtrip_cell_styles = cell_style_snapshot(&roundtrip);
+        if roundtrip_cell_styles != source_cell_styles {
+            for (index, (source_sheet, actual_sheet)) in source_cell_styles.iter()
+                .zip(roundtrip_cell_styles.iter()).enumerate()
+            {
+                let (source_name, source_cells) = source_sheet;
+                let (actual_name, actual_cells) = actual_sheet;
+                let style_diffs = source_cells.iter().zip(actual_cells.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                if source_cells != actual_cells {
+                    eprintln!(
+                        "[ET style diff] sheet_index={} source_sheet={:?} actual_sheet={:?} source_cells={} actual_cells={} style_diffs={:?}",
+                        index, source_name, actual_name, source_cells.len(), actual_cells.len(), style_diffs
+                    );
+                }
+            }
+        }
+        assert!(
+            roundtrip_cell_styles == source_cell_styles,
             "cell font, fill, border, number format, or alignment changed after ET roundtrip"
         );
         assert_eq!(
-            roundtrip.risk_info.external_workbook_links,
-            source_external_links,
-            "external workbook link metadata changed or was dropped after ET roundtrip"
+            external_workbook_link_snapshot(&roundtrip.risk_info.external_workbook_links),
+            external_workbook_link_snapshot(&source_external_links),
+            "external workbook link targets, sheet names, or defined names changed after ET roundtrip"
         );
         if let Some(expected_xlsx_path) = expected_xlsx_path {
             let expected = load_spreadsheet(Path::new(&expected_xlsx_path))
