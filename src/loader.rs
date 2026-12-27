@@ -7809,6 +7809,228 @@ mod biff8_style_tests {
     }
 
     #[test]
+    fn biff_formula_string_cache_records_support_compressed_utf16_and_rich_text() {
+        assert_eq!(parse_biff8_string_record(&[3, 0, 0, b'a', b'b', b'c']).as_deref(), Some("abc"));
+        assert_eq!(
+            parse_biff8_string_record(&[2, 0, 1, b'\x2D', 0x4E, b'\x87', 0x65]).as_deref(),
+            Some("中文")
+        );
+        assert_eq!(
+            parse_biff8_string_record(&[2, 0, 0x08, 1, 0, b'x', b'y']).as_deref(),
+            Some("xy")
+        );
+        assert_eq!(
+            parse_biff8_string_record(&[1, 0, 0x04, 4, 0, 0, 0, b'z']).as_deref(),
+            Some("z")
+        );
+    }
+
+    #[test]
+    fn biff_formula_cache_detects_following_string_record() {
+        let mut payload = vec![0u8; 22];
+        payload[6] = 0;
+        payload[12] = 0xFF;
+        payload[13] = 0xFF;
+        assert!(biff_formula_cache_is_string(&payload));
+        assert_eq!(biff_formula_cached_result(&payload), None);
+        payload[6] = 1;
+        assert!(!biff_formula_cache_is_string(&payload));
+    }
+
+    #[test]
+    fn biff_formula_string_cache_is_associated_with_its_formula_record() {
+        let mut stream = synthetic_biff8_stream();
+        let mut position = 0usize;
+        let mut inserted = false;
+        while position + 4 <= stream.len() {
+            let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+            let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+            let payload_start = position + 4;
+            let record_end = payload_start + record_len;
+            if record_id == 0x0006
+                && u16::from_le_bytes([stream[payload_start], stream[payload_start + 1]]) == 3
+                && u16::from_le_bytes([stream[payload_start + 2], stream[payload_start + 3]]) == 1
+            {
+                stream[payload_start + 6] = 0;
+                stream[payload_start + 12] = 0xFF;
+                stream[payload_start + 13] = 0xFF;
+                let string_payload = [4u8, 0, 0, b't', b'e', b's', b't'];
+                let mut string_record = vec![0x07, 0x02, string_payload.len() as u8, 0];
+                string_record.extend_from_slice(&string_payload);
+                stream.splice(record_end..record_end, string_record);
+                inserted = true;
+                break;
+            }
+            position = record_end;
+        }
+        assert!(inserted, "synthetic BIFF stream must contain an external FORMULA record");
+        let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+        assert_eq!(
+            parsed.cached_formula_values_by_sheet.get("S").and_then(|values| values.get(&(3, 1))),
+            Some(&BiffCachedResult::String("test".to_string()))
+        );
+    }
+
+    #[test]
+    fn biff_and_ooxml_underline_types_are_preserved() {
+        for (code, expected) in [
+            (0, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            assert_eq!(biff_underline_style(code), expected, "BIFF underline code {code}");
+        }
+        for (name, expected) in [
+            ("single", UnderlineStyle::Single),
+            ("double", UnderlineStyle::Double),
+            ("singleAccounting", UnderlineStyle::SingleAccounting),
+            ("doubleAccounting", UnderlineStyle::DoubleAccounting),
+            ("none", UnderlineStyle::None),
+        ] {
+            assert_eq!(parse_underline_style_str(name), expected, "OOXML underline {name}");
+        }
+    }
+
+    #[test]
+    fn biff8_font_records_preserve_all_underline_codes() {
+        for (code, expected) in [
+            (0u8, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            let mut stream = synthetic_biff8_stream();
+            let mut position = 0usize;
+            let mut found_font = false;
+            while position + 4 <= stream.len() {
+                let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+                let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+                if record_id == 0x0031 {
+                    stream[position + 4 + 10] = code;
+                    found_font = true;
+                    break;
+                }
+                position += 4 + record_len;
+            }
+            assert!(found_font, "synthetic BIFF stream must contain a FONT record");
+            let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+            let style_idx = parsed.xf_to_style_idx[0] as usize;
+            assert_eq!(parsed.styles[style_idx].underline_style, expected, "BIFF underline {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_font_records_preserve_all_underline_variants() {
+        let xml = r#"<styleSheet>
+            <fonts count="5">
+                <font><u/></font>
+                <font><u val="double"/></font>
+                <font><u val="singleAccounting"/></font>
+                <font><u val="doubleAccounting"/></font>
+                <font><u val="none"/></font>
+            </fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="5">
+                <xf fontId="0" fillId="0" borderId="0"/>
+                <xf fontId="1" fillId="0" borderId="0"/>
+                <xf fontId="2" fillId="0" borderId="0"/>
+                <xf fontId="3" fillId="0" borderId="0"/>
+                <xf fontId="4" fillId="0" borderId="0"/>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &default_office_theme());
+        assert_eq!(styles[0].underline_style, UnderlineStyle::Single);
+        assert_eq!(styles[1].underline_style, UnderlineStyle::Double);
+        assert_eq!(styles[2].underline_style, UnderlineStyle::SingleAccounting);
+        assert_eq!(styles[3].underline_style, UnderlineStyle::DoubleAccounting);
+        assert_eq!(styles[4].underline_style, UnderlineStyle::None);
+    }
+
+    #[test]
+    fn xlsx_underline_variants_survive_write_and_reopen() {
+        let path = biff_test_temp_path("all_underline_styles_roundtrip.xlsx");
+        let styles = [
+            UnderlineStyle::Single,
+            UnderlineStyle::Double,
+            UnderlineStyle::SingleAccounting,
+            UnderlineStyle::DoubleAccounting,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, underline_style) in styles.iter().copied().enumerate() {
+            let style = CellStyle { underline: true, underline_style, ..CellStyle::default() };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).underline_style, expected, "row {row}");
+            assert!(sheet.style_of(cell.style_idx).underline);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn biff8_border_codes_keep_all_fourteen_distinct_values() {
+        let expected = [
+            BorderStyle::None, BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed,
+            BorderStyle::Dotted, BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair,
+            BorderStyle::MediumDashed, BorderStyle::DashDot, BorderStyle::MediumDashDot,
+            BorderStyle::DashDotDot, BorderStyle::MediumDashDotDot, BorderStyle::SlantDashDot,
+        ];
+        for (code, style) in expected.into_iter().enumerate() {
+            assert_eq!(biff_border_style(code as u32), style, "BIFF border code {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_border_names_keep_all_distinct_styles() {
+        for (name, expected) in [
+            ("thin", BorderStyle::Thin), ("medium", BorderStyle::Medium),
+            ("dashed", BorderStyle::Dashed), ("dotted", BorderStyle::Dotted),
+            ("thick", BorderStyle::Thick), ("double", BorderStyle::Double),
+            ("hair", BorderStyle::Hair), ("mediumDashed", BorderStyle::MediumDashed),
+            ("dashDot", BorderStyle::DashDot), ("mediumDashDot", BorderStyle::MediumDashDot),
+            ("dashDotDot", BorderStyle::DashDotDot),
+            ("mediumDashDotDot", BorderStyle::MediumDashDotDot),
+            ("slantDashDot", BorderStyle::SlantDashDot),
+        ] {
+            assert_eq!(parse_border_style_str(name), expected, "OOXML border style {name}");
+        }
+    }
+
+    #[test]
+    fn xlsx_border_styles_survive_write_and_reopen() {
+        let path = biff_test_temp_path("all_border_styles_roundtrip.xlsx");
+        let styles = [
+            BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed, BorderStyle::Dotted,
+            BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair, BorderStyle::MediumDashed,
+            BorderStyle::DashDot, BorderStyle::MediumDashDot, BorderStyle::DashDotDot,
+            BorderStyle::MediumDashDotDot, BorderStyle::SlantDashDot,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, border) in styles.iter().copied().enumerate() {
+            let style = CellStyle { border_top: BorderEdge { style: border, color: Some([12, 34, 56]) }, ..CellStyle::default() };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).border_top.style, expected, "row {row}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn biff_defined_names_preserve_relative_and_absolute_reference_flags() {
         let sheets = [("Sheet1".to_string(), 0usize)];
         let external_sheets = [(0u16, 0u16, 0u16)];
