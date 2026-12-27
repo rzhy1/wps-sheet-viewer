@@ -826,18 +826,18 @@ pub struct FormulaDiagnostic {
 fn is_known_function_name(name: &str) -> bool {
     matches!(name,
         "IF"|"IFERROR"|"IFNA"|"IFS"|"SWITCH"|"CHOOSE"|"SUM"|"AVERAGE"|"COUNT"|"COUNTA"|"COUNTBLANK"|
-        "MIN"|"MAX"|"PRODUCT"|"SUMIF"|"SUMIFS"|"COUNTIF"|"COUNTIFS"|"AVERAGEIF"|"AVERAGEIFS"|"SUMPRODUCT"|
-        "ABS"|"SQRT"|"EXP"|"LN"|"LOG"|"LOG10"|"POWER"|"MOD"|"PI"|"INT"|"ROUND"|"ROUNDUP"|"ROUNDDOWN"|
+        "MIN"|"MAX"|"MAXIFS"|"MINIFS"|"MEDIAN"|"PRODUCT"|"SUMIF"|"SUMIFS"|"COUNTIF"|"COUNTIFS"|"AVERAGEIF"|"AVERAGEIFS"|"SUMPRODUCT"|
+        "ABS"|"SQRT"|"EXP"|"LN"|"LOG"|"LOG10"|"POWER"|"MOD"|"PI"|"INT"|"SIGN"|"ROUND"|"ROUNDUP"|"ROUNDDOWN"|
         "TRUNC"|"CEILING"|"FLOOR"|"MROUND"|"GCD"|"LCM"|"FACT"|"COMBIN"|"PERMUT"|"EVEN"|"ODD"|"SUMSQ"|
         "RAND"|"RANDBETWEEN"|"STDEV.S"|"STDEV.P"|"VAR.S"|"VAR.P"|"LARGE"|"SMALL"|"RANK.EQ"|
         "PERCENTILE.INC"|"QUARTILE.INC"|"AVERAGEA"|"SUBTOTAL"|"XLOOKUP"|"XMATCH"|"LOOKUP"|"INDEX"|"MATCH"|
         "VLOOKUP"|"HLOOKUP"|"DATE"|"DATEVALUE"|"YEAR"|"MONTH"|"DAY"|"HOUR"|"MINUTE"|"SECOND"|"TODAY"|"NOW"|
-        "DATEDIF"|"DAYS360"|"YEARFRAC"|"ISOWEEKNUM"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|
-        "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
+        "DATEDIF"|"DAYS"|"DAYS360"|"YEARFRAC"|"TIME"|"WEEKDAY"|"WEEKNUM"|"EDATE"|"EOMONTH"|"ISOWEEKNUM"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|
+        "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"REPT"|"EXACT"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
         "CLEAN"|"CONCAT"|"CONCATENATE"|"TEXT"|"TEXTJOIN"|"VALUE"|"NUMBERVALUE"|"CHAR"|"CODE"|"UNICHAR"|
         "UNICODE"|"FIXED"|"ASC"|"DBCS"|"ISERROR"|"ISERR"|"ISNA"|"ISBLANK"|"ISNUMBER"|"ISTEXT"|"ISLOGICAL"|
         "ISNONTEXT"|"ISEVEN"|"ISODD"|"ISREF"|"ISFORMULA"|"ROW"|"COLUMN"|"ROWS"|"COLUMNS"|
-        "OFFSET"|"INDIRECT"|"ADDRESS"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
+        "OFFSET"|"INDIRECT"|"ADDRESS"|"AND"|"OR"|"NOT"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
 }
 
 /// 完整重算并返回未计算公式的诊断。Unsupported 公式仍保留原缓存单元格，不会被错误文本覆盖。
@@ -6641,5 +6641,84 @@ mod static_three_dimensional_dependency_tests {
         assert!([first, middle, last].iter().all(|sheet| {
             graph.static_range_dependents.iter().any(|entry| entry.1 == *sheet)
         }));
+    }
+}
+
+
+#[cfg(test)]
+mod implemented_function_registration_tests {
+    use super::recalculate_workbook;
+    use crate::model::{SheetData, WorkbookData};
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn implemented_statistics_math_text_and_logical_functions_are_registered() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Functions".to_string();
+        for (row, (criterion, value)) in [("red", "10"), ("blue", "20"), ("red", "30")].iter().enumerate() {
+            set_value(&mut sheet, row, 0, criterion);
+            set_value(&mut sheet, row, 1, value);
+        }
+        let formulas = [
+            (0, 3, "=MEDIAN(1,3,2)", "2"),
+            (1, 3, "=SIGN(-5)", "-1"),
+            (2, 3, "=REPT(\"ab\",3)", "ababab"),
+            (3, 3, "=EXACT(\"A\",\"a\")", "FALSE"),
+            (4, 3, "=MAXIFS(B1:B3,A1:A3,\"red\")", "30"),
+            (5, 3, "=MINIFS(B1:B3,A1:A3,\"red\")", "10"),
+            (6, 3, "=AND(TRUE,1)", "TRUE"),
+            (7, 3, "=OR(FALSE,TRUE)", "TRUE"),
+            (8, 3, "=NOT(TRUE)", "FALSE"),
+        ];
+        for (row, col, formula, _) in formulas {
+            set_formula(&mut sheet, row, col, formula);
+        }
+        workbook.sheets.push(sheet);
+
+        recalculate_workbook(&mut workbook);
+        for (row, col, formula, expected) in formulas {
+            assert_eq!(
+                workbook.sheets[0].rows[row][col].text,
+                expected,
+                "{formula} must dispatch to its implemented evaluator"
+            );
+        }
+    }
+
+    #[test]
+    fn implemented_date_and_time_functions_are_registered() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Dates".to_string();
+        let formulas = [
+            (0, 0, "=HOUR(TIME(12,30,0))", "12"),
+            (1, 0, "=DAYS(DATE(2026,1,3),DATE(2026,1,1))", "2"),
+            (2, 0, "=WEEKDAY(DATE(2026,1,4))", "1"),
+            (3, 0, "=WEEKNUM(DATE(2026,1,4))", "2"),
+            (4, 0, "=DAY(EDATE(DATE(2026,1,31),1))", "28"),
+            (5, 0, "=DAY(EOMONTH(DATE(2026,1,15),1))", "28"),
+        ];
+        for (row, col, formula, _) in formulas {
+            set_formula(&mut sheet, row, col, formula);
+        }
+        workbook.sheets.push(sheet);
+
+        recalculate_workbook(&mut workbook);
+        for (row, col, formula, expected) in formulas {
+            assert_eq!(
+                workbook.sheets[0].rows[row][col].text,
+                expected,
+                "{formula} must dispatch to its implemented evaluator"
+            );
+        }
     }
 }
