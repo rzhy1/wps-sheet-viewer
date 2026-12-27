@@ -7413,7 +7413,7 @@ mod tests {
         generated.add_worksheet().write_string(0, 0, "value").unwrap();
         generated.save(&path).unwrap();
 
-        let encoded_target = "\\x01\\x01D工作文件\\x03源文件.xls";
+        let encoded_target = "\x01\x01D工作文件\x03源文件.xls";
         let mut payload = Vec::new();
         payload.extend_from_slice(&1u16.to_le_bytes());
         payload.extend_from_slice(&(encoded_target.encode_utf16().count() as u16).to_le_bytes());
