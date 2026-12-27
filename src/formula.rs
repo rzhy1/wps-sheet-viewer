@@ -5462,10 +5462,10 @@ mod formula_diagnostic_tests {
     }
 
     #[test]
-    fn known_but_unimplemented_function_is_reported_as_unsupported() {
+    fn indirect_r1c1_mode_is_reported_as_unsupported() {
         assert!(matches!(
-            diagnose("=OFFSET(A1,1,1)"),
-            FormulaError::Unsupported { feature } if feature.contains("OFFSET")
+            diagnose("=INDIRECT(\"R1C1\",FALSE)"),
+            FormulaError::Unsupported { feature } if feature.contains("R1C1")
         ));
     }
 
