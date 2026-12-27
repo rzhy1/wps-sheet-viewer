@@ -3051,7 +3051,7 @@ pub fn recalculate_workbook_with_graph(
             let tokenized = match graph.token_cache.get(expr) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let tokenized = tokenize(expr);
+                    let tokenized = tokenize(expr).map(Arc::new);
                     graph.token_cache.insert(expr.to_string(), tokenized.clone());
                     tokenized
                 }
