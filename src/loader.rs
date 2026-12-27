@@ -8067,12 +8067,12 @@ mod biff8_style_tests {
                     source_sheet.name,
                     source_sheet.rows.len(),
                     roundtrip_sheet.rows.len(),
-                    source_hidden,
-                    roundtrip_hidden,
-                    source_heights,
-                    roundtrip_heights,
-                    source_widths.iter().take(8).collect::<Vec<_>>(),
-                    roundtrip_widths.iter().take(8).collect::<Vec<_>>()
+                    &source_hidden.iter().take(20).collect::<Vec<_>>(),
+                    &roundtrip_hidden.iter().take(20).collect::<Vec<_>>(),
+                    format!("len={} first20={:?}", source_heights.len(), source_heights.iter().take(20).collect::<Vec<_>>()),
+                    format!("len={} first20={:?}", roundtrip_heights.len(), roundtrip_heights.iter().take(20).collect::<Vec<_>>()),
+                    format!("len={} first8={:?}", source_widths.len(), source_widths.iter().take(8).collect::<Vec<_>>()),
+                    format!("len={} first8={:?}", roundtrip_widths.len(), roundtrip_widths.iter().take(8).collect::<Vec<_>>())
                 );
             }
             if let Ok(file) = File::open(&roundtrip_path) {
@@ -8147,14 +8147,54 @@ mod biff8_style_tests {
                 }
             }
         }
-        assert_eq!(
-            cell_value_snapshot(&roundtrip),
-            source_values_and_formulas,
+        let roundtrip_values_and_formulas = cell_value_snapshot(&roundtrip);
+        if roundtrip_values_and_formulas != source_values_and_formulas {
+            for (index, (source_sheet, actual_sheet)) in source_values_and_formulas.iter()
+                .zip(roundtrip_values_and_formulas.iter()).enumerate()
+            {
+                let (source_name, source_cells, source_formulas) = source_sheet;
+                let (actual_name, actual_cells, actual_formulas) = actual_sheet;
+                let cell_diffs = source_cells.iter().zip(actual_cells.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                let formula_diffs = source_formulas.iter().zip(actual_formulas.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                if source_cells != actual_cells || source_formulas != actual_formulas {
+                    eprintln!(
+                        "[ET value diff] sheet_index={} source_sheet={:?} actual_sheet={:?} source_cells={} actual_cells={} source_formulas={} actual_formulas={} cell_diffs={:?} formula_diffs={:?} source_cell_tail={:?} actual_cell_tail={:?}",
+                        index, source_name, actual_name, source_cells.len(), actual_cells.len(),
+                        source_formulas.len(), actual_formulas.len(), cell_diffs, formula_diffs,
+                        source_cells.iter().rev().take(5).collect::<Vec<_>>(),
+                        actual_cells.iter().rev().take(5).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        assert!(
+            roundtrip_values_and_formulas == source_values_and_formulas,
             "individual cell values, types, date serials, or formula coordinates/text changed after ET roundtrip"
         );
-        assert_eq!(
-            cell_style_snapshot(&roundtrip),
-            source_cell_styles,
+        let roundtrip_cell_styles = cell_style_snapshot(&roundtrip);
+        if roundtrip_cell_styles != source_cell_styles {
+            for (index, (source_sheet, actual_sheet)) in source_cell_styles.iter()
+                .zip(roundtrip_cell_styles.iter()).enumerate()
+            {
+                let (source_name, source_cells) = source_sheet;
+                let (actual_name, actual_cells) = actual_sheet;
+                let style_diffs = source_cells.iter().zip(actual_cells.iter())
+                    .enumerate().filter(|(_, (left, right))| left != right)
+                    .take(20).collect::<Vec<_>>();
+                if source_cells != actual_cells {
+                    eprintln!(
+                        "[ET style diff] sheet_index={} source_sheet={:?} actual_sheet={:?} source_cells={} actual_cells={} style_diffs={:?}",
+                        index, source_name, actual_name, source_cells.len(), actual_cells.len(), style_diffs
+                    );
+                }
+            }
+        }
+        assert!(
+            roundtrip_cell_styles == source_cell_styles,
             "cell font, fill, border, number format, or alignment changed after ET roundtrip"
         );
         assert_eq!(
