@@ -5364,6 +5364,128 @@ fn patch_error_formula_cells_xml(
 }
 
 /// 将纯错误字面量公式写回为 Excel 原生错误单元格，避免被保存成普通文本。
+/// 为公式的文本型缓存结果补齐 OOXML t="str"。Formula::set_result() 在部分
+/// 写入路径下会省略该属性，导致 Calamine/Excel 将以数字字符开头的文本结果误读为数值。
+fn patch_formula_string_result_cells_xml(
+    xml: &str,
+    coordinates: &HashSet<String>,
+) -> Result<String, String> {
+    let mut output = xml.to_string();
+    let mut missing = Vec::new();
+    let mut ordered: Vec<_> = coordinates.iter().collect();
+    ordered.sort();
+    for coordinate in ordered {
+        let attribute = format!("r=\\\"{coordinate}\\\"");
+        let Some(attribute_pos) = output.find(&attribute) else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let Some(cell_start) = output[..attribute_pos].rfind("<c") else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let Some(relative_end) = output[attribute_pos..].find('>') else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let opening_end = attribute_pos + relative_end;
+        let Some(cell_end_rel) = output[opening_end..].find("</c>") else {
+            missing.push(coordinate.clone());
+            continue;
+        };
+        let cell_end = opening_end + cell_end_rel + 4;
+        if !output[cell_start..cell_end].contains("<f") {
+            return Err(format!("公式文本缓存类型恢复失败：单元格 [{coordinate}] 不含公式节点"));
+        }
+        let opening = &output[cell_start..=opening_end];
+        if opening.contains(" t=") {
+            if !opening.contains("t=\\\"str\\\"") {
+                return Err(format!("公式文本缓存类型冲突：单元格 [{coordinate}] 已有非 str 类型属性"));
+            }
+            continue;
+        }
+        output.insert_str(opening_end, " t=\\\"str\\\"");
+    }
+    if !missing.is_empty() {
+        return Err(format!("公式文本缓存类型恢复失败：找不到单元格 {}", missing.join("、")));
+    }
+    Ok(output)
+}
+
+/// 将模型中标记为文本的公式缓存结果明确写为 OOXML 字符串类型。
+fn restore_formula_string_result_types_xml(
+    path: &Path,
+    workbook: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut coordinates_by_path: HashMap<String, HashSet<String>> = HashMap::new();
+    {
+        let source = File::open(path).map_err(|error| format!("重新打开公式结果类型恢复 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取公式结果类型恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else { continue; };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("公式结果类型恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            for (&(row, col), formula) in &sheet.formulas {
+                if is_error_literal_formula(formula) { continue; }
+                if sheet.rows.get(row).and_then(|cells| cells.get(col)).is_some_and(|cell| cell.kind == CellKind::Text) {
+                    if row >= 1_048_576 || col >= 16_384 {
+                        return Err(format!("工作表 [{}] 的文本公式坐标超出 XLSX 行列上限", sheet.name));
+                    }
+                    coordinates_by_path.entry(sheet_path.clone()).or_default()
+                        .insert(format!("{}{}", col_to_excel_name(col), row + 1));
+                }
+            }
+        }
+    }
+    coordinates_by_path.retain(|_, coordinates| !coordinates.is_empty());
+    if coordinates_by_path.is_empty() { return Ok(()); }
+
+    let source = File::open(path).map_err(|error| format!("重新打开公式结果类型恢复 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取公式结果类型恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("formula-result-types.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建公式结果类型恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name().map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+        if !is_dir {
+            if let Some(coordinates) = coordinates_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_formula_string_result_cells_xml(&xml, coordinates)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data).map_err(|error| format!("写入 XLSX 部件内容失败: {error}"))?;
+        }
+    }
+    if patched_paths.len() != coordinates_by_path.len() {
+        return Err("公式结果类型恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成公式结果类型恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 fn restore_error_formula_values_xml(
     path: &Path,
     workbook: &WorkbookData,
@@ -5903,6 +6025,7 @@ pub fn save_workbook_xlsx_safe(
     // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
     restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
     restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
+    restore_formula_string_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
     restore_defined_name_hidden_xml(&tmp_path, &wb.risk_info.defined_names)?;
@@ -6075,6 +6198,39 @@ mod tests {
             assert_eq!(sheet.freeze_cols_hint, expected_cols, "{}", name);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn formula_text_cached_result_is_written_as_ooxml_string() {
+        let path = temp_test_path("formula_text_cached_result.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue {
+            text: "080202001001".to_string(),
+            kind: CellKind::Text,
+            ..CellValue::default()
+        }]];
+        sheet.col_count = 1;
+        sheet.formulas.insert((0, 0), "=A2".to_string());
+        let workbook = WorkbookData {
+            file_name: "formula_text_cached_result.et".to_string(),
+            source_format: SourceFormat::EtOle2,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(xml.contains("<c r=\\\"A1\\\" t=\\\"str\\\"") && xml.contains("<f>A2</f><v>080202001001</v>"),
+            "text formula result must be stored as OOXML t=\\\"str\\\": {xml}");
+        let reopened = load_spreadsheet(&path).unwrap();
+        let cell = &reopened.sheets[0].rows[0][0];
+        assert_eq!(cell.kind, CellKind::Text);
+        assert_eq!(cell.text, "080202001001");
+        assert_eq!(reopened.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some("=A2"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
