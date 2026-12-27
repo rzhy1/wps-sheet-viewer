@@ -1262,10 +1262,22 @@ fn load_ole2_biff_style_data(path: &Path) -> Option<BiffStyleData> {
     None
 }
 
+fn biff_external_links_are_restorable(links: &[ExternalWorkbookLink]) -> bool {
+    !links.is_empty() && links.iter().all(|link| {
+        link.target.is_some()
+            && link.ooxml_part_path.is_some()
+            && link.ooxml_xml.is_some()
+            && link.ooxml_rels_xml.is_some()
+    })
+}
+
 fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
     let Some(parsed) = load_ole2_biff_style_data(path) else {
         return false;
     };
+    // 只有外部工作簿链接部件本身可完整写回时，才保留 Calamine 已解码的外链公式；
+    // 否则即使公式文本看似有效，也不能生成缺少 externalReferences 的损坏工作簿。
+    let external_link_parts_restorable = biff_external_links_are_restorable(&parsed.external_workbook_links);
 
     // Calamine 对部分 WPS OLE2/BIFF 工作簿不返回 NAME 记录；此时从原始 BIFF NAME 中恢复名称、公式与作用域。
     if parsed.defined_name_record_count > 0 {
@@ -1384,7 +1396,9 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                 };
                 // Calamine 能解码成合法 OOXML 外部引用时，保留公式本身；
                 // BIFF 缓存值只负责当前显示，不应因为本工具不能重算外链而丢弃公式。
-                let preserved_formula = sheet.formulas.get(&(row, col))
+                let preserved_formula = external_link_parts_restorable
+                    .then(|| sheet.formulas.get(&(row, col)))
+                    .flatten()
                     .filter(|formula| can_preserve_biff_external_formula(formula))
                     .cloned();
                 let cell = &mut sheet.rows[row][col];
@@ -7285,6 +7299,24 @@ mod tests {
             biff_external_target_uri("\x01\x01@NTS01\x03共享\x03源文件.xls").unwrap(),
             "file://NTS01/%E5%85%B1%E4%BA%AB/%E6%BA%90%E6%96%87%E4%BB%B6.xls"
         );
+    }
+
+    #[test]
+    fn biff_external_formula_requires_restorable_link_parts() {
+        let complete = ExternalWorkbookLink {
+            supbook_index: Some(1),
+            target: Some("Book.xlsx".to_string()),
+            sheet_names: vec!["Sheet1".to_string()],
+            defined_names: Vec::new(),
+            ooxml_part_path: Some("xl/externalLinks/externalLink2.xml".to_string()),
+            ooxml_xml: Some(b"<externalLink/>".to_vec()),
+            ooxml_rels_xml: Some(b"<Relationships/>".to_vec()),
+        };
+        assert!(biff_external_links_are_restorable(std::slice::from_ref(&complete)));
+        let mut incomplete = complete;
+        incomplete.ooxml_rels_xml = None;
+        assert!(!biff_external_links_are_restorable(std::slice::from_ref(&incomplete)));
+        assert!(!biff_external_links_are_restorable(&[]));
     }
 
     #[test]
