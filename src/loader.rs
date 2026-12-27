@@ -4981,7 +4981,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
                 if byte == active_quote {
                     quote = None;
                 }
-            } else if byte == b'"' || byte == b'\'' {
+            } else if byte == b'"' {
                 quote = Some(byte);
             } else if byte == b'>' {
                 break;
