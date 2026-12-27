@@ -81,7 +81,8 @@ fn clean_float(f: f64) -> String {
 /// conversion: formula-to-formula coercion continues to use clean_float().
 fn format_formula_cell_number(f: f64) -> String {
     if f == 0.0 {
-        return "0".to_string();
+        // Reuse the exact round-trip formatter for signed-zero normalization.
+        return clean_float(f);
     }
 
     // Excel numeric cells retain about 15 significant decimal digits. Format
@@ -2694,12 +2695,12 @@ impl<'a> Evaluator<'a> {
                 if end<start {return Ok(FVal::Err("#NUM!"));}
                 let (Some((sy,sm,sd)),Some((ey,em,ed)))=(excel_date_parts(start),excel_date_parts(end)) else{return Ok(FVal::Err("#NUM!"));};
                 let result=match unit.as_text().to_ascii_uppercase().as_str() {
-                    "D"=>(end.floor()-start.floor()),
+                    "D"=>end.floor()-start.floor(),
                     "Y"=>{let mut n=ey-sy;if (em,ed)<(sm,sd){n-=1;}n as f64},
                     "M"=>{let mut n=(ey-sy)*12+em as i32-sm as i32;if ed<sd{n-=1;}n as f64},
                     "YM"=>{let mut n=(em as i32-sm as i32).rem_euclid(12);if ed<sd{n=(n-1).rem_euclid(12);}n as f64},
                     "MD"=>{if ed>=sd {(ed-sd) as f64} else {(days_in_month(ey,if em==1 {12}else{em-1}) as i32-sd as i32+ed as i32) as f64}},
-                    "YD"=>{let anchor=excel_serial_from_date(ey,sm as i32,sd as i32).unwrap_or(start);let anchor=if anchor>end {excel_serial_from_date(ey-1,sm as i32,sd as i32).unwrap_or(start)}else{anchor};(end.floor()-anchor.floor())},
+                    "YD"=>{let anchor=excel_serial_from_date(ey,sm as i32,sd as i32).unwrap_or(start);let anchor=if anchor>end {excel_serial_from_date(ey-1,sm as i32,sd as i32).unwrap_or(start)}else{anchor};end.floor()-anchor.floor()},
                     _=>return Ok(FVal::Err("#VALUE!"))
                 };
                 Ok(FVal::Num(result))
@@ -2708,7 +2709,7 @@ impl<'a> Evaluator<'a> {
                 if args.len()<2 || args.len()>3 {return Ok(FVal::Err("#VALUE!"));}
                 let (Some(start),Some(end))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
                 let (Ok(start),Ok(end))=(start.as_num(),end.as_num()) else{return Ok(FVal::Err("#VALUE!"));};
-                let (Some((mut sy,mut sm,mut sd)),Some((mut ey,mut em,mut ed)))=(excel_date_parts(start),excel_date_parts(end)) else{return Ok(FVal::Err("#NUM!"));};
+                let (Some((sy,sm,mut sd)),Some((ey,em,mut ed)))=(excel_date_parts(start),excel_date_parts(end)) else{return Ok(FVal::Err("#NUM!"));};
                 let basis=match args.get(2){Some(EvalArg::Val(v))=>v.as_num().unwrap_or(0.0) as i32,None=>0,Some(_)=>return Ok(FVal::Err("#VALUE!"))};
                 if name=="DAYS360" {
                     let european=basis!=0;
@@ -2733,7 +2734,7 @@ impl<'a> Evaluator<'a> {
                                 let first_end=excel_serial_from_date(sy+1,1,1).unwrap_or(end);
                                 let first_start=excel_serial_from_date(sy,1,1).unwrap_or(start);
                                 total+=(first_end.max(start).min(end)-start.max(first_start)).max(0.0)/(if sy%400==0 || (sy%4==0 && sy%100!=0){366.0}else{365.0});
-                                for year in (sy+1)..ey {total+=1.0;}
+                                total += (ey - sy - 1).max(0) as f64;
                                 let last_start=excel_serial_from_date(ey,1,1).unwrap_or(end);
                                 total+=(end-last_start.max(start)).max(0.0)/(if ey%400==0 || (ey%4==0 && ey%100!=0){366.0}else{365.0});
                                 total
@@ -3767,8 +3768,87 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+fn parse_excel_format_condition(section: &str) -> Option<(&str, f64)> {
+    let condition = section.strip_prefix('[')?.split_once(']')?.0;
+    for operator in [">=", "<=", "<>", ">", "<", "="] {
+        if let Some(value) = condition.strip_prefix(operator) {
+            return value.trim().parse::<f64>().ok().map(|number| (operator, number));
+        }
+    }
+    None
+}
+
+fn excel_format_condition_matches(number: f64, condition: (&str, f64)) -> bool {
+    match condition.0 {
+        ">=" => number >= condition.1,
+        "<=" => number <= condition.1,
+        ">" => number > condition.1,
+        "<" => number < condition.1,
+        "=" => number == condition.1,
+        "<>" => number != condition.1,
+        _ => false,
+    }
+}
+
+fn select_excel_format_section<'a>(number: f64, sections: &'a [&'a str]) -> &'a str {
+    if sections.iter().take(2).any(|section| parse_excel_format_condition(section).is_some()) {
+        for section in sections.iter().take(2) {
+            if let Some(condition) = parse_excel_format_condition(section) {
+                if excel_format_condition_matches(number, condition) {
+                    return section;
+                }
+            } else {
+                return section;
+            }
+        }
+        return sections.get(2).copied().unwrap_or_else(|| sections.last().copied().unwrap_or(""));
+    }
+    if number < 0.0 && sections.len() > 1 {
+        sections[1]
+    } else if number == 0.0 && sections.len() > 2 {
+        sections[2]
+    } else {
+        sections.first().copied().unwrap_or("")
+    }
+}
+
+/// Remove color/condition/locale directives while retaining elapsed-time tokens.
+/// Currency symbols embedded in locale directives are preserved.
+fn strip_excel_format_directives(format: &str) -> String {
+    let chars: Vec<char> = format.chars().collect();
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '[' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|ch| *ch == ']') {
+                let end = index + 1 + relative_end;
+                let directive: String = chars[index + 1..end].iter().collect();
+                let lower = directive.to_ascii_lowercase();
+                let elapsed = matches!(lower.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss");
+                if elapsed {
+                    output.push('[');
+                    output.push_str(&directive);
+                    output.push(']');
+                } else if let Some(locale) = directive.strip_prefix('$') {
+                    let symbol = locale.split('-').next().unwrap_or("");
+                    output.push_str(symbol);
+                }
+                index = end + 1;
+                continue;
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
 fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
     let (year, month, day) = excel_date_parts(serial)?;
+    let sections: Vec<&str> = format.split(';').collect();
+    let selected = select_excel_format_section(serial, &sections);
+    let normalized = strip_excel_format_directives(selected);
+    let total_seconds = (serial * 86_400.0).round() as i64;
     let seconds = (serial.rem_euclid(1.0) * 86_400.0).round() as i64;
     let seconds = seconds.rem_euclid(86_400);
     let hour = (seconds / 3_600) as u32;
@@ -3779,7 +3859,7 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
     const MONTHS_LONG: [&str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"];
     const WEEKDAYS_SHORT: [&str; 7] = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
     const WEEKDAYS_LONG: [&str; 7] = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-    let chars: Vec<char> = format.chars().collect();
+    let chars: Vec<char> = normalized.chars().collect();
     let mut output = String::new();
     let mut index = 0usize;
     let mut time_context = false;
@@ -3798,6 +3878,31 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
             index += 1;
             if index < chars.len() { output.push(chars[index]); index += 1; }
             continue;
+        }
+        if chars[index] == '[' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|ch| *ch == ']') {
+                let end = index + 1 + relative_end;
+                let token: String = chars[index + 1..end].iter().collect();
+                let lower = token.to_ascii_lowercase();
+                let count = lower.len();
+                let elapsed_value = match lower.as_str() {
+                    "h" | "hh" => Some(total_seconds / 3_600),
+                    "m" | "mm" => Some(total_seconds / 60),
+                    "s" | "ss" => Some(total_seconds),
+                    _ => None,
+                };
+                if let Some(value) = elapsed_value {
+                    recognized_date_token = true;
+                    if count >= 2 {
+                        output.push_str(&format!("{:02}", value));
+                    } else {
+                        output.push_str(&value.to_string());
+                    }
+                    time_context = true;
+                    index = end + 1;
+                    continue;
+                }
+            }
         }
         let remaining: String = chars[index..].iter().collect();
         let upper = remaining.to_ascii_uppercase();
@@ -3865,20 +3970,15 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
 }
 
 fn format_excel_number_text(number: f64, format: &str) -> String {
-    if format.contains('@') || format.eq_ignore_ascii_case("general") {
+    let sections: Vec<&str> = format.split(';').collect();
+    let selected = select_excel_format_section(number, &sections);
+    let normalized = strip_excel_format_directives(selected);
+    if normalized.eq_ignore_ascii_case("general") || normalized == "@" {
         return number.to_string();
     }
-    let sections: Vec<&str> = format.split(';').collect();
-    let selected = if number < 0.0 && sections.len() > 1 {
-        sections[1]
-    } else if number == 0.0 && sections.len() > 2 {
-        sections[2]
-    } else {
-        sections[0]
-    };
     let negative = number < 0.0 && sections.len() == 1;
-    let parenthesized = selected.starts_with('(') && selected.ends_with(')');
-    let mut body = selected.trim_matches(|ch: char| ch == '(' || ch == ')').trim().to_string();
+    let parenthesized = normalized.starts_with('(') && normalized.ends_with(')');
+    let mut body = normalized.trim_matches(|ch: char| ch == '(' || ch == ')').trim().replace('@', "");
     let mut prefix = String::new();
     while body.chars().next().is_some_and(|ch| matches!(ch, '$' | '€' | '£' | '¥' | ' ')) {
         let ch = body.remove(0);
@@ -3952,7 +4052,7 @@ fn parse_weekend_mask(value: Option<&FVal>) -> Result<[bool; 7], &'static str> {
                 5=>{mask[3]=true;mask[4]=true;},
                 6=>{mask[4]=true;mask[5]=true;},
                 7=>{mask[5]=true;mask[6]=true;},
-                11..=17=>mask[(code as usize-11)]=true,
+                11..=17=>mask[code as usize-11]=true,
                 _=>return Err("#NUM!"),
             }
         }
@@ -6720,5 +6820,58 @@ mod implemented_function_registration_tests {
                 "{formula} must dispatch to its implemented evaluator"
             );
         }
+    }
+}
+
+
+#[cfg(test)]
+mod extended_text_format_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn text_supports_elapsed_time_locale_color_and_conditional_sections() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=TEXT(1.5,\"[h]:mm\")",
+            "=TEXT(1.5,\"[mm]:ss\")",
+            "=TEXT(1234.5,\"[Red]$#,##0.00\")",
+            "=TEXT(1234.5,\"[$€-407]#,##0.00\")",
+            "=TEXT(123,\"[>=100]0.0;[<100]0.00\")",
+            "=TEXT(12,\"[>=100]0.0;[<100]0.00\")",
+            "=TEXT(-12.5,\"0.00;[Red](0.00)\")",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(1, col, (*formula).to_string());
+            sheet.formulas.insert((1, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        let row = &workbook.sheets[0].rows[1];
+        let expected = ["36:00", "2160:00", "$1,234.50", "€1,234.50", "123.0", "12.00", "(12.50)"];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "extended TEXT format result at column {col}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod formula_operator_recursion_guard_tests {
+    use super::{tokenize, FormulaError};
+
+    #[test]
+    fn unary_operator_chain_is_bounded_without_parentheses() {
+        let formula = format!("{}1", "-".repeat(129));
+        let error = tokenize(&formula).expect_err("129 unary operators must be rejected safely");
+        assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("一元运算符")));
+    }
+
+    #[test]
+    fn power_operator_chain_is_bounded_without_parentheses() {
+        let formula = format!("1{}", "^1".repeat(129));
+        let error = tokenize(&formula).expect_err("129 power operators must be rejected safely");
+        assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("幂运算")));
     }
 }
