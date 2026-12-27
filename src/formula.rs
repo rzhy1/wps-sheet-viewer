@@ -432,13 +432,16 @@ type RangeIndex = HashMap<usize, HashMap<usize, Vec<RangeDependency>>>;
 
 /// 惰性遍历范围内实际存储的单元格，不预先构造 runs/坐标数组。
 /// 对稀疏区域仅保留行列游标，避免一次性分配与命中段数量成比例的临时 Vec。
+type SparseRows<'a> = std::iter::Take<
+    std::iter::Skip<std::iter::Enumerate<std::slice::Iter<'a, Vec<CellValue>>>>,
+>;
+
 struct SparseRangeIter<'a> {
-    rows: &'a [Vec<CellValue>],
+    rows: SparseRows<'a>,
     formulas: &'a HashMap<(usize, usize), String>,
     start: (usize, usize),
     end: (usize, usize),
-    row: usize,
-    col: usize,
+    current: Option<(usize, &'a Vec<CellValue>, usize)>,
 }
 
 impl<'a> SparseRangeIter<'a> {
@@ -448,7 +451,14 @@ impl<'a> SparseRangeIter<'a> {
         start: (usize, usize),
         end: (usize, usize),
     ) -> Self {
-        Self { rows, formulas, start, end, row: start.0, col: start.1 }
+        let row_count = end.0.saturating_sub(start.0).saturating_add(1);
+        Self {
+            rows: rows.iter().enumerate().skip(start.0).take(row_count),
+            formulas,
+            start,
+            end,
+            current: None,
+        }
     }
 }
 
@@ -456,25 +466,24 @@ impl Iterator for SparseRangeIter<'_> {
     type Item = (usize, usize);
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.row <= self.end.0 {
-            if let Some(values) = self.rows.get(self.row) {
-                if !values.is_empty() {
-                    let last_col = self.end.1.min(values.len() - 1);
-                    while self.col <= last_col {
-                        let col = self.col;
-                        self.col = self.col.saturating_add(1);
-                        if values[col].kind != CellKind::Empty
-                            || self.formulas.contains_key(&(self.row, col))
-                        {
-                            return Some((self.row, col));
-                        }
+        loop {
+            if let Some((row, values, col)) = self.current {
+                let last_col = self.end.1.min(values.len().saturating_sub(1));
+                if !values.is_empty() && col <= last_col {
+                    self.current = Some((row, values, col.saturating_add(1)));
+                    if values[col].kind != CellKind::Empty
+                        || self.formulas.contains_key(&(row, col))
+                    {
+                        return Some((row, col));
                     }
+                    continue;
                 }
+                self.current = None;
             }
-            self.row = self.row.saturating_add(1);
-            self.col = self.start.1;
+
+            let (row, values) = self.rows.next()?;
+            self.current = Some((row, values, self.start.1));
         }
-        None
     }
 }
 
