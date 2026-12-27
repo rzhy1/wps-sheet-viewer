@@ -660,7 +660,17 @@ pub fn draw_spreadsheet_grid(
                 egui::pos2(ox + col_x[ec], oy + row_y[vr]),
                 egui::pos2(ox + col_x[ec + 1], oy + row_y[vr + 1]),
             );
-            let min_w = edit_rect.width().max(140.0);
+            // 编辑器必须覆盖完整单元格，而不是只使用单行输入框的默认行高。
+            // 之前仅设置宽度，Area 会按 TextEdit 的默认高度收缩，导致编辑框
+            // 只占单元格上部；这里同时约束宽高，并让文本在垂直方向居中。
+            let editor_size = egui::vec2(
+                edit_rect.width().max(140.0),
+                edit_rect.height().max(28.0),
+            );
+            let inner_size = egui::vec2(
+                (editor_size.x - 12.0).max(24.0),
+                (editor_size.y - 8.0).max(20.0),
+            );
 
             egui::Area::new(ui.scope_id().with("wps_cell_inline_editor"))
                 .order(egui::Order::Foreground)
@@ -671,9 +681,11 @@ pub fn draw_spreadsheet_grid(
                         .stroke(egui::Stroke::new(2.0, WPS_GREEN))
                         .inner_margin(egui::Margin::symmetric(4, 2))
                         .show(ui, |ui| {
-                            let te = ui.add(
+                            ui.set_min_size(inner_size);
+                            let te = ui.add_sized(
+                                inner_size,
                                 egui::TextEdit::singleline(editing_text)
-                                    .desired_width(min_w - 8.0)
+                                    .vertical_align(egui::Align::Center)
                                     .frame(egui::Frame::NONE),
                             );
                             if *editing_just_started {
