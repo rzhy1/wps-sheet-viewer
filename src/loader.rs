@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData,
+    estimate_col_width, AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -4968,7 +4968,8 @@ fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) 
 /// 在 XLSX 写出后直接恢复 SpreadsheetML 的精确 ht 值，避免静默改变源行高。
 fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<String, String> {
     let bytes = xml.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 12);
+    let mut output = Vec::with_capacity(bytes.len() + heights.len() * 48);
+    let mut remaining = heights.clone();
     let mut cursor = 0usize;
 
     while cursor < bytes.len() {
@@ -4995,7 +4996,7 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
                 if byte == active_quote {
                     quote = None;
                 }
-            } else if byte == b'"' {
+            } else if byte == b'"' || byte == b'\'' {
                 quote = Some(byte);
             } else if byte == b'>' {
                 break;
@@ -5065,16 +5066,16 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
 
         if let Some((row_index, exact_height)) = row_number
             .filter(|row| *row > 0)
-            .and_then(|row| heights.get(&(row - 1)).map(|height| (row, *height)))
+            .and_then(|row| heights.get(&(row - 1)).map(|height| (row - 1, *height)))
         {
-            let _ = row_index;
+            remaining.remove(&row_index);
             let exact_value = format!("{exact_height:.4}");
             if let Some((value_start, value_end)) = height_value {
                 tag.splice(value_start..value_end, exact_value.bytes());
             } else {
                 let insert_at = tag.len() - 1
                     - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
-                let attribute = format!(" ht=\"{exact_value}\"");
+                let attribute = format!(" ht=\"{exact_value}\" customHeight=\"1\"");
                 tag.splice(insert_at..insert_at, attribute.bytes());
             }
         }
@@ -5083,7 +5084,97 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
         cursor = end + 1;
     }
 
-    String::from_utf8(output).map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))
+    let mut patched = String::from_utf8(output)
+        .map_err(|error| format!("修复行高后的 XML 编码无效: {error}"))?;
+    if remaining.is_empty() {
+        return Ok(patched);
+    }
+
+    // 写入库可能省略与默认 15pt 相同的空白行，也可能省略末尾没有单元格的行。
+    // 这些行仍可能来自 BIFF ROW 记录，必须显式插入 OOXML row 节点，才能保留源元数据。
+    let sheet_data_start = patched
+        .find("<sheetData")
+        .ok_or_else(|| "修复行高失败：工作表 XML 缺少 sheetData".to_string())?;
+    let sheet_data_open_end = patched[sheet_data_start..]
+        .find('>')
+        .map(|offset| sheet_data_start + offset + 1)
+        .ok_or_else(|| "修复行高失败：sheetData 起始标签未闭合".to_string())?;
+    let sheet_data_end = patched[sheet_data_open_end..]
+        .find("</sheetData>")
+        .map(|offset| sheet_data_open_end + offset)
+        .ok_or_else(|| "修复行高失败：sheetData 缺少结束标签".to_string())?;
+
+    let mut missing: Vec<_> = remaining.into_iter().collect();
+    missing.sort_unstable_by_key(|(row, _)| *row);
+    let mut insertions: Vec<(usize, usize, String)> = Vec::with_capacity(missing.len());
+
+    for (row_index, points) in missing {
+        let row_number = row_index + 1;
+        let mut search = sheet_data_open_end;
+        let mut insertion_at = sheet_data_end;
+
+        while search < sheet_data_end {
+            let Some(relative) = patched[search..sheet_data_end].find("<row") else {
+                break;
+            };
+            let row_start = search + relative;
+            let name_end = row_start + 4;
+            if patched.as_bytes().get(name_end).is_some_and(|byte| {
+                !byte.is_ascii_whitespace() && *byte != b'>' && *byte != b'/'
+            }) {
+                search = name_end;
+                continue;
+            }
+            let Some(tag_end_relative) = patched[row_start..sheet_data_end].find('>') else {
+                return Err("修复行高失败：工作表 XML 中存在未闭合的 row 标签".to_string());
+            };
+            let tag_end = row_start + tag_end_relative;
+            let tag = &patched[row_start..=tag_end];
+            let mut reader = XmlReader::from_str(tag);
+            let existing_row = match reader.read_event() {
+                Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
+                    element.attributes().flatten().find_map(|attribute| {
+                        if attribute.key.as_ref() == b"r" {
+                            std::str::from_utf8(attribute.value.as_bytes())
+                                .ok()
+                                .and_then(|value| value.parse::<usize>().ok())
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if existing_row.is_some_and(|existing| existing > row_number) {
+                insertion_at = row_start;
+                break;
+            }
+            search = tag_end + 1;
+        }
+
+        insertions.push((
+            insertion_at,
+            row_number,
+            format!("<row r=\"{row_number}\" ht=\"{points:.4}\" customHeight=\"1\"/>"),
+        ));
+    }
+
+    insertions.sort_unstable_by_key(|(position, row, _)| (*position, *row));
+    let mut result = String::with_capacity(patched.len() + insertions.iter().map(|(_, _, tag)| tag.len()).sum::<usize>());
+    let mut copied_until = 0usize;
+    let mut index = 0usize;
+    while index < insertions.len() {
+        let position = insertions[index].0;
+        result.push_str(&patched[copied_until..position]);
+        while index < insertions.len() && insertions[index].0 == position {
+            result.push_str(&insertions[index].2);
+            index += 1;
+        }
+        copied_until = position;
+    }
+    result.push_str(&patched[copied_until..]);
+    patched = result;
+    Ok(patched)
 }
 
 /// 将纯错误字面量公式写成 OOXML 错误单元格，而不是普通字符串。
@@ -5976,6 +6067,23 @@ mod tests {
         let actual = reopened.sheets[0].row_heights_hint.get(&10).copied();
         assert!(actual.is_some_and(|height| (height - 48.0).abs() < 0.1), "tail row height was not preserved: {actual:?}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn row_height_xml_inserts_missing_rows_in_numeric_order() {
+        let xml = "<worksheet><sheetData><row r=\"1\"/><row r=\"4\"/></sheetData></worksheet>";
+        let heights = [(1usize, 15.0f32), (2, 22.5), (3, 30.0)]
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let patched = patch_row_height_xml(xml, &heights).unwrap();
+        let row1 = patched.find("<row r=\"1\"").unwrap();
+        let row2 = patched.find("<row r=\"2\"").unwrap();
+        let row3 = patched.find("<row r=\"3\"").unwrap();
+        let row4 = patched.find("<row r=\"4\"").unwrap();
+        assert!(row1 < row2 && row2 < row3 && row3 < row4, "row order changed: {patched}");
+        assert!(patched.contains("<row r=\"2\" ht=\"15.0000\" customHeight=\"1\"/>"));
+        assert!(patched.contains("<row r=\"3\" ht=\"22.5000\" customHeight=\"1\"/>"));
+        assert!(patched.contains("<row r=\"4\" ht=\"30.0000\" customHeight=\"1\"/>"));
     }
 
     #[test]
