@@ -39,7 +39,7 @@ impl FVal {
 
     fn as_text(&self) -> String {
         match self {
-            FVal::Num(n) => clean_float(*n),
+            FVal::Num(n) => format_formula_cell_number(*n),
             FVal::Text(s) => s.clone(),
             FVal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             FVal::Empty => String::new(),
@@ -68,13 +68,52 @@ fn number_result(value: f64) -> FVal {
 }
 fn clean_float(f: f64) -> String {
     debug_assert!(f.is_finite(), "non-finite values must be represented by FVal::Err");
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{:.0}", f)
-    } else {
-        let formatted = format!("{:.10}", f);
-        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" { "0".to_string() } else { trimmed.to_string() }
+    // Internal text coercion must preserve the exact f64 value.
+    if f == 0.0 {
+        return "0".to_string();
     }
+    f.to_string()
+}
+
+/// Preserve the formula-cell text convention while keeping the cached FVal
+/// at full f64 precision. This is a presentation boundary, not a calculation
+/// conversion: formula-to-formula coercion continues to use clean_float().
+fn format_formula_cell_number(f: f64) -> String {
+    if f == 0.0 {
+        return "0".to_string();
+    }
+
+    // Excel numeric cells retain about 15 significant decimal digits. Format
+    // at that precision (rather than truncating to 10 decimal places), then
+    // expand the exponent so the cell text remains a plain decimal string.
+    let scientific = format!("{:.14e}", f);
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific formatting always includes an exponent");
+    let exponent: i32 = exponent.parse().expect("formatted exponent is an integer");
+    let negative = mantissa.starts_with('-');
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let digits: String = unsigned.chars().filter(|&ch| ch != '.').collect();
+    let decimal_pos = 1 + exponent;
+    let mut rendered = if decimal_pos <= 0 {
+        format!("0.{}{}", "0".repeat((-decimal_pos) as usize), digits)
+    } else if decimal_pos as usize >= digits.len() {
+        format!("{}{}", digits, "0".repeat(decimal_pos as usize - digits.len()))
+    } else {
+        let split = decimal_pos as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+
+    while rendered.contains('.') && rendered.ends_with('0') {
+        rendered.pop();
+    }
+    if rendered.ends_with('.') {
+        rendered.pop();
+    }
+    if negative {
+        rendered.insert(0, '-');
+    }
+    rendered
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,15 +142,20 @@ enum Tok {
     RefError,
 }
 
-fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
+fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     const MAX_FORMULA_BYTES: usize = 64 * 1024;
     const MAX_TOKENS: usize = 10_000;
     const MAX_PAREN_DEPTH: usize = 128;
-    if expr.len() > MAX_FORMULA_BYTES { return Err(()); }
+    const MAX_OPERATOR_RECURSION_DEPTH: usize = 128;
+    if expr.len() > MAX_FORMULA_BYTES {
+        return Err(FormulaError::Unsupported { feature: "公式长度超过 64 KiB 限制".to_string() });
+    }
     let mut tokens = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
     let mut paren_depth = 0usize;
+    let mut unary_depth = 0usize;
+    let mut power_depth = 0usize;
 
     while i < chars.len() {
         let c = chars[i];
@@ -169,6 +213,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 i += 1;
             }
             '\'' => {
+                let quote_pos = i;
                 i += 1;
                 let mut name = String::new();
                 let mut closed = false;
@@ -188,7 +233,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                     }
                 }
                 if !closed {
-                    return Err(());
+                    return Err(FormulaError::Lex { pos: quote_pos, ch: '\'' });
                 }
                 tokens.push(Tok::QuotedIdent(name));
             }
@@ -218,8 +263,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 }
             }
             '"' => {
+                let quote_pos = i;
                 i += 1;
                 let mut s = String::new();
+                let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == '"' {
                         if chars.get(i + 1) == Some(&'"') {
@@ -228,10 +275,14 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                             continue;
                         }
                         i += 1;
+                        closed = true;
                         break;
                     }
                     s.push(chars[i]);
                     i += 1;
+                }
+                if !closed {
+                    return Err(FormulaError::Lex { pos: quote_pos, ch: '"' });
                 }
                 tokens.push(Tok::Str(s));
             }
@@ -250,8 +301,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                     }
                 }
                 let s: String = chars[start..i].iter().collect();
-                let n = s.parse::<f64>().map_err(|_| ())?;
-                if !n.is_finite() { return Err(()); }
+                let n = s.parse::<f64>().map_err(|_| FormulaError::Lex { pos: start, ch: chars[start] })?;
+                if !n.is_finite() {
+                    return Err(FormulaError::Lex { pos: start, ch: chars[start] });
+                }
                 tokens.push(Tok::Num(n));
             }
             _ if c == '$' || c.is_ascii_alphabetic() || c == '_' => {
@@ -267,14 +320,66 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 let s: String = chars[start..i].iter().collect();
                 tokens.push(Tok::Ident(s));
             }
-            _ => return Err(()),
+            _ => return Err(FormulaError::Lex { pos: i, ch: c }),
         }
         if let Some(last) = tokens.last() {
-            if tokens.len() > MAX_TOKENS { return Err(()); }
+            if tokens.len() > MAX_TOKENS {
+                return Err(FormulaError::Unsupported { feature: "公式 token 数超过 10,000 限制".to_string() });
+            }
+            let token_index = tokens.len() - 1;
             match last {
-                Tok::LParen => { paren_depth += 1; if paren_depth > MAX_PAREN_DEPTH { return Err(()); } }
-                Tok::RParen => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
+                Tok::LParen => {
+                    paren_depth += 1;
+                    unary_depth = 0;
+                    power_depth = 0;
+                    if paren_depth > MAX_PAREN_DEPTH {
+                        return Err(FormulaError::Unsupported { feature: "公式括号嵌套超过 128 层限制".to_string() });
+                    }
+                }
+                Tok::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
+                Tok::Comma => {
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
+                Tok::Plus | Tok::Minus => {
+                    let unary_context = token_index == 0 || matches!(
+                        tokens.get(token_index - 1),
+                        Some(Tok::LParen | Tok::Comma | Tok::Plus | Tok::Minus | Tok::Star |
+                            Tok::Slash | Tok::Caret | Tok::Amp | Tok::Eq | Tok::Ne | Tok::Lt |
+                            Tok::Le | Tok::Gt | Tok::Ge | Tok::Colon)
+                    );
+                    if unary_context {
+                        unary_depth += 1;
+                        if unary_depth > MAX_OPERATOR_RECURSION_DEPTH {
+                            return Err(FormulaError::Unsupported {
+                                feature: "连续一元运算符嵌套超过 128 层限制".to_string(),
+                            });
+                        }
+                    } else {
+                        unary_depth = 0;
+                        power_depth = 0;
+                    }
+                }
+                Tok::Caret => {
+                    power_depth += 1;
+                    unary_depth = 0;
+                    if power_depth > MAX_OPERATOR_RECURSION_DEPTH {
+                        return Err(FormulaError::Unsupported {
+                            feature: "连续幂运算嵌套超过 128 层限制".to_string(),
+                        });
+                    }
+                }
+                Tok::Num(_) | Tok::Str(_) | Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::RefError => {
+                    unary_depth = 0;
+                }
+                _ => {
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
             }
         }
     }
@@ -288,7 +393,7 @@ enum EvalArg {
 
 enum EvalOutcome {
     Value(FVal),
-    Unsupported,
+    Unsupported(FormulaError),
 }
 
 enum RefParse {
@@ -339,27 +444,23 @@ fn is_function_call(tokens: &[Tok], pos: usize) -> bool {
 fn extract_static_dependencies(
     workbook: &WorkbookData,
     formula_key: CellKey,
-    formula: &str,
+    tokens: &[Tok],
     dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &mut HashSet<RangeDependency>,
 ) {
-    let expr = formula.trim().trim_start_matches('=');
-    let Ok(tokens) = tokenize(expr) else {
-        return;
-    };
 
     let mut pos = 0usize;
     while pos < tokens.len() {
-        if is_function_call(&tokens, pos) {
+        if is_function_call(tokens, pos) {
             pos += 1;
             continue;
         }
 
-        match parse_reference_tokens(workbook, &tokens, pos, formula_key.0) {
+        match parse_reference_tokens(workbook, tokens, pos, formula_key.0) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 let end_pos = pos + consumed;
                 if tokens.get(end_pos) == Some(&Tok::Colon) {
-                    match parse_reference_tokens(workbook, &tokens, end_pos + 1, sheet_idx) {
+                    match parse_reference_tokens(workbook, tokens, end_pos + 1, sheet_idx) {
                         RefParse::Valid {
                             sheet_idx: end_sheet,
                             row: end_row,
@@ -445,21 +546,6 @@ fn is_known_function_name(name: &str) -> bool {
         "OFFSET"|"INDIRECT"|"ADDRESS"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
 }
 
-fn diagnose_unsupported_formula(formula: &str) -> FormulaError {
-    let expression=formula.trim().trim_start_matches('=');
-    if let Ok(tokens)=tokenize(expression) {
-        for pair in tokens.windows(2) {
-            if let [Tok::Ident(name),Tok::LParen]=pair {
-                let upper=name.to_ascii_uppercase();
-                if !is_known_function_name(&upper) {
-                    return FormulaError::UnknownFunction{name:upper};
-                }
-            }
-        }
-    }
-    FormulaError::Unsupported{feature:"公式语法、引用形式或函数参数尚未实现".to_string()}
-}
-
 /// 完整重算并返回未计算公式的诊断。Unsupported 公式仍保留原缓存单元格，不会被错误文本覆盖。
 pub fn recalculate_workbook_with_diagnostics(
     workbook: &mut WorkbookData,
@@ -467,14 +553,14 @@ pub fn recalculate_workbook_with_diagnostics(
 ) -> Vec<FormulaDiagnostic> {
     recalculate_workbook_with_graph(workbook,graph);
     let mut diagnostics=Vec::new();
-    for (key,result) in &graph.cache {
-        if result.is_err() {
-            if let Some(formula)=workbook.sheets.get(key.0).and_then(|sheet|sheet.formulas.get(&(key.1,key.2))) {
-                diagnostics.push(FormulaDiagnostic{
-                    sheet_idx:key.0,row:key.1,col:key.2,
-                    error:diagnose_unsupported_formula(formula),
-                });
-            }
+    for (key, result) in &graph.cache {
+        if let Err(error) = result {
+            diagnostics.push(FormulaDiagnostic {
+                sheet_idx: key.0,
+                row: key.1,
+                col: key.2,
+                error: error.clone(),
+            });
         }
     }
     diagnostics.sort_by_key(|d|(d.sheet_idx,d.row,d.col));
@@ -494,7 +580,9 @@ pub struct FormulaDependencyGraph {
     /// 动态依赖：由实际求值过程补充，兼容静态扫描未覆盖的表达式形态。
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
-    cache: HashMap<CellKey, Result<FVal, ()>>,
+    cache: HashMap<CellKey, Result<FVal, FormulaError>>,
+    /// Formula-text keyed token cache shared by static dependency scanning and evaluation.
+    token_cache: HashMap<String, Result<Vec<Tok>, FormulaError>>,
     valid: bool,
     last_recalculated_count: usize,
 }
@@ -503,7 +591,8 @@ struct Evaluator<'a> {
     workbook: &'a WorkbookData,
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
-    cache: &'a mut HashMap<CellKey, Result<FVal, ()>>,
+    cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
+    token_cache: &'a mut HashMap<String, Result<Vec<Tok>, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
     visiting: &'a mut HashSet<CellKey>,
@@ -519,7 +608,7 @@ impl<'a> Evaluator<'a> {
         parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
 
-    fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, ()> {
+    fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, FormulaError> {
         let key = (sheet_idx, r, c);
         if let Some(parent) = self.current_formula {
             if parent != key {
@@ -550,11 +639,11 @@ impl<'a> Evaluator<'a> {
                     self.cache.insert(key, Ok(v.clone()));
                     Ok(v)
                 }
-                EvalOutcome::Unsupported => {
+                EvalOutcome::Unsupported(error) => {
                     // 不可解码公式必须保留 Calamine 提供的原始缓存单元格，
-                    // 尤其是错误类型和日期序列；不能把缓存值重新格式化后覆盖原值。
-                    self.cache.insert(key, Err(()));
-                    Err(())
+                    // 同时把真实解析错误保存在缓存中供诊断 API 直接返回。
+                    self.cache.insert(key, Err(error.clone()));
+                    Err(error)
                 }
             }
         } else {
@@ -600,8 +689,17 @@ impl<'a> Evaluator<'a> {
 
     fn eval_formula_str(&mut self, formula: &str) -> EvalOutcome {
         let expr = formula.trim().trim_start_matches('=');
-        let Ok(tokens) = tokenize(expr) else {
-            return EvalOutcome::Unsupported;
+        let tokenized = match self.token_cache.get(expr) {
+            Some(cached) => cached.clone(),
+            None => {
+                let tokenized = tokenize(expr);
+                self.token_cache.insert(expr.to_string(), tokenized.clone());
+                tokenized
+            }
+        };
+        let tokens = match tokenized {
+            Ok(tokens) => tokens,
+            Err(error) => return EvalOutcome::Unsupported(error),
         };
         if tokens.is_empty() {
             return EvalOutcome::Value(FVal::Empty);
@@ -609,11 +707,15 @@ impl<'a> Evaluator<'a> {
         let mut pos = 0usize;
         match self.parse_cmp(&tokens, &mut pos) {
             Ok(v) if pos == tokens.len() => EvalOutcome::Value(v),
-            _ => EvalOutcome::Unsupported,
+            Ok(_) => EvalOutcome::Unsupported(FormulaError::Parse {
+                pos,
+                expected: "公式结束".to_string(),
+            }),
+            Err(error) => EvalOutcome::Unsupported(error),
         }
     }
 
-    fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_concat(t, p)?;
         while let Some(op) = t.get(*p) {
             let op_code = match op {
@@ -632,7 +734,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_concat(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_concat(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_add_sub(t, p)?;
         while t.get(*p) == Some(&Tok::Amp) {
             *p += 1;
@@ -648,7 +750,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_add_sub(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_add_sub(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_mul_div(t, p)?;
         while let Some(op) = t.get(*p) {
             let is_add = match op {
@@ -666,7 +768,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_mul_div(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_mul_div(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_pow(t, p)?;
         while let Some(op) = t.get(*p) {
             let is_mul = match op {
@@ -688,7 +790,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let left = self.parse_unary(t, p)?;
         if t.get(*p) == Some(&Tok::Caret) {
             *p += 1;
@@ -701,7 +803,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         match t.get(*p) {
             Some(Tok::Plus) => {
                 *p += 1;
@@ -719,7 +821,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         // Function names such as LOG10 also match Excel A1-style cell references.
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
@@ -727,8 +829,8 @@ impl<'a> Evaluator<'a> {
             match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
-                return self.eval_cell(sheet_idx, row, col)
-                    .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, row, col)));
+                return Ok(self.eval_cell(sheet_idx, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col)));
             }
             RefParse::MissingSheet { consumed } => {
                 *p += consumed;
@@ -738,7 +840,9 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let Some(tok) = t.get(*p).cloned() else { return Err(()); };
+        let Some(tok) = t.get(*p).cloned() else {
+            return Err(FormulaError::Parse { pos: *p, expected: "值、引用或函数调用".to_string() });
+        };
         match tok {
             Tok::RefError => {
                 *p += 1;
@@ -755,7 +859,7 @@ impl<'a> Evaluator<'a> {
             Tok::LParen => {
                 *p += 1;
                 let v = self.parse_cmp(t, p)?;
-                if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                 *p += 1;
                 Ok(v)
             }
@@ -766,7 +870,7 @@ impl<'a> Evaluator<'a> {
                     let upper = name.to_ascii_uppercase();
                     if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE") {
                         let value = self.parse_lazy_function(&upper, t, p)?;
-                        if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                        if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                         *p += 1;
                         return Ok(value);
                     }
@@ -781,7 +885,7 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     }
-                    if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                    if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                     *p += 1;
                     self.eval_function(&upper, args)
                 } else if name.eq_ignore_ascii_case("TRUE") {
@@ -789,14 +893,14 @@ impl<'a> Evaluator<'a> {
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
                 } else {
-                    Err(())
+                    Err(FormulaError::Parse { pos: *p, expected: "单元格引用、TRUE/FALSE 或函数调用".to_string() })
                 }
             }
-            _ => Err(()),
+            _ => Err(FormulaError::Parse { pos: *p, expected: "值、引用或函数调用".to_string() }),
         }
     }
 
-    fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+    fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), FormulaError> {
         if !matches!(t.get(*p), Some(Tok::Comma | Tok::RParen) | None) {
             self.skip_fn_argument(t, p)?;
         }
@@ -824,7 +928,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// 跳过当前函数参数而不求值；用于 IF/IFERROR/IFNA 的惰性分支。
-    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), FormulaError> {
         let start = *p;
         let mut depth = 0usize;
         while let Some(token) = t.get(*p) {
@@ -837,10 +941,14 @@ impl<'a> Evaluator<'a> {
             }
             *p += 1;
         }
-        if *p == start { Err(()) } else { Ok(()) }
+        if *p == start {
+            Err(FormulaError::Parse { pos: *p, expected: "函数参数".to_string() })
+        } else {
+            Ok(())
+        }
     }
 
-    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let first = self.parse_fn_arg(t, p)?;
         if t.get(*p) != Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
         *p += 1;
@@ -987,11 +1095,11 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
-            _ => Err(()),
+            _ => Err(FormulaError::Unsupported { feature: format!("惰性函数 {name} 尚未实现") }),
         }
     }
 
-    fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, ()> {
+    fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
@@ -1109,7 +1217,10 @@ impl<'a> Evaluator<'a> {
 
     /// COUNTBLANK 必须将请求区域中超出 used-range 的单元格也视为空白。
     /// 仅遍历工作簿实际存储的单元格，避免对整列/大区域进行无意义的全量扫描。
-    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, ()> {
+    fn count_blank(&mut self, args: &[EvalArg]) -> Result<usize, FormulaError> {
+        let count_overflow = || FormulaError::Unsupported {
+            feature: "COUNTBLANK 范围计数溢出".to_string(),
+        };
         let mut blank_count = 0usize;
         for arg in args {
             match arg {
@@ -1117,15 +1228,17 @@ impl<'a> Evaluator<'a> {
                     if matches!(value, FVal::Empty)
                         || matches!(value, FVal::Text(text) if text.is_empty())
                     {
-                        blank_count = blank_count.checked_add(1).ok_or(())?;
+                        blank_count = blank_count.checked_add(1).ok_or_else(count_overflow)?;
                     }
                 }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     let total_rows = r1.saturating_sub(*r0).saturating_add(1);
                     let total_cols = c1.saturating_sub(*c0).saturating_add(1);
-                    let total_cells = total_rows.checked_mul(total_cols).ok_or(())?;
+                    let total_cells = total_rows.checked_mul(total_cols).ok_or_else(count_overflow)?;
                     let (rows_len, row_lengths) = {
-                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or(())?;
+                        let sheet = self.workbook.sheets.get(*sheet_idx).ok_or_else(|| FormulaError::Unsupported {
+                            feature: "COUNTBLANK 引用的工作表不存在".to_string(),
+                        })?;
                         (sheet.rows.len(), sheet.rows.iter().map(Vec::len).collect::<Vec<_>>())
                     };
                     let mut non_blank = 0usize;
@@ -1141,13 +1254,13 @@ impl<'a> Evaluator<'a> {
                                 if !matches!(value, FVal::Empty)
                                     && !matches!(value, FVal::Text(ref text) if text.is_empty())
                                 {
-                                    non_blank = non_blank.checked_add(1).ok_or(())?;
+                                    non_blank = non_blank.checked_add(1).ok_or_else(count_overflow)?;
                                 }
                             }
                         }
                     }
                     let range_blanks = total_cells.saturating_sub(non_blank);
-                    blank_count = blank_count.checked_add(range_blanks).ok_or(())?;
+                    blank_count = blank_count.checked_add(range_blanks).ok_or_else(count_overflow)?;
                 }
             }
         }
@@ -1500,7 +1613,7 @@ impl<'a> Evaluator<'a> {
         number_result(total)
     }
 
-    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
+    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, FormulaError> {
         match name {
             "DATEDIF" => {
                 if args.len()!=3 {return Ok(FVal::Err("#VALUE!"));}
@@ -1840,7 +1953,7 @@ impl<'a> Evaluator<'a> {
                         if replace{best=Some((offset,value));}
                     }
                 }
-                best.map(|(i,_)|FVal::Num((i+1) as f64)).ok_or(()).or(Ok(FVal::Err("#N/A")))
+                Ok(best.map(|(i,_)|FVal::Num((i+1) as f64)).unwrap_or(FVal::Err("#N/A")))
             }
             "LOOKUP" => {
                 if !(2..=3).contains(&args.len()){return Ok(FVal::Err("#VALUE!"));}
@@ -2583,7 +2696,8 @@ impl<'a> Evaluator<'a> {
                     Err(e) => FVal::Err(e),
                 })
             }
-            _ => Err(()),
+            _ if !is_known_function_name(name) => Err(FormulaError::UnknownFunction { name: name.to_string() }),
+            _ => Err(FormulaError::Unsupported { feature: format!("函数 {name} 尚未实现或当前参数形式不受支持") }),
         }
     }
 }
@@ -2862,7 +2976,7 @@ fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
 fn apply_formula_results(
     workbook: &mut WorkbookData,
     coords: &[CellKey],
-    cache: &HashMap<CellKey, Result<FVal, ()>>,
+    cache: &HashMap<CellKey, Result<FVal, FormulaError>>,
 ) {
     for &(sheet_idx, r, c) in coords {
         if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
@@ -2872,7 +2986,7 @@ fn apply_formula_results(
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) if !n.is_finite() => ("#NUM!".to_string(), CellKind::Error),
-                FVal::Num(n) => (clean_float(*n), CellKind::Number),
+                FVal::Num(n) => (format_formula_cell_number(*n), CellKind::Number),
                 FVal::Text(s) => (s.clone(), CellKind::Text),
                 FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
                 FVal::Empty => (String::new(), CellKind::Empty),
@@ -2895,6 +3009,7 @@ pub fn recalculate_workbook_with_graph(
         .collect();
 
     graph.cache.clear();
+    graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
     graph.dependents.clear();
@@ -2906,13 +3021,24 @@ pub fn recalculate_workbook_with_graph(
             .get(sheet_idx)
             .and_then(|sheet| sheet.formulas.get(&(row, col)))
         {
-            extract_static_dependencies(
-                workbook,
-                (sheet_idx, row, col),
-                formula,
-                &mut graph.static_dependents,
-                &mut graph.static_range_dependents,
-            );
+            let expr = formula.trim().trim_start_matches('=');
+            let tokenized = match graph.token_cache.get(expr) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let tokenized = tokenize(expr);
+                    graph.token_cache.insert(expr.to_string(), tokenized.clone());
+                    tokenized
+                }
+            };
+            if let Ok(tokens) = tokenized {
+                extract_static_dependencies(
+                    workbook,
+                    (sheet_idx, row, col),
+                    &tokens,
+                    &mut graph.static_dependents,
+                    &mut graph.static_range_dependents,
+                );
+            }
         }
     }
 
@@ -2924,12 +3050,13 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
+            token_cache,
             dependents,
             range_dependents,
             visiting: &mut visiting,
@@ -3006,12 +3133,13 @@ pub fn recalculate_workbook_incremental_with_kind(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
+            token_cache,
             dependents,
             range_dependents,
             visiting: &mut visiting,
@@ -3599,7 +3727,7 @@ mod formula_conformance_matrix_tests {
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
         // Friday + two workdays, skipping the Monday holiday, is Wednesday 2024-03-06.
-        let expected = ["9", "7", "5", "45357", "0.0416666667", "34", "56"];
+        let expected = ["9", "7", "5", "45357", "0.0416666666666667", "34", "56"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
@@ -3659,11 +3787,12 @@ mod formula_conformance_matrix_tests {
             set_formula(sheet, 12, 2, "=ISLOGICAL(TRUE)");
             set_formula(sheet, 13, 2, "=WEEKNUM(DATE(2024,1,1),2)");
             set_formula(sheet, 14, 2, "=EDATE(DATE(2024,1,31),1)");
+            set_formula(sheet, 15, 2, "=CONCAT(PI())");
         }
 
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
-        let expected = ["3", "-4", "1.24", "3.1415926536", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
+        let expected = ["3", "-4", "1.24", "3.14159265358979", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351", "3.14159265358979"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
@@ -4163,8 +4292,9 @@ mod formula_semantics_hardening_tests {
 
 #[cfg(test)]
 mod formula_change_kind_tests {
-    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,FormulaDependencyGraph};
+    use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph};
     use crate::model::{SheetData,WorkbookData};
+    use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
     fn formula(s:&mut SheetData,r:usize,c:usize,v:&str){val(s,r,c,v);s.formulas.insert((r,c),v.into());}
@@ -4187,6 +4317,66 @@ mod formula_change_kind_tests {
         let mut g=FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut w,&mut g);
         assert!(matches!(w.sheets[i].rows[0][0].text.as_str(),"#NUM!"|"10000"));
+    }
+
+    #[test]
+    fn formula_token_cache_is_shared_and_rebuilt_after_formula_changes() {
+        let mut w = WorkbookData::default();
+        let i = sheet(&mut w);
+        formula(&mut w.sheets[i], 0, 0, "=1+1");
+        formula(&mut w.sheets[i], 1, 0, "=1+1");
+        let mut g = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut w, &mut g);
+        assert_eq!(g.token_cache.len(), 1);
+        assert!(g.token_cache.contains_key("1+1"));
+
+        formula(&mut w.sheets[i], 0, 0, "=2+2");
+        formula(&mut w.sheets[i], 1, 0, "=2+2");
+        recalculate_workbook_incremental_with_kind(
+            &mut w, &mut g, i, 0, 0, ChangeKind::Formula,
+        );
+        assert_eq!(g.token_cache.len(), 1);
+        assert!(!g.token_cache.contains_key("1+1"));
+        assert!(g.token_cache.contains_key("2+2"));
+    }
+
+    #[test]
+    fn one_hundred_thousand_cell_dependency_chain_does_not_overflow_the_stack() {
+        let mut w = WorkbookData::default();
+        let i = sheet(&mut w);
+        for row in 0..100_000 {
+            let formula = if row == 99_999 {
+                "=1".to_string()
+            } else {
+                format!("=A{}+1", row + 2)
+            };
+            w.sheets[i].formulas.insert((row, 0), formula);
+        }
+
+        // Evaluate the head directly: the workbook contains the full 100k
+        // dependency chain, while the evaluator's explicit depth guard must
+        // stop recursion safely before exhausting the Windows thread stack.
+        let mut cache = HashMap::new();
+        let mut token_cache = HashMap::new();
+        let mut dependents = HashMap::new();
+        let mut range_dependents = HashSet::new();
+        let mut visiting = HashSet::new();
+        let mut evaluator = Evaluator {
+            workbook: &w,
+            current_sheet_idx: 0,
+            current_formula: None,
+            cache: &mut cache,
+            token_cache: &mut token_cache,
+            dependents: &mut dependents,
+            range_dependents: &mut range_dependents,
+            visiting: &mut visiting,
+        };
+        let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
+        match result {
+            FVal::Err("#NUM!") => {}
+            FVal::Num(value) if value == 100_000.0 => {}
+            other => panic!("unexpected 100k dependency-chain result: {other:?}"),
+        }
     }
 }
 
@@ -4264,17 +4454,121 @@ mod extended_formula_function_tests {
 mod formula_diagnostic_tests {
     use super::{recalculate_workbook_with_diagnostics,FormulaDependencyGraph,FormulaError};
     use crate::model::{SheetData,WorkbookData};
-    #[test]
-    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache(){
-        let mut workbook=WorkbookData::default();
-        let mut sheet=SheetData::default();sheet.name="S".into();
-        sheet.set_cell_text_preserve_style(0,0,"cached-value".into());
-        sheet.formulas.insert((0,0),"=UNKNOWN_FUNCTION(1)".into());
+    fn diagnose(formula: &str) -> FormulaError {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".into();
+        sheet.set_cell_text_preserve_style(0, 0, "cached-value".into());
+        sheet.formulas.insert((0, 0), formula.into());
         workbook.sheets.push(sheet);
-        let mut graph=FormulaDependencyGraph::default();
-        let diagnostics=recalculate_workbook_with_diagnostics(&mut workbook,&mut graph);
-        assert_eq!(diagnostics.len(),1);
-        assert!(matches!(&diagnostics[0].error,FormulaError::UnknownFunction{name} if name=="UNKNOWN_FUNCTION"));
-        assert_eq!(workbook.sheets[0].rows[0][0].text,"cached-value");
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "cached-value");
+        diagnostics[0].error.clone()
+    }
+
+    #[test]
+    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache() {
+        assert!(matches!(
+            diagnose("=UNKNOWN_FUNCTION(1)"),
+            FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION"
+        ));
+    }
+
+    #[test]
+    fn lexer_reports_the_exact_position_of_an_unsupported_character() {
+        assert_eq!(
+            diagnose("=SUM(1,@2)"),
+            FormulaError::Lex { pos: 6, ch: '@' }
+        );
+    }
+
+    #[test]
+    fn unterminated_string_is_a_lexical_error() {
+        assert_eq!(
+            diagnose("=\"unterminated"),
+            FormulaError::Lex { pos: 0, ch: '"' }
+        );
+    }
+
+    #[test]
+    fn parser_reports_a_missing_operand_with_its_token_position() {
+        assert_eq!(
+            diagnose("=1+"),
+            FormulaError::Parse {
+                pos: 2,
+                expected: "值、引用或函数调用".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn known_but_unimplemented_function_is_reported_as_unsupported() {
+        assert!(matches!(
+            diagnose("=OFFSET(A1,1,1)"),
+            FormulaError::Unsupported { feature } if feature.contains("OFFSET")
+        ));
+    }
+
+    #[test]
+    fn missing_function_closing_parenthesis_reports_parse_position() {
+        assert_eq!(
+            diagnose("=SUM(1"),
+            FormulaError::Parse {
+                pos: 3,
+                expected: "右括号 ')'".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn unary_operator_recursion_is_rejected_before_parser_recursion() {
+        let formula = format!("={}1", "-".repeat(129));
+        assert!(matches!(
+            diagnose(&formula),
+            FormulaError::Unsupported { feature } if feature.contains("一元运算符")
+        ));
+    }
+
+    #[test]
+    fn power_operator_recursion_is_rejected_before_parser_recursion() {
+        let formula = format!("=1{}", "^1".repeat(129));
+        assert!(matches!(
+            diagnose(&formula),
+            FormulaError::Unsupported { feature } if feature.contains("幂运算")
+        ));
+    }
+}
+
+
+#[cfg(test)]
+mod clean_float_precision_tests {
+    use super::clean_float;
+
+    #[test]
+    fn preserves_f64_round_trip_precision_without_trailing_zero_noise() {
+        for value in [1.234567890123, 0.000000000123456789, 123456789.12345679, -1.234567890123] {
+            let rendered = clean_float(value);
+            let parsed: f64 = rendered.parse().expect("clean_float must emit a parseable number");
+            assert_eq!(parsed.to_bits(), value.to_bits(), "precision lost for {value}: {rendered}");
+        }
+        assert_eq!(clean_float(-0.0), "0");
+        assert_eq!(clean_float(42.0), "42");
+    }
+
+    #[test]
+    fn formula_cell_format_uses_excel_significant_precision_without_changing_cached_precision() {
+        use super::format_formula_cell_number;
+        assert_eq!(format_formula_cell_number(1.0 / 24.0), "0.0416666666666667");
+        assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.14159265358979");
+        assert_eq!(format_formula_cell_number(42.0), "42");
+        assert_eq!(format_formula_cell_number(-0.0), "0");
+        assert_eq!(format_formula_cell_number(1.0e-20), "0.00000000000000000001");
+        assert_eq!(format_formula_cell_number(1.0e20), "100000000000000000000");
+        assert_eq!(format_formula_cell_number(1.2345678901234567), "1.23456789012346");
+        let precise = 1.234567890123_f64;
+        assert_eq!(clean_float(precise).parse::<f64>().unwrap().to_bits(), precise.to_bits());
+        assert_eq!(format_formula_cell_number(precise), "1.234567890123");
     }
 }
