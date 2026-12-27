@@ -142,11 +142,13 @@ enum Tok {
     RefError,
 }
 
-fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
+fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     const MAX_FORMULA_BYTES: usize = 64 * 1024;
     const MAX_TOKENS: usize = 10_000;
     const MAX_PAREN_DEPTH: usize = 128;
-    if expr.len() > MAX_FORMULA_BYTES { return Err(()); }
+    if expr.len() > MAX_FORMULA_BYTES {
+        return Err(FormulaError::Unsupported { feature: "公式长度超过 64 KiB 限制".to_string() });
+    }
     let mut tokens = Vec::new();
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
@@ -208,6 +210,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 i += 1;
             }
             '\'' => {
+                let quote_pos = i;
                 i += 1;
                 let mut name = String::new();
                 let mut closed = false;
@@ -227,7 +230,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                     }
                 }
                 if !closed {
-                    return Err(());
+                    return Err(FormulaError::Lex { pos: quote_pos, ch: '\'' });
                 }
                 tokens.push(Tok::QuotedIdent(name));
             }
@@ -289,8 +292,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                     }
                 }
                 let s: String = chars[start..i].iter().collect();
-                let n = s.parse::<f64>().map_err(|_| ())?;
-                if !n.is_finite() { return Err(()); }
+                let n = s.parse::<f64>().map_err(|_| FormulaError::Lex { pos: start, ch: chars[start] })?;
+                if !n.is_finite() {
+                    return Err(FormulaError::Lex { pos: start, ch: chars[start] });
+                }
                 tokens.push(Tok::Num(n));
             }
             _ if c == '$' || c.is_ascii_alphabetic() || c == '_' => {
@@ -306,12 +311,19 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, ()> {
                 let s: String = chars[start..i].iter().collect();
                 tokens.push(Tok::Ident(s));
             }
-            _ => return Err(()),
+            _ => return Err(FormulaError::Lex { pos: i, ch: c }),
         }
         if let Some(last) = tokens.last() {
-            if tokens.len() > MAX_TOKENS { return Err(()); }
+            if tokens.len() > MAX_TOKENS {
+                return Err(FormulaError::Unsupported { feature: "公式 token 数超过 10,000 限制".to_string() });
+            }
             match last {
-                Tok::LParen => { paren_depth += 1; if paren_depth > MAX_PAREN_DEPTH { return Err(()); } }
+                Tok::LParen => {
+                    paren_depth += 1;
+                    if paren_depth > MAX_PAREN_DEPTH {
+                        return Err(FormulaError::Unsupported { feature: "公式括号嵌套超过 128 层限制".to_string() });
+                    }
+                }
                 Tok::RParen => paren_depth = paren_depth.saturating_sub(1),
                 _ => {}
             }
@@ -327,7 +339,7 @@ enum EvalArg {
 
 enum EvalOutcome {
     Value(FVal),
-    Unsupported,
+    Unsupported(FormulaError),
 }
 
 enum RefParse {
@@ -506,14 +518,14 @@ pub fn recalculate_workbook_with_diagnostics(
 ) -> Vec<FormulaDiagnostic> {
     recalculate_workbook_with_graph(workbook,graph);
     let mut diagnostics=Vec::new();
-    for (key,result) in &graph.cache {
-        if result.is_err() {
-            if let Some(formula)=workbook.sheets.get(key.0).and_then(|sheet|sheet.formulas.get(&(key.1,key.2))) {
-                diagnostics.push(FormulaDiagnostic{
-                    sheet_idx:key.0,row:key.1,col:key.2,
-                    error:diagnose_unsupported_formula(formula),
-                });
-            }
+    for (key, result) in &graph.cache {
+        if let Err(error) = result {
+            diagnostics.push(FormulaDiagnostic {
+                sheet_idx: key.0,
+                row: key.1,
+                col: key.2,
+                error: error.clone(),
+            });
         }
     }
     diagnostics.sort_by_key(|d|(d.sheet_idx,d.row,d.col));
@@ -533,7 +545,7 @@ pub struct FormulaDependencyGraph {
     /// 动态依赖：由实际求值过程补充，兼容静态扫描未覆盖的表达式形态。
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
-    cache: HashMap<CellKey, Result<FVal, ()>>,
+    cache: HashMap<CellKey, Result<FVal, FormulaError>>,
     valid: bool,
     last_recalculated_count: usize,
 }
@@ -542,7 +554,7 @@ struct Evaluator<'a> {
     workbook: &'a WorkbookData,
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
-    cache: &'a mut HashMap<CellKey, Result<FVal, ()>>,
+    cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
     visiting: &'a mut HashSet<CellKey>,
@@ -558,7 +570,7 @@ impl<'a> Evaluator<'a> {
         parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
 
-    fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, ()> {
+    fn eval_cell(&mut self, sheet_idx: usize, r: usize, c: usize) -> Result<FVal, FormulaError> {
         let key = (sheet_idx, r, c);
         if let Some(parent) = self.current_formula {
             if parent != key {
@@ -589,11 +601,11 @@ impl<'a> Evaluator<'a> {
                     self.cache.insert(key, Ok(v.clone()));
                     Ok(v)
                 }
-                EvalOutcome::Unsupported => {
+                EvalOutcome::Unsupported(error) => {
                     // 不可解码公式必须保留 Calamine 提供的原始缓存单元格，
-                    // 尤其是错误类型和日期序列；不能把缓存值重新格式化后覆盖原值。
-                    self.cache.insert(key, Err(()));
-                    Err(())
+                    // 同时把真实解析错误保存在缓存中供诊断 API 直接返回。
+                    self.cache.insert(key, Err(error.clone()));
+                    Err(error)
                 }
             }
         } else {
@@ -639,8 +651,9 @@ impl<'a> Evaluator<'a> {
 
     fn eval_formula_str(&mut self, formula: &str) -> EvalOutcome {
         let expr = formula.trim().trim_start_matches('=');
-        let Ok(tokens) = tokenize(expr) else {
-            return EvalOutcome::Unsupported;
+        let tokens = match tokenize(expr) {
+            Ok(tokens) => tokens,
+            Err(error) => return EvalOutcome::Unsupported(error),
         };
         if tokens.is_empty() {
             return EvalOutcome::Value(FVal::Empty);
@@ -648,7 +661,23 @@ impl<'a> Evaluator<'a> {
         let mut pos = 0usize;
         match self.parse_cmp(&tokens, &mut pos) {
             Ok(v) if pos == tokens.len() => EvalOutcome::Value(v),
-            _ => EvalOutcome::Unsupported,
+            Ok(_) => EvalOutcome::Unsupported(FormulaError::Parse {
+                pos,
+                expected: "公式结束".to_string(),
+            }),
+            Err(()) => {
+                let has_function_call = tokens.windows(2).any(|pair| {
+                    matches!(pair, [Tok::Ident(_), Tok::LParen])
+                });
+                if has_function_call {
+                    EvalOutcome::Unsupported(diagnose_unsupported_formula(formula))
+                } else {
+                    EvalOutcome::Unsupported(FormulaError::Parse {
+                        pos,
+                        expected: "有效表达式或闭合括号".to_string(),
+                    })
+                }
+            }
         }
     }
 
@@ -767,7 +796,8 @@ impl<'a> Evaluator<'a> {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
                 return self.eval_cell(sheet_idx, row, col)
-                    .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, row, col)));
+                    .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, row, col)))
+                    .map_err(|_| ());
             }
             RefParse::MissingSheet { consumed } => {
                 *p += consumed;
@@ -2901,7 +2931,7 @@ fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
 fn apply_formula_results(
     workbook: &mut WorkbookData,
     coords: &[CellKey],
-    cache: &HashMap<CellKey, Result<FVal, ()>>,
+    cache: &HashMap<CellKey, Result<FVal, FormulaError>>,
 ) {
     for &(sheet_idx, r, c) in coords {
         if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
