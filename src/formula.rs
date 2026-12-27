@@ -1691,17 +1691,19 @@ impl<'a> Evaluator<'a> {
         tokens: &[Tok],
         pos: usize,
     ) -> Option<(usize, usize, (usize, usize), (usize, usize), usize)> {
-        let sheet_name = |token: Option<&Tok>| match token {
-            Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => Some(name.as_str()),
-            _ => None,
+        let first_name = match tokens.get(pos) {
+            Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
+            _ => return None,
         };
-        let first_name = sheet_name(tokens.get(pos))?;
         if tokens.get(pos + 1) != Some(&Tok::Colon)
             || tokens.get(pos + 3) != Some(&Tok::Bang)
         {
             return None;
         }
-        let last_name = sheet_name(tokens.get(pos + 2))?;
+        let last_name = match tokens.get(pos + 2) {
+            Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
+            _ => return None,
+        };
         let first_sheet = self.find_sheet(first_name)?;
         let last_sheet = self.find_sheet(last_name)?;
         if first_sheet > last_sheet {
