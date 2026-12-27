@@ -6023,6 +6023,23 @@ mod formula_range_index_tests {
     }
 
     #[test]
+    fn sparse_range_iterator_clamps_full_column_end_to_stored_rows() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(2, 1, "kept".to_string());
+        sheet.set_cell_text_preserve_style(5, 3, "also kept".to_string());
+
+        let cells = SparseRangeIter::new(
+            &sheet.rows,
+            &sheet.formulas,
+            (2, 0),
+            (1_048_575, 16_383),
+        )
+        .collect::<Vec<_>>();
+
+        assert_eq!(cells, vec![(2, 1), (5, 3)]);
+    }
+
+    #[test]
     fn sparse_range_iterator_yields_only_stored_cells_in_bounds() {
         let mut sheet = SheetData::default();
         sheet.set_cell_text_preserve_style(0, 0, "outside-left".to_string());
