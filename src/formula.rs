@@ -1946,7 +1946,7 @@ impl<'a> Evaluator<'a> {
                         if replace{best=Some((offset,value));}
                     }
                 }
-                best.map(|(i,_)|FVal::Num((i+1) as f64)).ok_or(()).or(Ok(FVal::Err("#N/A")))
+                Ok(best.map(|(i,_)|FVal::Num((i+1) as f64)).unwrap_or(FVal::Err("#N/A")))
             }
             "LOOKUP" => {
                 if !(2..=3).contains(&args.len()){return Ok(FVal::Err("#VALUE!"));}
