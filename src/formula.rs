@@ -1691,30 +1691,37 @@ impl<'a> Evaluator<'a> {
         tokens: &[Tok],
         pos: usize,
     ) -> Option<(usize, usize, (usize, usize), (usize, usize), usize)> {
-        let first_name = match tokens.get(pos) {
-            Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
-            _ => return None,
-        };
-        if tokens.get(pos + 1) != Some(&Tok::Colon)
-            || tokens.get(pos + 3) != Some(&Tok::Bang)
-        {
-            return None;
-        }
-        let last_name = match tokens.get(pos + 2) {
-            Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
-            _ => return None,
-        };
+        let (first_name, last_name, endpoint_pos, prefix_consumed) =
+            match tokens.get(pos) {
+                // Excel quotes the complete 3-D sheet span when either sheet name
+                // contains spaces or punctuation: 'First Sheet:Last Sheet'!A1.
+                Some(Tok::QuotedIdent(span)) if tokens.get(pos + 1) == Some(&Tok::Bang) => {
+                    let (first, last) = span.split_once(':')?;
+                    (first, last, pos + 2, 2)
+                }
+                Some(Tok::Ident(first) | Tok::QuotedIdent(first))
+                    if tokens.get(pos + 1) == Some(&Tok::Colon)
+                        && tokens.get(pos + 3) == Some(&Tok::Bang) =>
+                {
+                    let last = match tokens.get(pos + 2) {
+                        Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
+                        _ => return None,
+                    };
+                    (first.as_str(), last, pos + 4, 4)
+                }
+                _ => return None,
+            };
         let first_sheet = self.find_sheet(first_name)?;
         let last_sheet = self.find_sheet(last_name)?;
         if first_sheet > last_sheet {
             return None;
         }
         let (endpoint_sheet, start, end, consumed) =
-            self.parse_reference_range_tokens(tokens, pos + 4, first_sheet)?;
+            self.parse_reference_range_tokens(tokens, endpoint_pos, first_sheet)?;
         if endpoint_sheet != first_sheet {
             return None;
         }
-        Some((first_sheet, last_sheet, start, end, 4 + consumed))
+        Some((first_sheet, last_sheet, start, end, prefix_consumed + consumed))
     }
 
     fn collect_3d_reference_argument(
@@ -6453,5 +6460,31 @@ mod three_dimensional_reference_tests {
         set_formula(&mut workbook.sheets[summary], 0, 0, "=SUM(Sheet1:Sheet2!A:A)");
         recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
         assert_eq!(workbook.sheets[summary].rows[0][0].text, "#NUM!");
+    }
+}
+
+
+#[cfg(test)]
+mod quoted_three_dimensional_reference_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn quoted_sheet_span_names_with_spaces_are_supported() {
+        let mut workbook = WorkbookData::default();
+        for (name, value) in [("First Sheet", "1"), ("Middle Data", "2"), ("Last Sheet", "3")] {
+            let mut sheet = SheetData::default();
+            sheet.name = name.to_string();
+            sheet.set_cell_text_preserve_style(0, 0, value.to_string());
+            workbook.sheets.push(sheet);
+        }
+        let mut summary = SheetData::default();
+        summary.name = "Summary".to_string();
+        summary.set_cell_text_preserve_style(0, 0, "=SUM('First Sheet:Last Sheet'!A1)".to_string());
+        summary.formulas.insert((0, 0), "=SUM('First Sheet:Last Sheet'!A1)".to_string());
+        workbook.sheets.push(summary);
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[3].rows[0][0].text, "6");
     }
 }
