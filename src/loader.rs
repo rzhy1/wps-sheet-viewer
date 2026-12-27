@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData, UnderlineStyle,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -38,6 +38,7 @@ struct BiffFontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    underline_style: UnderlineStyle,
     strikeout: bool,
     font_name: Option<String>,
     color_index: u16,
@@ -692,6 +693,36 @@ fn biff_palette_color(palette: &[Option<[u8; 3]>], index: u16) -> Option<[u8; 3]
     palette.get(index as usize).copied().flatten()
 }
 
+fn biff_underline_style(code: u8) -> UnderlineStyle {
+    match code {
+        1 => UnderlineStyle::Single,
+        2 => UnderlineStyle::Double,
+        33 => UnderlineStyle::SingleAccounting,
+        34 => UnderlineStyle::DoubleAccounting,
+        _ => UnderlineStyle::None,
+    }
+}
+
+fn parse_underline_style_str(value: &str) -> UnderlineStyle {
+    match value {
+        "single" => UnderlineStyle::Single,
+        "double" => UnderlineStyle::Double,
+        "singleAccounting" => UnderlineStyle::SingleAccounting,
+        "doubleAccounting" => UnderlineStyle::DoubleAccounting,
+        _ => UnderlineStyle::None,
+    }
+}
+
+fn effective_underline_style(style: &CellStyle) -> UnderlineStyle {
+    if style.underline_style != UnderlineStyle::None {
+        style.underline_style
+    } else if style.underline {
+        UnderlineStyle::Single
+    } else {
+        UnderlineStyle::None
+    }
+}
+
 fn biff_border_style(code: u32) -> BorderStyle {
     match code {
         1 => BorderStyle::Thin,
@@ -818,6 +849,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         bold: bold_weight >= 700,
                         italic: flags & 0x0002 != 0,
                         underline: payload[10] != 0,
+                        underline_style: biff_underline_style(payload[10]),
                         strikeout: flags & 0x0008 != 0,
                         font_name,
                         color_index,
@@ -939,6 +971,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             bold: font.bold,
             italic: font.italic,
             underline: font.underline,
+            underline_style: font.underline_style,
             strikeout: font.strikeout,
             font_name: font.font_name.clone(),
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
@@ -2573,6 +2606,7 @@ struct FontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    underline_style: UnderlineStyle,
     strikeout: bool,
     name: Option<String>,
     size: Option<f32>,
@@ -2825,13 +2859,16 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     cur_font.italic = val;
                 }
                 "u" if in_font => {
-                    let mut val = true;
+                    let mut underline = UnderlineStyle::Single;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
-                            val = a.value.as_ref() != "none" && a.value.as_ref() != "0" && a.value.as_ref() != "false";
+                            if let Ok(value) = std::str::from_utf8(a.value.as_bytes()) {
+                                underline = parse_underline_style_str(value);
+                            }
                         }
                     }
-                    cur_font.underline = val;
+                    cur_font.underline_style = underline;
+                    cur_font.underline = underline != UnderlineStyle::None;
                 }
                 "strike" if in_font => {
                     let mut val = true;
@@ -3001,6 +3038,7 @@ fn parse_xf_attrs(
         st.bold = f.bold;
         st.italic = f.italic;
         st.underline = f.underline;
+        st.underline_style = f.underline_style;
         st.strikeout = f.strikeout;
         st.font_name = f.name.clone();
         st.font_size = f.size;
@@ -4223,8 +4261,13 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if st.italic {
         fmt = fmt.set_italic();
     }
-    if st.underline {
-        fmt = fmt.set_underline(FormatUnderline::Single);
+    match st.underline_style {
+        UnderlineStyle::None if st.underline => fmt = fmt.set_underline(FormatUnderline::Single),
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => fmt = fmt.set_underline(FormatUnderline::Single),
+        UnderlineStyle::Double => fmt = fmt.set_underline(FormatUnderline::Double),
+        UnderlineStyle::SingleAccounting => fmt = fmt.set_underline(FormatUnderline::SingleAccounting),
+        UnderlineStyle::DoubleAccounting => fmt = fmt.set_underline(FormatUnderline::DoubleAccounting),
     }
     if st.strikeout {
         fmt = fmt.set_font_strikethrough();
@@ -4486,6 +4529,7 @@ fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
     expected.bold == actual.bold
         && expected.italic == actual.italic
         && expected.underline == actual.underline
+        && effective_underline_style(expected) == effective_underline_style(actual)
         && expected.strikeout == actual.strikeout
         && expected.font_name.as_ref().is_none_or(|value| actual.font_name.as_ref() == Some(value))
         && expected.font_size.is_none_or(|value| actual.font_size.is_some_and(|got| (value - got).abs() < 0.02))
@@ -4540,7 +4584,8 @@ fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String 
     // 避免把写入器补齐的默认属性误报为真正差异。
     compare!("bold", expected.bold != actual.bold);
     compare!("italic", expected.italic != actual.italic);
-    compare!("underline", expected.underline != actual.underline);
+    compare!("underline", expected.underline != actual.underline
+        || effective_underline_style(expected) != effective_underline_style(actual));
     compare!("strikeout", expected.strikeout != actual.strikeout);
     compare!("font_name", expected.font_name.as_ref()
         .is_some_and(|value| actual.font_name.as_ref() != Some(value)));
@@ -7686,6 +7731,58 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff_and_ooxml_underline_types_are_preserved() {
+        for (code, expected) in [
+            (0, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            assert_eq!(biff_underline_style(code), expected, "BIFF underline code {code}");
+        }
+        for (name, expected) in [
+            ("single", UnderlineStyle::Single),
+            ("double", UnderlineStyle::Double),
+            ("singleAccounting", UnderlineStyle::SingleAccounting),
+            ("doubleAccounting", UnderlineStyle::DoubleAccounting),
+            ("none", UnderlineStyle::None),
+        ] {
+            assert_eq!(parse_underline_style_str(name), expected, "OOXML underline {name}");
+        }
+    }
+
+    #[test]
+    fn xlsx_underline_variants_survive_write_and_reopen() {
+        let path = biff_test_temp_path("all_underline_styles_roundtrip.xlsx");
+        let styles = [
+            UnderlineStyle::Single,
+            UnderlineStyle::Double,
+            UnderlineStyle::SingleAccounting,
+            UnderlineStyle::DoubleAccounting,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, underline_style) in styles.iter().copied().enumerate() {
+            let style = CellStyle {
+                underline: true,
+                underline_style,
+                ..CellStyle::default()
+            };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).underline_style, expected, "row {row}");
+            assert!(sheet.style_of(cell.style_idx).underline);
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
