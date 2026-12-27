@@ -1075,6 +1075,14 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "OFFSET" | "INDIRECT") {
+                        let argument = self.parse_dynamic_reference_function_after_open(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        return self.eval_reference_arg_scalar(argument);
+                    }
                     if matches!(upper.as_str(), "ROWS" | "COLUMNS")
                         && t.get(*p) == Some(&Tok::LBrace)
                     {
@@ -1544,7 +1552,200 @@ impl<'a> Evaluator<'a> {
         Some(EvalArg::Range { sheet_idx, start, end })
     }
 
+
+    fn parse_reference_range_tokens(
+        &self,
+        tokens: &[Tok],
+        pos: usize,
+        default_sheet: usize,
+    ) -> Option<(usize, (usize, usize), (usize, usize), usize)> {
+        let first = self.parse_reference_at(tokens, pos, default_sheet);
+        match first {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let mut end = (row, col);
+                let mut total = consumed;
+                if tokens.get(pos + consumed) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                        RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: n }
+                            if end_sheet == sheet_idx => {
+                                end = (end_row, end_col);
+                                total += 1 + n;
+                            }
+                        _ => return None,
+                    }
+                }
+                Some((sheet_idx, (row.min(end.0), col.min(end.1)),
+                    (row.max(end.0), col.max(end.1)), total))
+            }
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+                match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                    RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: n }
+                        if end_sheet == sheet_idx => Some((sheet_idx, (0, col.min(end_col)),
+                            (1_048_575, col.max(end_col)), consumed + 1 + n)),
+                    _ => None,
+                }
+            }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+                match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                    RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: n }
+                        if end_sheet == sheet_idx => Some((sheet_idx, (row.min(end_row), 0),
+                            (row.max(end_row), 16_383), consumed + 1 + n)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn register_dynamic_range_dependency(
+        &mut self,
+        sheet_idx: usize,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) {
+        if let Some(formula) = self.current_formula {
+            let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+            if self.range_dependents.insert(dependency) {
+                index_range_dependency(self.range_index, dependency);
+            }
+        }
+    }
+
+    fn parse_dynamic_reference_function_after_open(
+        &mut self,
+        name: &str,
+        tokens: &[Tok],
+        pos: &mut usize,
+    ) -> Result<EvalArg, FormulaError> {
+        if name == "INDIRECT" {
+            let reference = self.parse_cmp(tokens, pos)?;
+            let reference_text = reference.as_text();
+            if tokens.get(*pos) == Some(&Tok::Comma) {
+                *pos += 1;
+                let mode = self.parse_cmp(tokens, pos)?;
+                if !mode.as_bool().unwrap_or(false) {
+                    return Err(FormulaError::Unsupported {
+                        feature: "INDIRECT 的 R1C1 引用模式".to_string(),
+                    });
+                }
+            }
+            let parsed_tokens = match tokenize(&reference_text) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(EvalArg::Val(FVal::Err("#REF!"))),
+            };
+            let Some((sheet_idx, start, end, consumed)) =
+                self.parse_reference_range_tokens(&parsed_tokens, 0, self.current_sheet_idx)
+            else {
+                return Ok(EvalArg::Val(FVal::Err("#REF!")));
+            };
+            if consumed != parsed_tokens.len() {
+                return Ok(EvalArg::Val(FVal::Err("#REF!")));
+            }
+            self.register_dynamic_range_dependency(sheet_idx, start, end);
+            return Ok(EvalArg::Range { sheet_idx, start, end });
+        }
+
+        let Some((sheet_idx, base_start, base_end, consumed)) =
+            self.parse_reference_range_tokens(tokens, *pos, self.current_sheet_idx)
+        else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        *pos += consumed;
+        if tokens.get(*pos) != Some(&Tok::Comma) {
+            return Err(FormulaError::Parse {
+                pos: *pos,
+                expected: "OFFSET 的行偏移参数 ','".to_string(),
+            });
+        }
+        *pos += 1;
+        let row_value = self.parse_cmp(tokens, pos)?;
+        if tokens.get(*pos) != Some(&Tok::Comma) {
+            return Err(FormulaError::Parse {
+                pos: *pos,
+                expected: "OFFSET 的列偏移参数 ','".to_string(),
+            });
+        }
+        *pos += 1;
+        let col_value = self.parse_cmp(tokens, pos)?;
+        let to_offset = |value: &FVal| -> Option<i64> {
+            let number = value.as_num().ok()?;
+            if !number.is_finite() || number < i64::MIN as f64 || number > i64::MAX as f64 {
+                return None;
+            }
+            Some(number.trunc() as i64)
+        };
+        let (Some(row_offset), Some(col_offset)) = (to_offset(&row_value), to_offset(&col_value)) else {
+            return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+        };
+
+        let mut height = (base_end.0 - base_start.0 + 1) as i64;
+        let mut width = (base_end.1 - base_start.1 + 1) as i64;
+        if tokens.get(*pos) == Some(&Tok::Comma) {
+            *pos += 1;
+            let height_value = self.parse_cmp(tokens, pos)?;
+            let Some(value) = to_offset(&height_value) else {
+                return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+            };
+            height = value;
+            if tokens.get(*pos) == Some(&Tok::Comma) {
+                *pos += 1;
+                let width_value = self.parse_cmp(tokens, pos)?;
+                let Some(value) = to_offset(&width_value) else {
+                    return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+                };
+                width = value;
+            }
+        }
+        if height <= 0 || width <= 0 {
+            return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+        }
+        let Some(start_row) = (base_start.0 as i64).checked_add(row_offset) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(start_col) = (base_start.1 as i64).checked_add(col_offset) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(end_row) = start_row.checked_add(height - 1) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(end_col) = start_col.checked_add(width - 1) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        if start_row < 0 || start_col < 0 || end_row >= 1_048_576 || end_col >= 16_384 {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        }
+        let start = (start_row as usize, start_col as usize);
+        let end = (end_row as usize, end_col as usize);
+        self.register_dynamic_range_dependency(sheet_idx, start, end);
+        Ok(EvalArg::Range { sheet_idx, start, end })
+    }
+
+    fn eval_reference_arg_scalar(&mut self, argument: EvalArg) -> Result<FVal, FormulaError> {
+        match argument {
+            EvalArg::Val(value) => Ok(value),
+            EvalArg::Range { sheet_idx, start, .. } => self.eval_cell(sheet_idx, start.0, start.1)
+                .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, start.0, start.1))),
+            EvalArg::Array { values, .. } => Ok(values.into_iter().next().unwrap_or(FVal::Empty)),
+        }
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
+        if is_function_call(t, *p) {
+            if let Some(Tok::Ident(name)) = t.get(*p) {
+                let upper = name.to_ascii_uppercase();
+                if matches!(upper.as_str(), "OFFSET" | "INDIRECT") {
+                    *p += 2;
+                    let argument = self.parse_dynamic_reference_function_after_open(&upper, t, p)?;
+                    if t.get(*p) != Some(&Tok::RParen) {
+                        return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                    }
+                    *p += 1;
+                    return Ok(argument);
+                }
+            }
+        }
         if t.get(*p) == Some(&Tok::LBrace) {
             return self.parse_array_constant(t, p);
         }
