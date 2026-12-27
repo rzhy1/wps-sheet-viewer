@@ -1012,6 +1012,19 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "ROWS" | "COLUMNS")
+                        && t.get(*p) == Some(&Tok::LBrace)
+                    {
+                        let array = self.parse_array_constant(t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        if let EvalArg::Array { rows, cols, .. } = array {
+                            return Ok(FVal::Num(if upper == "ROWS" { rows as f64 } else { cols as f64 }));
+                        }
+                        return Ok(FVal::Err("#VALUE!"));
+                    }
                     if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
                         let value = self.parse_reference_metadata_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) {
@@ -5391,6 +5404,11 @@ mod array_constant_function_tests {
             "=COUNTA({1,\"x\";TRUE,4})",
             "=SUM({1,2,3})",
             "=IF(FALSE,{1,2},0)",
+            "=ROWS({1,2;3,4})",
+            "=COLUMNS({1,2;3,4})",
+            "=SUMPRODUCT({1,2;3,4},{1,1;1,1})",
+            "=COUNTBLANK({1,\"\";TRUE,4})",
+            "=TEXTJOIN(\"-\",TRUE,{\"a\",\"b\"})",
         ];
         for (col, formula) in formulas.iter().enumerate() {
             sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
@@ -5401,7 +5419,7 @@ mod array_constant_function_tests {
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
         let row = &workbook.sheets[0].rows[0];
-        let expected = ["10", "2.5", "3", "4", "6", "0"];
+        let expected = ["10", "2.5", "3", "4", "6", "0", "2", "2", "10", "1", "a-b"];
         for (col, wanted) in expected.iter().enumerate() {
             assert_eq!(&row[col].text, wanted, "array constant result at column {col}");
         }
