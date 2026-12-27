@@ -138,7 +138,10 @@ enum Tok {
     Ge,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
     Comma,
+    Semicolon,
     Colon,
     RefError,
 }
@@ -201,8 +204,20 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                 tokens.push(Tok::RParen);
                 i += 1;
             }
-            ',' | ';' => {
+            '{' => {
+                tokens.push(Tok::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(Tok::RBrace);
+                i += 1;
+            }
+            ',' => {
                 tokens.push(Tok::Comma);
+                i += 1;
+            }
+            ';' => {
+                tokens.push(Tok::Semicolon);
                 i += 1;
             }
             ':' => {
@@ -390,6 +405,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
 #[derive(Clone)]
 enum EvalArg {
     Val(FVal),
+    Array { values: Vec<FVal>, rows: usize, cols: usize },
     Range { sheet_idx: usize, start: (usize, usize), end: (usize, usize) },
 }
 
@@ -996,6 +1012,19 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "ROWS" | "COLUMNS")
+                        && t.get(*p) == Some(&Tok::LBrace)
+                    {
+                        let array = self.parse_array_constant(t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        if let EvalArg::Array { rows, cols, .. } = array {
+                            return Ok(FVal::Num(if upper == "ROWS" { rows as f64 } else { cols as f64 }));
+                        }
+                        return Ok(FVal::Err("#VALUE!"));
+                    }
                     if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
                         let value = self.parse_reference_metadata_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) {
@@ -1055,6 +1084,8 @@ impl<'a> Evaluator<'a> {
                 Tok::LParen=>depth+=1,
                 Tok::RParen if depth==0=>return false,
                 Tok::RParen=>depth-=1,
+                Tok::LBrace=>depth+=1,
+                Tok::RBrace=>depth=depth.saturating_sub(1),
                 Tok::Comma if depth==0=>return true,
                 _=>{}
             }
@@ -1072,6 +1103,8 @@ impl<'a> Evaluator<'a> {
                 Tok::LParen => depth += 1,
                 Tok::RParen if depth == 0 => break,
                 Tok::RParen => depth -= 1,
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth = depth.saturating_sub(1),
                 Tok::Comma if depth == 0 => break,
                 _ => {}
             }
@@ -1092,12 +1125,12 @@ impl<'a> Evaluator<'a> {
             "IFS" => {
                 let mut condition=match first {
                     EvalArg::Val(v)=>v.as_bool(),
-                    EvalArg::Range{..}=>Err("#VALUE!"),
+                    EvalArg::Range{..} | EvalArg::Array{..}=>Err("#VALUE!"),
                 };
                 loop {
                     if condition==Ok(true) {
                         let selected=if matches!(t.get(*p),Some(Tok::Comma|Tok::RParen)) {FVal::Err("#VALUE!")}
-                            else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")}};
+                            else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")}};
                         self.skip_remaining_fn_args(t,p)?;
                         return Ok(selected);
                     }
@@ -1113,7 +1146,7 @@ impl<'a> Evaluator<'a> {
                     *p+=1;
                     condition=match self.parse_fn_arg(t,p)? {
                         EvalArg::Val(v)=>v.as_bool(),
-                        EvalArg::Range{..}=>Err("#VALUE!"),
+                        EvalArg::Range{..} | EvalArg::Array{..}=>Err("#VALUE!"),
                     };
                 }
             }
@@ -1125,21 +1158,21 @@ impl<'a> Evaluator<'a> {
                     self.skip_fn_argument(t,p)?;
                     if t.get(*p)==Some(&Tok::Comma) {*p+=1;} else {return Ok(FVal::Err("#VALUE!"));}
                 }
-                let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                 self.skip_remaining_fn_args(t,p)?;
                 Ok(selected)
             }
             "SWITCH" => {
-                let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..}=>return Ok(FVal::Err("#VALUE!"))};
+                let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>return Ok(FVal::Err("#VALUE!"))};
                 loop {
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#N/A"));}
-                    let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                    let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(candidate);}
                     if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
                     *p+=1;
                     let matched=compare_fvals(&expression,&candidate)==Some(std::cmp::Ordering::Equal);
                     if matched {
-                        let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                         self.skip_remaining_fn_args(t,p)?;
                         return Ok(selected);
                     }
@@ -1148,7 +1181,7 @@ impl<'a> Evaluator<'a> {
                     if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
                     *p+=1;
                     if !self.has_top_level_comma(t,*p) {
-                        let default=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        let default=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                         return Ok(default);
                     }
                 }
@@ -1156,7 +1189,7 @@ impl<'a> Evaluator<'a> {
             "IF" => {
                 let condition = match first {
                     EvalArg::Val(value) => value.as_bool(),
-                    EvalArg::Range { .. } => Err("#VALUE!"),
+                    EvalArg::Range { .. } | EvalArg::Array { .. } => Err("#VALUE!"),
                 };
                 let true_branch_missing = matches!(t.get(*p), Some(Tok::Comma | Tok::RParen));
                 match condition {
@@ -1174,7 +1207,7 @@ impl<'a> Evaluator<'a> {
                         }
                         match selected {
                             EvalArg::Val(value) => Ok(value),
-                            EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                            EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                         }
                     }
                     Ok(false) => {
@@ -1188,7 +1221,7 @@ impl<'a> Evaluator<'a> {
                             } else {
                                 match self.parse_fn_arg(t, p)? {
                                     EvalArg::Val(value) => Ok(value),
-                                    EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                                    EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                                 }
                             }
                         } else {
@@ -1221,13 +1254,13 @@ impl<'a> Evaluator<'a> {
                 if should_fallback {
                     match self.parse_fn_arg(t, p)? {
                         EvalArg::Val(value) => Ok(value),
-                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                     }
                 } else {
                     self.skip_fn_argument(t, p)?;
                     match first {
                         EvalArg::Val(value) => Ok(value),
-                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                     }
                 }
             }
@@ -1325,7 +1358,56 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn parse_array_constant(&self, tokens: &[Tok], pos: &mut usize) -> Result<EvalArg, FormulaError> {
+        if tokens.get(*pos) != Some(&Tok::LBrace) {
+            return Err(FormulaError::Parse { pos: *pos, expected: "数组常量起始符 '{'".to_string() });
+        }
+        *pos += 1;
+        let mut values = Vec::new();
+        let mut rows = 1usize;
+        let mut row_cols = 0usize;
+        let mut expected_cols = None;
+        loop {
+            let value = match tokens.get(*pos) {
+                Some(Tok::Num(number)) => FVal::Num(*number),
+                Some(Tok::Str(text)) => FVal::Text(text.clone()),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("TRUE") => FVal::Bool(true),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("FALSE") => FVal::Bool(false),
+                Some(Tok::RefError) => FVal::Err("#REF!"),
+                _ => return Err(FormulaError::Parse { pos: *pos, expected: "数组常量中的数字、文本、逻辑值或错误值".to_string() }),
+            };
+            values.push(value);
+            row_cols += 1;
+            *pos += 1;
+
+            match tokens.get(*pos) {
+                Some(Tok::Comma) => *pos += 1,
+                Some(Tok::Semicolon) => {
+                    if expected_cols.is_some_and(|cols| cols != row_cols) {
+                        return Err(FormulaError::Parse { pos: *pos, expected: "每行具有相同列数的矩形数组".to_string() });
+                    }
+                    expected_cols = Some(row_cols);
+                    rows += 1;
+                    row_cols = 0;
+                    *pos += 1;
+                }
+                Some(Tok::RBrace) => {
+                    if expected_cols.is_some_and(|cols| cols != row_cols) {
+                        return Err(FormulaError::Parse { pos: *pos, expected: "每行具有相同列数的矩形数组".to_string() });
+                    }
+                    let cols = expected_cols.unwrap_or(row_cols);
+                    *pos += 1;
+                    return Ok(EvalArg::Array { values, rows, cols });
+                }
+                _ => return Err(FormulaError::Parse { pos: *pos, expected: "数组列分隔符 ','、行分隔符 ';' 或结束符 '}'".to_string() }),
+            }
+        }
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
+        if t.get(*p) == Some(&Tok::LBrace) {
+            return self.parse_array_constant(t, p);
+        }
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
@@ -1433,6 +1515,17 @@ impl<'a> Evaluator<'a> {
                     FVal::Empty => {}
                     FVal::Err(e) => return Err(e),
                 },
+                EvalArg::Array { values, .. } => {
+                    for value in values {
+                        match value {
+                            FVal::Num(number) => nums.push(*number),
+                            FVal::Bool(boolean) => nums.push(if *boolean { 1.0 } else { 0.0 }),
+                            FVal::Text(text) => if let Some(number) = parse_excel_number(text) { nums.push(number); },
+                            FVal::Empty => {}
+                            FVal::Err(error) => return Err(error),
+                        }
+                    }
+                }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
                     let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
@@ -1461,6 +1554,7 @@ impl<'a> Evaluator<'a> {
         for arg in args {
             match arg {
                 EvalArg::Val(value) => vals.push(value),
+                EvalArg::Array { values, .. } => vals.extend(values),
                 EvalArg::Range { sheet_idx, start, end } => {
                     let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
                         vals.push(FVal::Err("#REF!"));
@@ -1492,6 +1586,13 @@ impl<'a> Evaluator<'a> {
                         || matches!(value, FVal::Text(text) if text.is_empty())
                     {
                         blank_count = blank_count.checked_add(1).ok_or_else(count_overflow)?;
+                    }
+                }
+                EvalArg::Array { values, .. } => {
+                    for value in values {
+                        if matches!(value, FVal::Empty) || matches!(value, FVal::Text(text) if text.is_empty()) {
+                            blank_count = blank_count.checked_add(1).ok_or_else(count_overflow)?;
+                        }
                     }
                 }
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
@@ -1546,6 +1647,7 @@ impl<'a> Evaluator<'a> {
                 }
                 Ok(values)
             }
+            EvalArg::Array { values, .. } => Ok(values.clone()),
             EvalArg::Val(_) => Err("#VALUE!"),
         }
     }
@@ -1564,7 +1666,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let criteria = match &args[1] {
                     EvalArg::Val(value) => value,
-                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                    EvalArg::Range { .. } | EvalArg::Array { .. } => return FVal::Err("#VALUE!"),
                 };
                 let sum_values = if args.len() == 3 {
                     if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
@@ -1636,7 +1738,7 @@ impl<'a> Evaluator<'a> {
                     expected_len = Some(range.len());
                     let criterion = match &args[pair + 1] {
                         EvalArg::Val(value) => value.clone(),
-                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => return FVal::Err("#VALUE!"),
                     };
                     criteria_ranges.push(range);
                     criteria.push(criterion);
@@ -1684,7 +1786,7 @@ impl<'a> Evaluator<'a> {
             EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                 Ok((*sheet_idx, *r0, *c0, *r1, *c1))
             }
-            EvalArg::Val(_) => Err("#VALUE!"),
+            EvalArg::Val(_) | EvalArg::Array { .. } => Err("#VALUE!"),
         }
     }
 
@@ -1693,6 +1795,7 @@ impl<'a> Evaluator<'a> {
             EvalArg::Range { start: (r0, c0), end: (r1, c1), .. } => {
                 Ok((r1.saturating_sub(*r0) + 1, c1.saturating_sub(*c0) + 1))
             }
+            EvalArg::Array { rows, cols, .. } => Ok((*rows, *cols)),
             EvalArg::Val(_) => Err("#VALUE!"),
         }
     }
@@ -1712,7 +1815,7 @@ impl<'a> Evaluator<'a> {
                         Ok(number) => number,
                         Err(error) => return FVal::Err(error),
                     },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => 1.0,
                 };
                 if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
@@ -1734,7 +1837,7 @@ impl<'a> Evaluator<'a> {
                 if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
                 let match_type = match args.get(2) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => 1,
                 };
                 if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
@@ -1783,7 +1886,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let approximate = match args.get(3) {
                     Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => true,
                 };
                 let vertical = name == "VLOOKUP";
@@ -1832,7 +1935,7 @@ impl<'a> Evaluator<'a> {
         let mut range_shape: Option<(usize, usize)> = None;
         for arg in args {
             match arg {
-                EvalArg::Range { .. } => {
+                EvalArg::Range { .. } | EvalArg::Array { .. } => {
                     let shape = match Self::range_shape(arg) {
                         Ok(shape) => shape,
                         Err(error) => return FVal::Err(error),
@@ -2077,7 +2180,7 @@ impl<'a> Evaluator<'a> {
                 let Some((year, _, _)) = excel_date_parts(serial) else { return Ok(FVal::Err("#NUM!")); };
                 let return_type = match args.get(1) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return Ok(FVal::Err(error)) },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => if name == "WEEKDAY" { 1 } else { 1 },
                 };
                 let day_serial = serial.floor() as i64;
@@ -2657,7 +2760,7 @@ impl<'a> Evaluator<'a> {
                         Ok(number) => number.trunc() as i32,
                         Err(error) => return Ok(FVal::Err(error)),
                     },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => 0,
                 };
                 match value.as_num() {
@@ -2738,7 +2841,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     let count = match args.get(1) {
                         Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 0.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
-                        Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                        Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                         None => 1,
                     };
                     if name == "LEFT" { (0, count) } else { (chars.len().saturating_sub(count), count) }
@@ -2794,7 +2897,7 @@ impl<'a> Evaluator<'a> {
                 let (Some(needle), Some(haystack)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
                 let start = match args.get(2) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 1.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => 1,
                 };
                 let source = haystack.as_text();
@@ -5280,5 +5383,65 @@ mod whole_row_column_reference_tests {
         assert_eq!(workbook.sheets[0].rows[0][3].text, "11");
         assert_eq!(workbook.sheets[0].rows[2][3].text, "15");
         assert_eq!(workbook.sheets[0].rows[8][3].text, "40");
+    }
+}
+
+
+#[cfg(test)]
+mod array_constant_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn aggregate_functions_accept_rectangular_array_constants() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=SUM({1,2;3,4})",
+            "=AVERAGE({1,2;3,4})",
+            "=COUNT({1,\"x\";TRUE,4})",
+            "=COUNTA({1,\"x\";TRUE,4})",
+            "=SUM({1,2,3})",
+            "=IF(FALSE,{1,2},0)",
+            "=ROWS({1,2;3,4})",
+            "=COLUMNS({1,2;3,4})",
+            "=SUMPRODUCT({1,2;3,4},{1,1;1,1})",
+            "=COUNTBLANK({1,\"\";TRUE,4})",
+            "=TEXTJOIN(\"-\",TRUE,{\"a\",\"b\"})",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
+            sheet.formulas.insert((0, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let row = &workbook.sheets[0].rows[0];
+        let expected = ["10", "2.5", "3", "4", "6", "0", "2", "2", "10", "1", "a-b"];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "array constant result at column {col}");
+        }
+    }
+
+    #[test]
+    fn ragged_array_constants_are_rejected_with_parse_diagnostics() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formula = "=SUM({1,2;3})";
+        sheet.set_cell_text_preserve_style(0, 0, formula.to_string());
+        sheet.formulas.insert((0, 0), formula.to_string());
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = super::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.sheet_idx == 0
+                && diagnostic.row == 0
+                && diagnostic.col == 0
+                && matches!(diagnostic.error, super::FormulaError::Parse { .. })
+        }));
     }
 }
