@@ -1643,6 +1643,18 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn resolve_defined_name_reference_range(
+        &self,
+        name: &str,
+    ) -> Option<(usize, (usize, usize), (usize, usize))> {
+        let formula = find_defined_name(self.workbook, self.current_sheet_idx, name)?.formula.clone();
+        let expression = formula.trim().trim_start_matches('=');
+        let tokens = tokenize(expression).ok()?;
+        let (sheet_idx, start, end, consumed) =
+            self.parse_reference_range_tokens(&tokens, 0, self.current_sheet_idx)?;
+        (consumed == tokens.len()).then_some((sheet_idx, start, end))
+    }
+
     fn register_dynamic_range_dependency(
         &mut self,
         sheet_idx: usize,
@@ -1690,6 +1702,12 @@ impl<'a> Evaluator<'a> {
             }
             // INDIRECT also accepts workbook- and sheet-scoped defined names.
             if let [Tok::Ident(name)] = parsed_tokens.as_slice() {
+                if let Some((sheet_idx, start, end)) =
+                    self.resolve_defined_name_reference_range(name)
+                {
+                    self.register_dynamic_range_dependency(sheet_idx, start, end);
+                    return Ok(EvalArg::Range { sheet_idx, start, end });
+                }
                 if let Some(argument) = self.resolve_defined_name_argument(name) {
                     return Ok(argument);
                 }
@@ -1701,8 +1719,8 @@ impl<'a> Evaluator<'a> {
             self.parse_reference_range_tokens(tokens, *pos, self.current_sheet_idx)
                 .or_else(|| {
                     if let Some(Tok::Ident(name)) = tokens.get(*pos) {
-                        if let Some(EvalArg::Range { sheet_idx, start, end }) =
-                            self.resolve_defined_name_argument(name)
+                        if let Some((sheet_idx, start, end)) =
+                            self.resolve_defined_name_reference_range(name)
                         {
                             return Some((sheet_idx, start, end, 1));
                         }
@@ -5889,12 +5907,24 @@ mod defined_name_formula_tests {
         sheet.set_cell_text_preserve_style(0, 1, "=SUM(Revenue)".to_string());
         sheet.formulas.insert((0, 1), "=SUM(Revenue)".to_string());
         workbook.sheets.push(sheet);
-        workbook.risk_info.defined_names.push(DefinedName {
-            name: "Revenue".to_string(),
-            formula: "S!$A$1:$A$2".to_string(),
-            local_sheet_id: None,
-            hidden: false,
-        });
+        workbook.risk_info.defined_names.extend([
+            DefinedName {
+                name: "Revenue".to_string(),
+                formula: "S!$A$1:$A$2".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "FirstCell".to_string(),
+                formula: "S!$A$1".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
+        workbook.sheets[0].set_cell_text_preserve_style(1, 1, "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        workbook.sheets[0].formulas.insert((1, 1), "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        workbook.sheets[0].set_cell_text_preserve_style(2, 1, "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
+        workbook.sheets[0].formulas.insert((2, 1), "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
 
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
@@ -6200,10 +6230,15 @@ mod dynamic_reference_metadata_tests {
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
         assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+        assert_eq!(workbook.sheets[0].rows[1][1].text, "3");
+        assert_eq!(workbook.sheets[0].rows[2][1].text, "TRUE");
         workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
         recalculate_workbook_incremental_with_kind(
             &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
         );
         assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+        assert_eq!(workbook.sheets[0].rows[1][1].text, "10");
+        assert_eq!(workbook.sheets[0].rows[2][1].text, "TRUE");
+        assert_eq!(graph.last_recalculated_count, 2);
     }
 }
