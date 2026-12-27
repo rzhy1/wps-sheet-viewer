@@ -4614,8 +4614,15 @@ fn verify_saved_sheet_metadata(
             }
             for (column_index, expected_px) in layout.col_widths.iter().enumerate() {
                 if layout.hidden_cols.contains(&column_index) { continue; }
+                // from_sheet() 会为没有 BIFF/OOXML 列宽记录的列估算显示宽度。
+                // 估算值只是界面初始布局，不是源文件元数据；除非用户实际调整过，
+                // 否则不能把它写成显式列宽，也不能要求 XLSX 回读出一条 col 记录。
+                let inferred = estimate_col_width(sheet, column_index);
+                let explicit = sheet.col_widths_hint.contains_key(&column_index)
+                    || (*expected_px - inferred).abs() > 0.5;
+                if !explicit { continue; }
                 let actual_width = col_widths.get(&column_index).copied().ok_or_else(|| {
-                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列列宽记录丢失", column_index + 1)
+                    format!("工作表元数据校验失败：工作表 [{name}] 第 {} 列显式列宽记录丢失", column_index + 1)
                 })?;
                 let actual_px = excel_column_width_to_pixels(actual_width);
                 if (actual_px - f64::from(*expected_px)).abs() > 1.5 {
@@ -5433,9 +5440,14 @@ pub fn save_workbook_xlsx_safe(
         let layout = layouts.get(s_idx);
         if let Some(l) = layout {
             for (c, &px) in l.col_widths.iter().enumerate() {
-                // rust_xlsxwriter serializes pixels as character width (px / 7); Excel adds 5 px cell padding.
-                // Subtract that padding here so the displayed width matches the model's pixel width.
-                let width_pixels = (px.round() - 5.0).clamp(11.0, 475.0) as u32;
+                // 没有源列宽记录的列，其值是 from_sheet() 根据内容估算的 UI 初始宽度，
+                // 不是原始文件的列宽元数据。只有源文件显式列宽或用户调整后的值才写入。
+                let inferred = estimate_col_width(sheet, c);
+                if !sheet.col_widths_hint.contains_key(&c) && (px - inferred).abs() <= 0.5 {
+                    continue;
+                }
+                // rust_xlsxwriter 的像素列宽 API 接收显示像素宽度；保留 5px 单元格内边距。
+                let width_pixels = px.round().clamp(16.0, 480.0) as u32;
                 ws.set_column_width_pixels(c as u16, width_pixels)
                     .map_err(|e| format!("设置工作表 [{}] 第 {} 列列宽失败: {e}", sheet.name, c + 1))?;
             }
@@ -7532,6 +7544,10 @@ mod biff8_style_tests {
                     .collect();
                 let mut col_widths: Vec<_> = layout.col_widths.iter()
                     .enumerate()
+                    .filter(|(idx, value)| {
+                        sheet.col_widths_hint.contains_key(idx)
+                            || (**value - estimate_col_width(sheet, *idx)).abs() > 0.5
+                    })
                     .map(|(idx, value)| (idx, *value))
                     .collect();
                 hidden_rows.sort_unstable();
