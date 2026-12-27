@@ -4165,11 +4165,24 @@ impl Drop for TempFileGuard {
 fn saved_cell_matches(
     expected: &CellValue,
     actual: Option<&Data>,
-    require_excel_error: bool,
+    expected_error: Option<&str>,
 ) -> bool {
     let Some(actual) = actual else {
-        return expected.text.is_empty() && expected.kind == CellKind::Empty;
+        return expected_error.is_none()
+            && expected.text.is_empty()
+            && expected.kind == CellKind::Empty;
     };
+
+    if let Some(expected_error) = expected_error {
+        return matches!(actual, Data::Error(error) if {
+            let actual_text = match error {
+                calamine::CellErrorType::GettingData => "#GETTING_DATA".to_string(),
+                _ => error.to_string(),
+            };
+            actual_text == expected_error
+        });
+    }
+
     match expected.kind {
         CellKind::Empty => matches!(actual, Data::Empty) || matches!(actual, Data::String(value) if value.is_empty()),
         CellKind::Text => matches!(actual, Data::String(value) if value == &expected.text),
@@ -4181,7 +4194,7 @@ fn saved_cell_matches(
                 };
                 actual_text == expected.text
             }
-            Data::String(value) if !require_excel_error => value == &expected.text,
+            Data::String(value) => value == &expected.text,
             _ => false,
         },
         CellKind::Bool => matches!(actual, Data::Bool(value) if *value == expected.text.eq_ignore_ascii_case("true")),
@@ -4659,19 +4672,20 @@ fn verify_saved_xlsx(
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
-                let is_error_formula = orig_sheet
+                let expected_error = orig_sheet
                     .formulas
                     .get(&(r, c))
-                    .is_some_and(|formula| is_error_literal_formula(formula));
-                if (cell.text.is_empty() && !is_error_formula)
-                    || (orig_sheet.formulas.contains_key(&(r, c)) && !is_error_formula)
+                    .filter(|formula| is_error_literal_formula(formula))
+                    .map(|formula| formula.trim().trim_start_matches('='));
+                if (cell.text.is_empty() && expected_error.is_none())
+                    || (orig_sheet.formulas.contains_key(&(r, c)) && expected_error.is_none())
                 {
                     continue;
                 }
                 if !saved_cell_matches(
                     cell,
                     range.get_value((r as u32, c as u32)),
-                    is_error_formula,
+                    expected_error,
                 ) {
                     return Err(format!(
                         "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的值或类型发生变化",
@@ -5111,10 +5125,9 @@ fn patch_error_formula_cells_xml(
         match reader.read_event() {
             Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
                 for attribute in element.attributes().flatten() {
-                    let value = attribute
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .map(|value| value.into_owned())
-                        .unwrap_or_default();
+                    let value = std::str::from_utf8(attribute.value.as_ref())
+                        .unwrap_or_default()
+                        .to_string();
                     match attribute.key.as_ref() {
                         "r" => cell_ref = Some(value),
                         "s" => style_id = Some(value),
@@ -7494,11 +7507,11 @@ mod biff8_style_tests {
                 let mut hidden_rows: Vec<_> = sheet.hidden_rows_hint.iter().copied().collect();
                 let mut hidden_cols: Vec<_> = sheet.hidden_cols_hint.iter().copied().collect();
                 let layout = SheetLayoutState::from_sheet(sheet);
-                let row_heights: Vec<_> = layout.row_heights.iter()
+                let mut row_heights: Vec<_> = layout.row_heights.iter()
                     .enumerate()
                     .map(|(idx, value)| (idx, *value))
                     .collect();
-                let col_widths: Vec<_> = layout.col_widths.iter()
+                let mut col_widths: Vec<_> = layout.col_widths.iter()
                     .enumerate()
                     .map(|(idx, value)| (idx, *value))
                     .collect();
@@ -7523,7 +7536,9 @@ mod biff8_style_tests {
                         .filter(|(_, formula)| !is_error_literal_formula(formula))
                         .map(|(&(r, _), _)| r + 1))
                     .chain(sheet.merges.iter().map(|merge| merge.r1 + 1))
-                    .chain(sheet.row_heights_hint.keys().map(|r| r + 1))
+                    .chain(sheet.row_heights_hint.iter()
+                        .filter(|(_, height)| (**height - 24.0).abs() > 1.0)
+                        .map(|(r, _)| r + 1))
                     .chain(sheet.hidden_rows_hint.iter().map(|r| r + 1))
                     .max()
                     .unwrap_or(0);
@@ -7561,8 +7576,17 @@ mod biff8_style_tests {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
                     row.iter().enumerate().filter_map(move |(c, cell)| {
+                        let error_value = sheet.formulas.get(&(r, c))
+                            .filter(|formula| is_error_literal_formula(formula))
+                            .map(|formula| formula.trim().trim_start_matches('=').to_string());
                         (cell.style_idx != 0 || !cell.text.is_empty() || sheet.formulas.contains_key(&(r, c)))
-                            .then(|| (r, c, cell.text.clone(), cell.kind, cell.date_serial))
+                            .then(|| {
+                                if let Some(error_value) = error_value {
+                                    (r, c, error_value, CellKind::Error, None)
+                                } else {
+                                    (r, c, cell.text.clone(), cell.kind, cell.date_serial)
+                                }
+                            })
                     })
                 }).collect::<Vec<_>>();
                 let mut formulas: Vec<_> = sheet.formulas.iter()
