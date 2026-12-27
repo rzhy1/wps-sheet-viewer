@@ -1663,6 +1663,81 @@ impl<'a> Evaluator<'a> {
 
     fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, FormulaError> {
         match name {
+            "ADDRESS" => {
+                if !(2..=5).contains(&args.len()) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let (Some(row_arg), Some(col_arg)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let (Ok(row_value), Ok(col_value)) = (row_arg.as_num(), col_arg.as_num()) else {
+                    return Ok(FVal::Err("#VALUE!"));
+                };
+                let row = row_value.trunc();
+                let col = col_value.trunc();
+                if !(1.0..=1_048_576.0).contains(&row) || !(1.0..=16_384.0).contains(&col) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let abs_num = match args.get(2) {
+                    Some(EvalArg::Val(value)) => value.as_num().unwrap_or(1.0).trunc() as i32,
+                    None => 1,
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                if !(1..=4).contains(&abs_num) {
+                    return Ok(FVal::Err("#VALUE!"));
+                }
+                let a1 = match args.get(3) {
+                    Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
+                    None => true,
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                let sheet_text = match args.get(4) {
+                    Some(EvalArg::Val(value)) => value.as_text(),
+                    None => String::new(),
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                let address = if a1 {
+                    let column_name = excel_column_name(col as usize);
+                    let column_part = if matches!(abs_num, 1 | 3) {
+                        format!("${column_name}")
+                    } else {
+                        column_name
+                    };
+                    let row_part = if matches!(abs_num, 1 | 2) {
+                        format!("${row:.0}")
+                    } else {
+                        format!("{row:.0}")
+                    };
+                    format!("{column_part}{row_part}")
+                } else {
+                    let (base_row, base_col) = self.current_formula
+                        .map(|(_, r, c)| (r as f64 + 1.0, c as f64 + 1.0))
+                        .unwrap_or((1.0, 1.0));
+                    let row_part = if matches!(abs_num, 1 | 2) {
+                        format!("R{row:.0}")
+                    } else {
+                        format!("R[{:.0}]", row - base_row)
+                    };
+                    let col_part = if matches!(abs_num, 1 | 3) {
+                        format!("C{col:.0}")
+                    } else {
+                        format!("C[{:.0}]", col - base_col)
+                    };
+                    format!("{row_part}{col_part}")
+                };
+                if sheet_text.is_empty() {
+                    Ok(FVal::Text(address))
+                } else {
+                    let quoted = sheet_text.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                        && sheet_text.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.'));
+                    let sheet = if quoted {
+                        sheet_text
+                    } else {
+                        format!("'{}'", sheet_text.replace('\'', "''"))
+                    };
+                    Ok(FVal::Text(format!("{sheet}!{address}")))
+                }
+            }
             "DATEDIF" => {
                 if args.len()!=3 {return Ok(FVal::Err("#VALUE!"));}
                 let (Some(start),Some(end),Some(unit))=(scalar_arg(&args,0),scalar_arg(&args,1),scalar_arg(&args,2)) else{return Ok(FVal::Err("#VALUE!"));};
@@ -2748,6 +2823,16 @@ impl<'a> Evaluator<'a> {
             _ => Err(FormulaError::Unsupported { feature: format!("函数 {name} 尚未实现或当前参数形式不受支持") }),
         }
     }
+}
+
+fn excel_column_name(mut column: usize) -> String {
+    let mut name = Vec::new();
+    while column > 0 {
+        let digit = (column - 1) % 26;
+        name.push((b'A' + digit as u8) as char);
+        column = (column - 1) / 26;
+    }
+    name.iter().rev().collect()
 }
 
 fn format_grouped_number(value: f64, decimals: usize, commas: bool) -> String {
