@@ -5370,3 +5370,56 @@ mod whole_row_column_reference_tests {
         assert_eq!(workbook.sheets[0].rows[8][3].text, "40");
     }
 }
+
+
+#[cfg(test)]
+mod array_constant_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn aggregate_functions_accept_rectangular_array_constants() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=SUM({1,2;3,4})",
+            "=AVERAGE({1,2;3,4})",
+            "=COUNT({1,\"x\";TRUE,4})",
+            "=COUNTA({1,\"x\";TRUE,4})",
+            "=SUM({1,2,3})",
+            "=IF(FALSE,{1,2},0)",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
+            sheet.formulas.insert((0, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let row = &workbook.sheets[0].rows[0];
+        let expected = ["10", "2.5", "3", "4", "6", "0"];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "array constant result at column {col}");
+        }
+    }
+
+    #[test]
+    fn ragged_array_constants_are_rejected_with_parse_diagnostics() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formula = "=SUM({1,2;3})";
+        sheet.set_cell_text_preserve_style(0, 0, formula.to_string());
+        sheet.formulas.insert((0, 0), formula.to_string());
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = super::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.formula == formula
+                && matches!(diagnostic.error, super::FormulaError::Parse { .. })
+        }));
+    }
+}
