@@ -5549,6 +5549,18 @@ pub fn save_workbook_xlsx_safe(
 
         for (&(r, c), formula_str) in &sheet.formulas {
             if is_error_literal_formula(formula_str) {
+                // 公式坐标可能超出 Calamine 返回的 used range；即使 rows 中没有该单元格，
+                // 也必须创建 XML 错误单元格，后续才能恢复为 t="e"。
+                let in_rows = sheet.rows.get(r).and_then(|row| row.get(c)).is_some();
+                if !in_rows {
+                    if r >= 1_048_576 || c >= 16_384 {
+                        return Err(format!("工作表 [{}] 的错误公式坐标超出 XLSX 行列上限", sheet.name));
+                    }
+                    let fmt = compiled_formats.first().unwrap_or(&fallback_format);
+                    let error_value = formula_str.trim().trim_start_matches('=');
+                    ws.write_with_format(r as u32, c as u16, error_value, fmt)
+                        .map_err(|e| format!("写入范围外 Excel 错误值失败: {e}"))?;
+                }
                 continue;
             }
             if r >= 1_048_576 || c >= 16_384 {
