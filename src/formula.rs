@@ -444,27 +444,23 @@ fn is_function_call(tokens: &[Tok], pos: usize) -> bool {
 fn extract_static_dependencies(
     workbook: &WorkbookData,
     formula_key: CellKey,
-    formula: &str,
+    tokens: &[Tok],
     dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &mut HashSet<RangeDependency>,
 ) {
-    let expr = formula.trim().trim_start_matches('=');
-    let Ok(tokens) = tokenize(expr) else {
-        return;
-    };
 
     let mut pos = 0usize;
     while pos < tokens.len() {
-        if is_function_call(&tokens, pos) {
+        if is_function_call(tokens, pos) {
             pos += 1;
             continue;
         }
 
-        match parse_reference_tokens(workbook, &tokens, pos, formula_key.0) {
+        match parse_reference_tokens(workbook, tokens, pos, formula_key.0) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 let end_pos = pos + consumed;
                 if tokens.get(end_pos) == Some(&Tok::Colon) {
-                    match parse_reference_tokens(workbook, &tokens, end_pos + 1, sheet_idx) {
+                    match parse_reference_tokens(workbook, tokens, end_pos + 1, sheet_idx) {
                         RefParse::Valid {
                             sheet_idx: end_sheet,
                             row: end_row,
@@ -585,6 +581,8 @@ pub struct FormulaDependencyGraph {
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
     cache: HashMap<CellKey, Result<FVal, FormulaError>>,
+    /// Formula-text keyed token cache shared by static dependency scanning and evaluation.
+    token_cache: HashMap<String, Result<Vec<Tok>, FormulaError>>,
     valid: bool,
     last_recalculated_count: usize,
 }
@@ -594,6 +592,7 @@ struct Evaluator<'a> {
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
     cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
+    token_cache: &'a mut HashMap<String, Result<Vec<Tok>, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
     visiting: &'a mut HashSet<CellKey>,
@@ -690,7 +689,15 @@ impl<'a> Evaluator<'a> {
 
     fn eval_formula_str(&mut self, formula: &str) -> EvalOutcome {
         let expr = formula.trim().trim_start_matches('=');
-        let tokens = match tokenize(expr) {
+        let tokenized = match self.token_cache.get(expr) {
+            Some(cached) => cached.clone(),
+            None => {
+                let tokenized = tokenize(expr);
+                self.token_cache.insert(expr.to_string(), tokenized.clone());
+                tokenized
+            }
+        };
+        let tokens = match tokenized {
             Ok(tokens) => tokens,
             Err(error) => return EvalOutcome::Unsupported(error),
         };
@@ -3002,6 +3009,7 @@ pub fn recalculate_workbook_with_graph(
         .collect();
 
     graph.cache.clear();
+    graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
     graph.dependents.clear();
@@ -3013,13 +3021,24 @@ pub fn recalculate_workbook_with_graph(
             .get(sheet_idx)
             .and_then(|sheet| sheet.formulas.get(&(row, col)))
         {
-            extract_static_dependencies(
-                workbook,
-                (sheet_idx, row, col),
-                formula,
-                &mut graph.static_dependents,
-                &mut graph.static_range_dependents,
-            );
+            let expr = formula.trim().trim_start_matches('=');
+            let tokenized = match graph.token_cache.get(expr) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let tokenized = tokenize(expr);
+                    graph.token_cache.insert(expr.to_string(), tokenized.clone());
+                    tokenized
+                }
+            };
+            if let Ok(tokens) = tokenized {
+                extract_static_dependencies(
+                    workbook,
+                    (sheet_idx, row, col),
+                    &tokens,
+                    &mut graph.static_dependents,
+                    &mut graph.static_range_dependents,
+                );
+            }
         }
     }
 
@@ -3031,12 +3050,13 @@ pub fn recalculate_workbook_with_graph(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
+            token_cache,
             dependents,
             range_dependents,
             visiting: &mut visiting,
@@ -4315,6 +4335,7 @@ mod formula_change_kind_tests {
         // dependency chain, while the evaluator's explicit depth guard must
         // stop recursion safely before exhausting the Windows thread stack.
         let mut cache = HashMap::new();
+        let mut token_cache = HashMap::new();
         let mut dependents = HashMap::new();
         let mut range_dependents = HashSet::new();
         let mut visiting = HashSet::new();
@@ -4323,6 +4344,7 @@ mod formula_change_kind_tests {
             current_sheet_idx: 0,
             current_formula: None,
             cache: &mut cache,
+            token_cache: &mut token_cache,
             dependents: &mut dependents,
             range_dependents: &mut range_dependents,
             visiting: &mut visiting,
