@@ -6074,7 +6074,10 @@ mod tests {
         sheet.name = "Sheet1".to_string();
         sheet.rows = vec![vec![CellValue::infer_from_text("data".to_string())]];
         sheet.col_count = 1;
-        sheet.row_heights_hint.insert(10, 48.0);
+        // 20.0px / 20.2px are close to the XLSX writer's 15pt default and
+        // were previously omitted from sheetData even though BIFF stores them explicitly.
+        sheet.row_heights_hint.insert(10, 20.0);
+        sheet.row_heights_hint.insert(12, 20.2);
         let workbook = WorkbookData {
             file_name: "tail_row_height.et".to_string(),
             source_format: SourceFormat::EtOle2,
@@ -6085,8 +6088,12 @@ mod tests {
 
         save_workbook_xlsx_safe(&workbook, &layouts, &path, false).unwrap();
         let reopened = load_spreadsheet(&path).unwrap();
-        let actual = reopened.sheets[0].row_heights_hint.get(&10).copied();
-        assert!(actual.is_some_and(|height| (height - 48.0).abs() < 0.1), "tail row height was not preserved: {actual:?}");
+        let actual_10 = reopened.sheets[0].row_heights_hint.get(&10).copied();
+        let actual_12 = reopened.sheets[0].row_heights_hint.get(&12).copied();
+        assert!(actual_10.is_some_and(|height| (height - 20.0).abs() < 0.1),
+            "15pt default-like tail row height was not preserved: {actual_10:?}");
+        assert!(actual_12.is_some_and(|height| (height - 20.2).abs() < 0.1),
+            "15.15pt default-like tail row height was not preserved: {actual_12:?}");
         let _ = std::fs::remove_file(&path);
     }
 
