@@ -146,6 +146,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     const MAX_FORMULA_BYTES: usize = 64 * 1024;
     const MAX_TOKENS: usize = 10_000;
     const MAX_PAREN_DEPTH: usize = 128;
+    const MAX_OPERATOR_RECURSION_DEPTH: usize = 128;
     if expr.len() > MAX_FORMULA_BYTES {
         return Err(FormulaError::Unsupported { feature: "公式长度超过 64 KiB 限制".to_string() });
     }
@@ -153,6 +154,8 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     let chars: Vec<char> = expr.chars().collect();
     let mut i = 0;
     let mut paren_depth = 0usize;
+    let mut unary_depth = 0usize;
+    let mut power_depth = 0usize;
 
     while i < chars.len() {
         let c = chars[i];
@@ -323,15 +326,60 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
             if tokens.len() > MAX_TOKENS {
                 return Err(FormulaError::Unsupported { feature: "公式 token 数超过 10,000 限制".to_string() });
             }
+            let token_index = tokens.len() - 1;
             match last {
                 Tok::LParen => {
                     paren_depth += 1;
+                    unary_depth = 0;
+                    power_depth = 0;
                     if paren_depth > MAX_PAREN_DEPTH {
                         return Err(FormulaError::Unsupported { feature: "公式括号嵌套超过 128 层限制".to_string() });
                     }
                 }
-                Tok::RParen => paren_depth = paren_depth.saturating_sub(1),
-                _ => {}
+                Tok::RParen => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
+                Tok::Comma => {
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
+                Tok::Plus | Tok::Minus => {
+                    let unary_context = token_index == 0 || matches!(
+                        tokens.get(token_index - 1),
+                        Some(Tok::LParen | Tok::Comma | Tok::Plus | Tok::Minus | Tok::Star |
+                            Tok::Slash | Tok::Caret | Tok::Amp | Tok::Eq | Tok::Ne | Tok::Lt |
+                            Tok::Le | Tok::Gt | Tok::Ge | Tok::Colon)
+                    );
+                    if unary_context {
+                        unary_depth += 1;
+                        if unary_depth > MAX_OPERATOR_RECURSION_DEPTH {
+                            return Err(FormulaError::Unsupported {
+                                feature: "连续一元运算符嵌套超过 128 层限制".to_string(),
+                            });
+                        }
+                    } else {
+                        unary_depth = 0;
+                        power_depth = 0;
+                    }
+                }
+                Tok::Caret => {
+                    power_depth += 1;
+                    unary_depth = 0;
+                    if power_depth > MAX_OPERATOR_RECURSION_DEPTH {
+                        return Err(FormulaError::Unsupported {
+                            feature: "连续幂运算嵌套超过 128 层限制".to_string(),
+                        });
+                    }
+                }
+                Tok::Num(_) | Tok::Str(_) | Tok::Ident(_) | Tok::QuotedIdent(_) | Tok::RefError => {
+                    unary_depth = 0;
+                }
+                _ => {
+                    unary_depth = 0;
+                    power_depth = 0;
+                }
             }
         }
     }
@@ -4263,6 +4311,23 @@ mod formula_change_kind_tests {
         recalculate_workbook_with_graph(&mut w,&mut g);
         assert!(matches!(w.sheets[i].rows[0][0].text.as_str(),"#NUM!"|"10000"));
     }
+
+    #[test]
+    fn one_hundred_thousand_cell_dependency_chain_does_not_overflow_the_stack() {
+        let mut w = WorkbookData::default();
+        let i = sheet(&mut w);
+        for row in 0..100_000 {
+            let f = if row == 99_999 {
+                "=1".to_string()
+            } else {
+                format!("=A{}+1", row + 2)
+            };
+            formula(&mut w.sheets[i], row, 0, &f);
+        }
+        let mut g = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut w, &mut g);
+        assert!(matches!(w.sheets[i].rows[0][0].text.as_str(), "#NUM!" | "100000"));
+    }
 }
 
 
@@ -4386,6 +4451,24 @@ mod formula_diagnostic_tests {
                 expected: "有效表达式或闭合括号".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn unary_operator_recursion_is_rejected_before_parser_recursion() {
+        let formula = format!("={}1", "-".repeat(129));
+        assert!(matches!(
+            diagnose(&formula),
+            FormulaError::Unsupported { feature } if feature.contains("一元运算符")
+        ));
+    }
+
+    #[test]
+    fn power_operator_recursion_is_rejected_before_parser_recursion() {
+        let formula = format!("=1{}", "^1".repeat(129));
+        assert!(matches!(
+            diagnose(&formula),
+            FormulaError::Unsupported { feature } if feature.contains("幂运算")
+        ));
     }
 }
 
