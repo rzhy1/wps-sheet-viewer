@@ -929,6 +929,14 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
+                        let value = self.parse_reference_metadata_function(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        return Ok(value);
+                    }
                     if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE") {
                         let value = self.parse_lazy_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
@@ -1157,6 +1165,79 @@ impl<'a> Evaluator<'a> {
                 }
             }
             _ => Err(FormulaError::Unsupported { feature: format!("惰性函数 {name} 尚未实现") }),
+        }
+    }
+
+    fn parse_reference_metadata_function(
+        &mut self,
+        name: &str,
+        tokens: &[Tok],
+        pos: &mut usize,
+    ) -> Result<FVal, FormulaError> {
+        if tokens.get(*pos) == Some(&Tok::RParen) {
+            return match (name, self.current_formula) {
+                ("ROW", Some((_, row, _))) => Ok(FVal::Num((row + 1) as f64)),
+                ("COLUMN", Some((_, _, col))) => Ok(FVal::Num((col + 1) as f64)),
+                _ => Ok(FVal::Err("#VALUE!")),
+            };
+        }
+
+        let first = *pos;
+        let (sheet_idx, start_ref, end_ref, consumed) =
+            match self.parse_reference_at(tokens, first, self.current_sheet_idx) {
+                RefParse::Valid { sheet_idx, row, col, consumed } => {
+                    let mut end_ref = (row, col);
+                    let mut total_consumed = consumed;
+                    let colon_pos = first + consumed;
+                    if tokens.get(colon_pos) == Some(&Tok::Colon) {
+                        match self.parse_reference_at(tokens, colon_pos + 1, sheet_idx) {
+                            RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
+                                if end_sheet == sheet_idx => {
+                                    end_ref = (end_row, end_col);
+                                    total_consumed += 1 + end_consumed;
+                                }
+                            _ => return Ok(FVal::Err("#REF!")),
+                        }
+                    }
+                    (sheet_idx, (row, col), end_ref, total_consumed)
+                }
+                RefParse::MissingSheet { consumed } => {
+                    *pos += consumed;
+                    if tokens.get(*pos) == Some(&Tok::Colon) {
+                        *pos += 1;
+                        if let RefParse::Valid { consumed, .. } | RefParse::MissingSheet { consumed } =
+                            self.parse_reference_at(tokens, *pos, self.current_sheet_idx) {
+                            *pos += consumed;
+                        }
+                    }
+                    return if matches!(name, "ISREF" | "ISFORMULA") {
+                        Ok(FVal::Bool(false))
+                    } else {
+                        Ok(FVal::Err("#REF!"))
+                    };
+                }
+                RefParse::NotRef => {
+                    let _ = self.parse_cmp(tokens, pos)?;
+                    return if matches!(name, "ISREF" | "ISFORMULA") {
+                        Ok(FVal::Bool(false))
+                    } else {
+                        Ok(FVal::Err("#VALUE!"))
+                    };
+                }
+            };
+        *pos = first + consumed;
+        let start = (start_ref.0.min(end_ref.0), start_ref.1.min(end_ref.1));
+        let end = (start_ref.0.max(end_ref.0), start_ref.1.max(end_ref.1));
+
+        match name {
+            "ISREF" => Ok(FVal::Bool(true)),
+            "ISFORMULA" => Ok(FVal::Bool(self.workbook.sheets.get(sheet_idx)
+                .is_some_and(|sheet| sheet.formulas.contains_key(&start)))),
+            "ROW" => Ok(FVal::Num((start.0 + 1) as f64)),
+            "COLUMN" => Ok(FVal::Num((start.1 + 1) as f64)),
+            "ROWS" => Ok(FVal::Num((end.0 - start.0 + 1) as f64)),
+            "COLUMNS" => Ok(FVal::Num((end.1 - start.1 + 1) as f64)),
+            _ => Ok(FVal::Err("#VALUE!")),
         }
     }
 
