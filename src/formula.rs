@@ -7036,3 +7036,49 @@ mod reference_metadata_function_tests {
         assert_eq!(rows[0][10].text, "FALSE");
     }
 }
+
+
+#[cfg(test)]
+mod text_format_compatibility_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn text_supports_common_date_time_currency_percent_and_scientific_formats() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=TEXT(45292,\"yyyy-mm-dd\")",
+            "=TEXT(45292,\"mm/dd/yyyy\")",
+            "=TEXT(0.5,\"h:mm AM/PM\")",
+            "=TEXT(0.75,\"hh:mm:ss\")",
+            "=TEXT(1234.5,\"$#,##0.00\")",
+            "=TEXT(0.125,\"0.0%\")",
+            "=TEXT(-1234.5,\"(#,##0.00)\")",
+            "=TEXT(1234.5,\"0.00E+00\")",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(0, col, (*formula).to_string());
+            sheet.formulas.insert((0, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let row = &workbook.sheets[0].rows[0];
+        let expected = [
+            "2024-01-01",
+            "01/01/2024",
+            "12:00 PM",
+            "18:00:00",
+            "$1,234.50",
+            "12.5%",
+            "(1,234.50)",
+            "1.23E+03",
+        ];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "TEXT format result at column {col}");
+        }
+    }
+}
