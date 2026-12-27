@@ -406,6 +406,46 @@ enum RefParse {
 type CellKey = (usize, usize, usize);
 type RangeDependency = (CellKey, usize, usize, usize, usize, usize);
 type RangeIndex = HashMap<usize, BTreeMap<usize, Vec<RangeDependency>>>;
+/// 遍历矩形范围内实际存储的单元格坐标。仅缓存每个命中行的末列，不构造可能极大的逐单元格坐标数组。
+struct SparseRangeIter {
+    rows: std::vec::IntoIter<(usize, usize)>,
+    start_col: usize,
+    current: Option<(usize, usize, usize)>,
+}
+
+impl SparseRangeIter {
+    fn new(rows: &[Vec<CellValue>], start: (usize, usize), end: (usize, usize)) -> Self {
+        let row_count = end.0.saturating_sub(start.0).saturating_add(1);
+        let row_bounds = rows.iter().enumerate()
+            .skip(start.0)
+            .take(row_count)
+            .filter_map(|(row, values)| {
+                let last_col = end.1.min(values.len().saturating_sub(1));
+                (!values.is_empty() && start.1 <= last_col).then_some((row, last_col))
+            })
+            .collect::<Vec<_>>();
+        Self { rows: row_bounds.into_iter(), start_col: start.1, current: None }
+    }
+}
+
+impl Iterator for SparseRangeIter {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((row, col, last_col)) = self.current {
+                if col <= last_col {
+                    self.current = Some((row, col.saturating_add(1), last_col));
+                    return Some((row, col));
+                }
+                self.current = None;
+            }
+            let (row, last_col) = self.rows.next()?;
+            self.current = Some((row, self.start_col, last_col));
+        }
+    }
+}
+
 
 fn index_range_dependency(index: &mut RangeIndex, dependency: RangeDependency) {
     index.entry(dependency.1).or_default().entry(dependency.2).or_default().push(dependency);
@@ -1185,16 +1225,8 @@ impl<'a> Evaluator<'a> {
                 },
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
                     // 聚合函数只需实际存储的单元格；不再扫描 A1:A1048576 的百万个空位。
-                    let coords: Vec<(usize, usize)> = {
-                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                        sheet.rows.iter().enumerate()
-                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
-                            .flat_map(|(row, values)| {
-                                let last = (*c1).min(values.len().saturating_sub(1));
-                                if values.is_empty() || *c0 > last { Vec::new() }
-                                else { (*c0..=last).map(|col| (row, col)).collect() }
-                            }).collect()
-                    };
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
+                    let coords = SparseRangeIter::new(&sheet.rows, (*r0, *c0), (*r1, *c1));
                     for (row, col) in coords {
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
@@ -1215,19 +1247,11 @@ impl<'a> Evaluator<'a> {
             match arg {
                 EvalArg::Val(v) => vals.push(v.clone()),
                 EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                    let coords: Vec<(usize, usize)> = {
-                        let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
-                            vals.push(FVal::Err("#REF!"));
-                            continue;
-                        };
-                        sheet.rows.iter().enumerate()
-                            .filter(|(row, _)| *row >= *r0 && *row <= *r1)
-                            .flat_map(|(row, values)| {
-                                let last = (*c1).min(values.len().saturating_sub(1));
-                                if values.is_empty() || *c0 > last { Vec::new() }
-                                else { (*c0..=last).map(|col| (row, col)).collect() }
-                            }).collect()
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                        vals.push(FVal::Err("#REF!"));
+                        continue;
                     };
+                    let coords = SparseRangeIter::new(&sheet.rows, (*r0, *c0), (*r1, *c1));
                     for (row, col) in coords {
                         let value = self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
