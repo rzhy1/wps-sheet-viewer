@@ -1075,6 +1075,14 @@ impl<'a> Evaluator<'a> {
                 if t.get(*p) == Some(&Tok::LParen) {
                     *p += 1;
                     let upper = name.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "OFFSET" | "INDIRECT") {
+                        let argument = self.parse_dynamic_reference_function_after_open(&upper, t, p)?;
+                        if t.get(*p) != Some(&Tok::RParen) {
+                            return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                        }
+                        *p += 1;
+                        return self.eval_reference_arg_scalar(argument);
+                    }
                     if matches!(upper.as_str(), "ROWS" | "COLUMNS")
                         && t.get(*p) == Some(&Tok::LBrace)
                     {
@@ -1345,6 +1353,50 @@ impl<'a> Evaluator<'a> {
             };
         }
 
+        // OFFSET / INDIRECT produce references, so reference metadata functions
+        // must inspect the reference itself instead of its implicit-intersection value.
+        if is_function_call(tokens, *pos) {
+            if let Some(Tok::Ident(function_name)) = tokens.get(*pos) {
+                let function_name = function_name.to_ascii_uppercase();
+                if matches!(function_name.as_str(), "OFFSET" | "INDIRECT") {
+                    *pos += 2;
+                    let argument = self.parse_dynamic_reference_function_after_open(
+                        &function_name, tokens, pos,
+                    )?;
+                    if tokens.get(*pos) != Some(&Tok::RParen) {
+                        return Err(FormulaError::Parse {
+                            pos: *pos,
+                            expected: "动态引用函数右括号 ')'".to_string(),
+                        });
+                    }
+                    *pos += 1;
+                    return Ok(match argument {
+                        EvalArg::Range { sheet_idx, start, end } => match name {
+                            "ISREF" => FVal::Bool(true),
+                            "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(sheet_idx)
+                                .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                            "ROW" => FVal::Num((start.0 + 1) as f64),
+                            "COLUMN" => FVal::Num((start.1 + 1) as f64),
+                            "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
+                            "COLUMNS" => FVal::Num((end.1 - start.1 + 1) as f64),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                        EvalArg::Array { rows, cols, .. } => match name {
+                            "ISREF" | "ISFORMULA" => FVal::Bool(false),
+                            "ROWS" => FVal::Num(rows as f64),
+                            "COLUMNS" => FVal::Num(cols as f64),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                        EvalArg::Val(FVal::Err(error)) => FVal::Err(error),
+                        EvalArg::Val(_) => match name {
+                            "ISREF" | "ISFORMULA" => FVal::Bool(false),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                    });
+                }
+            }
+        }
+
         let first = *pos;
         let parsed = self.parse_reference_at(tokens, first, self.current_sheet_idx);
         let (sheet_idx, start_ref, end_ref, consumed) = match parsed {
@@ -1544,7 +1596,234 @@ impl<'a> Evaluator<'a> {
         Some(EvalArg::Range { sheet_idx, start, end })
     }
 
+
+    fn parse_reference_range_tokens(
+        &self,
+        tokens: &[Tok],
+        pos: usize,
+        default_sheet: usize,
+    ) -> Option<(usize, (usize, usize), (usize, usize), usize)> {
+        let first = self.parse_reference_at(tokens, pos, default_sheet);
+        match first {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let mut end = (row, col);
+                let mut total = consumed;
+                if tokens.get(pos + consumed) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                        RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: n }
+                            if end_sheet == sheet_idx => {
+                                end = (end_row, end_col);
+                                total += 1 + n;
+                            }
+                        _ => return None,
+                    }
+                }
+                Some((sheet_idx, (row.min(end.0), col.min(end.1)),
+                    (row.max(end.0), col.max(end.1)), total))
+            }
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+                match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                    RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: n }
+                        if end_sheet == sheet_idx => Some((sheet_idx, (0, col.min(end_col)),
+                            (1_048_575, col.max(end_col)), consumed + 1 + n)),
+                    _ => None,
+                }
+            }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                if tokens.get(pos + consumed) != Some(&Tok::Colon) { return None; }
+                match self.parse_reference_at(tokens, pos + consumed + 1, sheet_idx) {
+                    RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: n }
+                        if end_sheet == sheet_idx => Some((sheet_idx, (row.min(end_row), 0),
+                            (row.max(end_row), 16_383), consumed + 1 + n)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_defined_name_reference_range(
+        &self,
+        name: &str,
+    ) -> Option<(usize, (usize, usize), (usize, usize))> {
+        let formula = find_defined_name(self.workbook, self.current_sheet_idx, name)?.formula.clone();
+        let expression = formula.trim().trim_start_matches('=');
+        let tokens = tokenize(expression).ok()?;
+        let (sheet_idx, start, end, consumed) =
+            self.parse_reference_range_tokens(&tokens, 0, self.current_sheet_idx)?;
+        (consumed == tokens.len()).then_some((sheet_idx, start, end))
+    }
+
+    fn register_dynamic_range_dependency(
+        &mut self,
+        sheet_idx: usize,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) {
+        if let Some(formula) = self.current_formula {
+            let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+            if self.range_dependents.insert(dependency) {
+                index_range_dependency(self.range_index, dependency);
+            }
+        }
+    }
+
+    fn parse_dynamic_reference_function_after_open(
+        &mut self,
+        name: &str,
+        tokens: &[Tok],
+        pos: &mut usize,
+    ) -> Result<EvalArg, FormulaError> {
+        if name == "INDIRECT" {
+            let reference = self.parse_cmp(tokens, pos)?;
+            let reference_text = reference.as_text();
+            if tokens.get(*pos) == Some(&Tok::Comma) {
+                *pos += 1;
+                let mode = self.parse_cmp(tokens, pos)?;
+                if !mode.as_bool().unwrap_or(false) {
+                    return Err(FormulaError::Unsupported {
+                        feature: "INDIRECT 的 R1C1 引用模式".to_string(),
+                    });
+                }
+            }
+            let parsed_tokens = match tokenize(&reference_text) {
+                Ok(parsed) => parsed,
+                Err(_) => return Ok(EvalArg::Val(FVal::Err("#REF!"))),
+            };
+            if let Some((sheet_idx, start, end, consumed)) =
+                self.parse_reference_range_tokens(&parsed_tokens, 0, self.current_sheet_idx)
+            {
+                if consumed != parsed_tokens.len() {
+                    return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                }
+                self.register_dynamic_range_dependency(sheet_idx, start, end);
+                return Ok(EvalArg::Range { sheet_idx, start, end });
+            }
+            // INDIRECT also accepts workbook- and sheet-scoped defined names.
+            if let [Tok::Ident(name)] = parsed_tokens.as_slice() {
+                if let Some((sheet_idx, start, end)) =
+                    self.resolve_defined_name_reference_range(name)
+                {
+                    self.register_dynamic_range_dependency(sheet_idx, start, end);
+                    return Ok(EvalArg::Range { sheet_idx, start, end });
+                }
+                if let Some(argument) = self.resolve_defined_name_argument(name) {
+                    return Ok(argument);
+                }
+            }
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        }
+
+        let base_reference =
+            self.parse_reference_range_tokens(tokens, *pos, self.current_sheet_idx)
+                .or_else(|| {
+                    if let Some(Tok::Ident(name)) = tokens.get(*pos) {
+                        if let Some((sheet_idx, start, end)) =
+                            self.resolve_defined_name_reference_range(name)
+                        {
+                            return Some((sheet_idx, start, end, 1));
+                        }
+                    }
+                    None
+                });
+        let Some((sheet_idx, base_start, base_end, consumed)) = base_reference else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        *pos += consumed;
+        if tokens.get(*pos) != Some(&Tok::Comma) {
+            return Err(FormulaError::Parse {
+                pos: *pos,
+                expected: "OFFSET 的行偏移参数 ','".to_string(),
+            });
+        }
+        *pos += 1;
+        let row_value = self.parse_cmp(tokens, pos)?;
+        if tokens.get(*pos) != Some(&Tok::Comma) {
+            return Err(FormulaError::Parse {
+                pos: *pos,
+                expected: "OFFSET 的列偏移参数 ','".to_string(),
+            });
+        }
+        *pos += 1;
+        let col_value = self.parse_cmp(tokens, pos)?;
+        let to_offset = |value: &FVal| -> Option<i64> {
+            let number = value.as_num().ok()?;
+            if !number.is_finite() || number < i64::MIN as f64 || number > i64::MAX as f64 {
+                return None;
+            }
+            Some(number.trunc() as i64)
+        };
+        let (Some(row_offset), Some(col_offset)) = (to_offset(&row_value), to_offset(&col_value)) else {
+            return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+        };
+
+        let mut height = (base_end.0 - base_start.0 + 1) as i64;
+        let mut width = (base_end.1 - base_start.1 + 1) as i64;
+        if tokens.get(*pos) == Some(&Tok::Comma) {
+            *pos += 1;
+            let height_value = self.parse_cmp(tokens, pos)?;
+            let Some(value) = to_offset(&height_value) else {
+                return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+            };
+            height = value;
+            if tokens.get(*pos) == Some(&Tok::Comma) {
+                *pos += 1;
+                let width_value = self.parse_cmp(tokens, pos)?;
+                let Some(value) = to_offset(&width_value) else {
+                    return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+                };
+                width = value;
+            }
+        }
+        if height <= 0 || width <= 0 {
+            return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+        }
+        let Some(start_row) = (base_start.0 as i64).checked_add(row_offset) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(start_col) = (base_start.1 as i64).checked_add(col_offset) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(end_row) = start_row.checked_add(height - 1) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        let Some(end_col) = start_col.checked_add(width - 1) else {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        };
+        if start_row < 0 || start_col < 0 || end_row >= 1_048_576 || end_col >= 16_384 {
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+        }
+        let start = (start_row as usize, start_col as usize);
+        let end = (end_row as usize, end_col as usize);
+        self.register_dynamic_range_dependency(sheet_idx, start, end);
+        Ok(EvalArg::Range { sheet_idx, start, end })
+    }
+
+    fn eval_reference_arg_scalar(&mut self, argument: EvalArg) -> Result<FVal, FormulaError> {
+        match argument {
+            EvalArg::Val(value) => Ok(value),
+            EvalArg::Range { sheet_idx, start, .. } => self.eval_cell(sheet_idx, start.0, start.1)
+                .or_else(|_| Ok(self.raw_cell_to_fval(sheet_idx, start.0, start.1))),
+            EvalArg::Array { values, .. } => Ok(values.into_iter().next().unwrap_or(FVal::Empty)),
+        }
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
+        if is_function_call(t, *p) {
+            if let Some(Tok::Ident(name)) = t.get(*p) {
+                let upper = name.to_ascii_uppercase();
+                if matches!(upper.as_str(), "OFFSET" | "INDIRECT") {
+                    *p += 2;
+                    let argument = self.parse_dynamic_reference_function_after_open(&upper, t, p)?;
+                    if t.get(*p) != Some(&Tok::RParen) {
+                        return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
+                    }
+                    *p += 1;
+                    return Ok(argument);
+                }
+            }
+        }
         if t.get(*p) == Some(&Tok::LBrace) {
             return self.parse_array_constant(t, p);
         }
@@ -5261,10 +5540,10 @@ mod formula_diagnostic_tests {
     }
 
     #[test]
-    fn known_but_unimplemented_function_is_reported_as_unsupported() {
+    fn indirect_r1c1_mode_is_reported_as_unsupported() {
         assert!(matches!(
-            diagnose("=OFFSET(A1,1,1)"),
-            FormulaError::Unsupported { feature } if feature.contains("OFFSET")
+            diagnose("=INDIRECT(\"R1C1\",FALSE)"),
+            FormulaError::Unsupported { feature } if feature.contains("R1C1")
         ));
     }
 
@@ -5782,5 +6061,184 @@ mod lookup_borrow_regression_tests {
         for (col, wanted) in expected.iter().enumerate() {
             assert_eq!(row[col].text, *wanted, "lookup result at column {col}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod offset_indirect_reference_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn offset_and_indirect_can_supply_ranges_to_aggregate_functions() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        let other = add_sheet(&mut workbook, "Other Sheet");
+        for (row, value) in ["1", "2", "3"].iter().enumerate() {
+            set_value(&mut workbook.sheets[data], row, 0, value);
+        }
+        set_value(&mut workbook.sheets[data], 0, 1, "4");
+        set_value(&mut workbook.sheets[data], 1, 1, "8");
+        set_value(&mut workbook.sheets[other], 0, 0, "10");
+        set_value(&mut workbook.sheets[other], 1, 0, "20");
+
+        let formulas = [
+            (0, 3, "=SUM(OFFSET(A1,1,0,2,1))", "5"),
+            (1, 3, "=SUM(INDIRECT(\"A1:A3\"))", "6"),
+            (2, 3, "=OFFSET(A1,1,1)", "8"),
+            (3, 3, "=SUM(OFFSET(A1,0,0,2,2))", "15"),
+        ];
+        for (row, col, formula, _) in formulas {
+            set_formula(&mut workbook.sheets[data], row, col, formula);
+        }
+        set_formula(&mut workbook.sheets[data], 4, 3, "=SUM(INDIRECT(\"'Other Sheet'!A1:A2\"))");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        for (row, col, _, expected) in formulas {
+            assert_eq!(workbook.sheets[data].rows[row][col].text, expected);
+        }
+        assert_eq!(workbook.sheets[data].rows[4][3].text, "30");
+    }
+
+    #[test]
+    fn dynamic_reference_dependencies_invalidate_on_value_changes() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        set_value(&mut workbook.sheets[data], 0, 0, "1");
+        set_value(&mut workbook.sheets[data], 1, 0, "2");
+        set_value(&mut workbook.sheets[data], 2, 0, "3");
+        set_formula(&mut workbook.sheets[data], 0, 3, "=SUM(OFFSET(A1,1,0,2,1))");
+        set_formula(&mut workbook.sheets[data], 1, 3, "=SUM(INDIRECT(\"A1:A3\"))");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[data].rows[0][3].text, "5");
+        assert_eq!(workbook.sheets[data].rows[1][3].text, "6");
+
+        set_value(&mut workbook.sheets[data], 1, 0, "20");
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, data, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[data].rows[0][3].text, "23");
+        assert_eq!(workbook.sheets[data].rows[1][3].text, "24");
+        assert_eq!(graph.last_recalculated_count, 2);
+    }
+
+    #[test]
+    fn dynamic_reference_functions_return_excel_reference_errors_for_invalid_targets() {
+        let mut workbook = WorkbookData::default();
+        let data = add_sheet(&mut workbook, "Data");
+        set_value(&mut workbook.sheets[data], 0, 0, "1");
+        set_formula(&mut workbook.sheets[data], 0, 1, "=OFFSET(A1,-1,0)");
+        set_formula(&mut workbook.sheets[data], 1, 1, "=INDIRECT(\"Missing!A1\")");
+        set_formula(&mut workbook.sheets[data], 2, 1, "=OFFSET(A1,0,0,0,1)");
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[data].rows[0][1].text, "#REF!");
+        assert_eq!(workbook.sheets[data].rows[1][1].text, "#REF!");
+        assert_eq!(workbook.sheets[data].rows[2][1].text, "#VALUE!");
+    }
+}
+
+
+#[cfg(test)]
+mod dynamic_reference_metadata_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{DefinedName, SheetData, WorkbookData};
+
+    #[test]
+    fn reference_metadata_functions_preserve_dynamic_reference_identity() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "1".to_string());
+        sheet.set_cell_text_preserve_style(1, 1, "2".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "=1+1".to_string());
+        sheet.formulas.insert((2, 1), "=1+1".to_string());
+        let formulas = [
+            (0, 3, "=ISREF(OFFSET(A1,1,1))", "TRUE"),
+            (1, 3, "=ISREF(INDIRECT(\"A1\"))", "TRUE"),
+            (2, 3, "=ROW(OFFSET(A1,1,1))", "2"),
+            (3, 3, "=COLUMN(INDIRECT(\"B2\"))", "2"),
+            (4, 3, "=ROWS(OFFSET(A1,0,0,2,3))", "2"),
+            (5, 3, "=COLUMNS(INDIRECT(\"A1:B3\"))", "2"),
+            (6, 3, "=ISFORMULA(INDIRECT(\"B3\"))", "TRUE"),
+        ];
+        for (row, col, formula, _) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        for (row, col, _, expected) in formulas {
+            assert_eq!(workbook.sheets[0].rows[row][col].text, expected);
+        }
+    }
+
+    #[test]
+    fn indirect_resolves_defined_names_and_keeps_incremental_dependencies() {
+        use super::{recalculate_workbook_incremental_with_kind, ChangeKind};
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=SUM(INDIRECT(\"Revenue\"))".to_string());
+        sheet.formulas.insert((0, 1), "=SUM(INDIRECT(\"Revenue\"))".to_string());
+        sheet.set_cell_text_preserve_style(1, 1, "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        sheet.formulas.insert((1, 1), "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
+        sheet.formulas.insert((2, 1), "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.extend([
+            DefinedName {
+                name: "Revenue".to_string(),
+                formula: "S!$A$1:$A$2".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "FirstCell".to_string(),
+                formula: "S!$A$1".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+        assert_eq!(workbook.sheets[0].rows[1][1].text, "3");
+        assert_eq!(workbook.sheets[0].rows[2][1].text, "TRUE");
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+        assert_eq!(workbook.sheets[0].rows[1][1].text, "10");
+        assert_eq!(workbook.sheets[0].rows[2][1].text, "TRUE");
+        assert_eq!(graph.last_recalculated_count, 2);
     }
 }
