@@ -4,7 +4,7 @@
 
 ## 错误诊断与递归保护
 
-- `FormulaError` 在 tokenizer、parser、Evaluator 和诊断 API 之间传播，包含词法错误位置、语法错误位置及预期内容、未知函数、参数数量错误和不支持的特性。
+- `FormulaError` 在 tokenizer、parser、Evaluator 和诊断 API 之间传播，包含词法错误位置、语法错误位置及预期内容、未知函数和不支持的特性。类型中预留了 `Arity` 变体，但当前常见函数的参数数量不符合 Excel 规则时仍按工作表语义返回 `#VALUE!`，不作为解析诊断。
 - `FormulaDiagnostic` 与 `recalculate_workbook_with_diagnostics` 可返回单元格位置及原始结构化错误；不支持的公式保留文件中已有的缓存值。
 - `#CYCLE!` 是本引擎用于报告当前求值路径循环引用的内部错误码，并非 Excel 工作表标准错误值。Excel 的循环引用/迭代计算模型尚未实现。
 - 公式依赖递归深度达到 64 时返回 `#NUM!`，用于防止栈耗尽；100,000 单元格依赖链压力测试验证该保护不会导致栈溢出，但不表示引擎会成功递归计算 100,000 层。
