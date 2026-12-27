@@ -7998,12 +7998,22 @@ mod biff8_style_tests {
                 (sheet.name.clone(), cells, formulas)
             }).collect::<Vec<_>>()
         };
+        // BIFF 的 0x7FFF 字体颜色表示自动颜色（模型中为 None）。
+        // rust_xlsxwriter 写出的默认 Office 主题字体可能显式解析为黑色 RGB。
+        // 在默认 Office 主题下两者视觉等效，比较前统一为自动默认色，避免把
+        // OOXML 对默认字体颜色的显式序列化误判成样式变化；其他颜色仍严格比较。
+        let canonicalize_style = |mut style: CellStyle| {
+            if style.font_color == Some([0, 0, 0]) {
+                style.font_color = None;
+            }
+            style
+        };
         let cell_style_snapshot = |workbook: &WorkbookData| {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
-                    row.iter().enumerate().filter_map(move |(c, cell)| {
+                    row.iter().enumerate().filter_map(|(c, cell)| {
                         (cell.style_idx != 0 || !cell.text.is_empty())
-                            .then(|| (r, c, sheet.style_of(cell.style_idx).clone()))
+                            .then(|| (r, c, canonicalize_style(sheet.style_of(cell.style_idx).clone())))
                     })
                 }).collect::<Vec<_>>();
                 (sheet.name.clone(), cells)
