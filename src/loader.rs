@@ -5375,7 +5375,7 @@ fn patch_formula_string_result_cells_xml(
     let mut ordered: Vec<_> = coordinates.iter().collect();
     ordered.sort();
     for coordinate in ordered {
-        let attribute = format!("r=\\\"{coordinate}\\\"");
+        let attribute = format!("r=\"{coordinate}\"");
         let Some(attribute_pos) = output.find(&attribute) else {
             missing.push(coordinate.clone());
             continue;
@@ -5399,12 +5399,12 @@ fn patch_formula_string_result_cells_xml(
         }
         let opening = &output[cell_start..=opening_end];
         if opening.contains(" t=") {
-            if !opening.contains("t=\\\"str\\\"") {
+            if !opening.contains("t=\"str\"") {
                 return Err(format!("公式文本缓存类型冲突：单元格 [{coordinate}] 已有非 str 类型属性"));
             }
             continue;
         }
-        output.insert_str(opening_end, " t=\\\"str\\\"");
+        output.insert_str(opening_end, " t=\"str\"");
     }
     if !missing.is_empty() {
         return Err(format!("公式文本缓存类型恢复失败：找不到单元格 {}", missing.join("、")));
@@ -5431,7 +5431,7 @@ fn restore_formula_string_result_types_xml(
             };
             for (&(row, col), formula) in &sheet.formulas {
                 if is_error_literal_formula(formula) { continue; }
-                if sheet.rows.get(row).and_then(|cells| cells.get(col)).is_some_and(|cell| cell.kind == CellKind::Text) {
+                if sheet.rows.get(row).and_then(|cells| cells.get(col)).is_some_and(|cell| cell.kind == CellKind::Text && !cell.text.is_empty()) {
                     if row >= 1_048_576 || col >= 16_384 {
                         return Err(format!("工作表 [{}] 的文本公式坐标超出 XLSX 行列上限", sheet.name));
                     }
@@ -6223,8 +6223,8 @@ mod tests {
         let file = File::open(&path).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
         let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
-        assert!(xml.contains("<c r=\\\"A1\\\" t=\\\"str\\\"") && xml.contains("<f>A2</f><v>080202001001</v>"),
-            "text formula result must be stored as OOXML t=\\\"str\\\": {xml}");
+        assert!(xml.contains("<c r=\"A1\" t=\"str\"") && xml.contains("<f>A2</f><v>080202001001</v>"),
+            "text formula result must be stored as OOXML t=\"str\": {xml}");
         let reopened = load_spreadsheet(&path).unwrap();
         let cell = &reopened.sheets[0].rows[0][0];
         assert_eq!(cell.kind, CellKind::Text);
