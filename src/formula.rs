@@ -2959,11 +2959,13 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
             let count = end - index;
             match token {
                 'y' => {
-                    output.push_str(if count >= 4 { &format!("{year:04}") } else { &format!("{:02}", year.rem_euclid(100)) });
+                    let rendered = if count >= 4 { format!("{year:04}") } else { format!("{:02}", year.rem_euclid(100)) };
+                    output.push_str(&rendered);
                     time_context = false;
                 }
                 'm' if time_context => {
-                    output.push_str(if count >= 2 { &format!("{minute:02}") } else { &minute.to_string() });
+                    let rendered = if count >= 2 { format!("{minute:02}") } else { minute.to_string() };
+                    output.push_str(&rendered);
                 }
                 'm' => {
                     let value = match count {
@@ -2986,11 +2988,13 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
                 }
                 'h' => {
                     let display_hour = if upper.contains("AM/PM") { ((hour + 11) % 12) + 1 } else { hour };
-                    output.push_str(if count >= 2 { &format!("{display_hour:02}") } else { &display_hour.to_string() });
+                    let rendered = if count >= 2 { format!("{display_hour:02}") } else { display_hour.to_string() };
+                    output.push_str(&rendered);
                     time_context = true;
                 }
                 's' => {
-                    output.push_str(if count >= 2 { &format!("{second:02}") } else { &second.to_string() });
+                    let rendered = if count >= 2 { format!("{second:02}") } else { second.to_string() };
+                    output.push_str(&rendered);
                     time_context = true;
                 }
                 _ => {}
