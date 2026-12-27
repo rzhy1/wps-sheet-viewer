@@ -3698,11 +3698,12 @@ mod formula_conformance_matrix_tests {
             set_formula(sheet, 12, 2, "=ISLOGICAL(TRUE)");
             set_formula(sheet, 13, 2, "=WEEKNUM(DATE(2024,1,1),2)");
             set_formula(sheet, 14, 2, "=EDATE(DATE(2024,1,31),1)");
+            set_formula(sheet, 15, 2, "=CONCAT(PI())");
         }
 
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
-        let expected = ["3", "-4", "1.24", "3.14159265358979", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
+        let expected = ["3", "-4", "1.24", "3.14159265358979", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351", "3.14159265358979"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
@@ -4341,6 +4342,9 @@ mod clean_float_precision_tests {
         assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.14159265358979");
         assert_eq!(format_formula_cell_number(42.0), "42");
         assert_eq!(format_formula_cell_number(-0.0), "0");
+        assert_eq!(format_formula_cell_number(1.0e-20), "0.00000000000000000001");
+        assert_eq!(format_formula_cell_number(1.0e20), "100000000000000000000");
+        assert_eq!(format_formula_cell_number(1.2345678901234567), "1.23456789012346");
         let precise = 1.234567890123_f64;
         assert_eq!(clean_float(precise).parse::<f64>().unwrap().to_bits(), precise.to_bits());
         assert_eq!(format_formula_cell_number(precise), "1.234567890123");
