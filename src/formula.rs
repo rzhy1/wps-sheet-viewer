@@ -1112,12 +1112,12 @@ impl<'a> Evaluator<'a> {
             "IFS" => {
                 let mut condition=match first {
                     EvalArg::Val(v)=>v.as_bool(),
-                    EvalArg::Range{..}=>Err("#VALUE!"),
+                    EvalArg::Range{..} | EvalArg::Array{..}=>Err("#VALUE!"),
                 };
                 loop {
                     if condition==Ok(true) {
                         let selected=if matches!(t.get(*p),Some(Tok::Comma|Tok::RParen)) {FVal::Err("#VALUE!")}
-                            else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")}};
+                            else {match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")}};
                         self.skip_remaining_fn_args(t,p)?;
                         return Ok(selected);
                     }
@@ -1133,7 +1133,7 @@ impl<'a> Evaluator<'a> {
                     *p+=1;
                     condition=match self.parse_fn_arg(t,p)? {
                         EvalArg::Val(v)=>v.as_bool(),
-                        EvalArg::Range{..}=>Err("#VALUE!"),
+                        EvalArg::Range{..} | EvalArg::Array{..}=>Err("#VALUE!"),
                     };
                 }
             }
@@ -1145,21 +1145,21 @@ impl<'a> Evaluator<'a> {
                     self.skip_fn_argument(t,p)?;
                     if t.get(*p)==Some(&Tok::Comma) {*p+=1;} else {return Ok(FVal::Err("#VALUE!"));}
                 }
-                let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                 self.skip_remaining_fn_args(t,p)?;
                 Ok(selected)
             }
             "SWITCH" => {
-                let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..}=>return Ok(FVal::Err("#VALUE!"))};
+                let expression=match first {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>return Ok(FVal::Err("#VALUE!"))};
                 loop {
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(FVal::Err("#N/A"));}
-                    let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                    let candidate=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                     if t.get(*p)==Some(&Tok::RParen) {return Ok(candidate);}
                     if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
                     *p+=1;
                     let matched=compare_fvals(&expression,&candidate)==Some(std::cmp::Ordering::Equal);
                     if matched {
-                        let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        let selected=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                         self.skip_remaining_fn_args(t,p)?;
                         return Ok(selected);
                     }
@@ -1168,7 +1168,7 @@ impl<'a> Evaluator<'a> {
                     if t.get(*p)!=Some(&Tok::Comma) {return Ok(FVal::Err("#VALUE!"));}
                     *p+=1;
                     if !self.has_top_level_comma(t,*p) {
-                        let default=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..}=>FVal::Err("#VALUE!")};
+                        let default=match self.parse_fn_arg(t,p)? {EvalArg::Val(v)=>v,EvalArg::Range{..} | EvalArg::Array{..}=>FVal::Err("#VALUE!")};
                         return Ok(default);
                     }
                 }
@@ -1176,7 +1176,7 @@ impl<'a> Evaluator<'a> {
             "IF" => {
                 let condition = match first {
                     EvalArg::Val(value) => value.as_bool(),
-                    EvalArg::Range { .. } => Err("#VALUE!"),
+                    EvalArg::Range { .. } | EvalArg::Array { .. } => Err("#VALUE!"),
                 };
                 let true_branch_missing = matches!(t.get(*p), Some(Tok::Comma | Tok::RParen));
                 match condition {
@@ -1194,7 +1194,7 @@ impl<'a> Evaluator<'a> {
                         }
                         match selected {
                             EvalArg::Val(value) => Ok(value),
-                            EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                            EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                         }
                     }
                     Ok(false) => {
@@ -1208,7 +1208,7 @@ impl<'a> Evaluator<'a> {
                             } else {
                                 match self.parse_fn_arg(t, p)? {
                                     EvalArg::Val(value) => Ok(value),
-                                    EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                                    EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                                 }
                             }
                         } else {
@@ -1241,13 +1241,13 @@ impl<'a> Evaluator<'a> {
                 if should_fallback {
                     match self.parse_fn_arg(t, p)? {
                         EvalArg::Val(value) => Ok(value),
-                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                     }
                 } else {
                     self.skip_fn_argument(t, p)?;
                     match first {
                         EvalArg::Val(value) => Ok(value),
-                        EvalArg::Range { .. } => Ok(FVal::Err("#VALUE!")),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => Ok(FVal::Err("#VALUE!")),
                     }
                 }
             }
@@ -1652,7 +1652,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let criteria = match &args[1] {
                     EvalArg::Val(value) => value,
-                    EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                    EvalArg::Range { .. } | EvalArg::Array { .. } => return FVal::Err("#VALUE!"),
                 };
                 let sum_values = if args.len() == 3 {
                     if Self::range_shape(&args[2]).ok() != Some(criteria_shape) {
@@ -1724,7 +1724,7 @@ impl<'a> Evaluator<'a> {
                     expected_len = Some(range.len());
                     let criterion = match &args[pair + 1] {
                         EvalArg::Val(value) => value.clone(),
-                        EvalArg::Range { .. } => return FVal::Err("#VALUE!"),
+                        EvalArg::Range { .. } | EvalArg::Array { .. } => return FVal::Err("#VALUE!"),
                     };
                     criteria_ranges.push(range);
                     criteria.push(criterion);
@@ -1800,7 +1800,7 @@ impl<'a> Evaluator<'a> {
                         Ok(number) => number,
                         Err(error) => return FVal::Err(error),
                     },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => 1.0,
                 };
                 if row_num < 1.0 || col_num < 1.0 { return FVal::Err("#VALUE!"); }
@@ -1822,7 +1822,7 @@ impl<'a> Evaluator<'a> {
                 if r0 != r1 && c0 != c1 { return FVal::Err("#N/A"); }
                 let match_type = match args.get(2) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return FVal::Err(error) },
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => 1,
                 };
                 if ![-1, 0, 1].contains(&match_type) { return FVal::Err("#VALUE!"); }
@@ -1871,7 +1871,7 @@ impl<'a> Evaluator<'a> {
                 };
                 let approximate = match args.get(3) {
                     Some(EvalArg::Val(value)) => value.as_bool().unwrap_or(false),
-                    Some(EvalArg::Range { .. }) => return FVal::Err("#VALUE!"),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return FVal::Err("#VALUE!"),
                     None => true,
                 };
                 let vertical = name == "VLOOKUP";
@@ -1920,7 +1920,7 @@ impl<'a> Evaluator<'a> {
         let mut range_shape: Option<(usize, usize)> = None;
         for arg in args {
             match arg {
-                EvalArg::Range { .. } => {
+                EvalArg::Range { .. } | EvalArg::Array { .. } => {
                     let shape = match Self::range_shape(arg) {
                         Ok(shape) => shape,
                         Err(error) => return FVal::Err(error),
@@ -2165,7 +2165,7 @@ impl<'a> Evaluator<'a> {
                 let Some((year, _, _)) = excel_date_parts(serial) else { return Ok(FVal::Err("#NUM!")); };
                 let return_type = match args.get(1) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) => n as i32, Err(error) => return Ok(FVal::Err(error)) },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => if name == "WEEKDAY" { 1 } else { 1 },
                 };
                 let day_serial = serial.floor() as i64;
@@ -2745,7 +2745,7 @@ impl<'a> Evaluator<'a> {
                         Ok(number) => number.trunc() as i32,
                         Err(error) => return Ok(FVal::Err(error)),
                     },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => 0,
                 };
                 match value.as_num() {
@@ -2826,7 +2826,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     let count = match args.get(1) {
                         Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 0.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
-                        Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                        Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                         None => 1,
                     };
                     if name == "LEFT" { (0, count) } else { (chars.len().saturating_sub(count), count) }
@@ -2882,7 +2882,7 @@ impl<'a> Evaluator<'a> {
                 let (Some(needle), Some(haystack)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
                 let start = match args.get(2) {
                     Some(EvalArg::Val(value)) => match value.as_num() { Ok(n) if n >= 1.0 => n as usize, _ => return Ok(FVal::Err("#VALUE!")) },
-                    Some(EvalArg::Range { .. }) => return Ok(FVal::Err("#VALUE!")),
+                    Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                     None => 1,
                 };
                 let source = haystack.as_text();
