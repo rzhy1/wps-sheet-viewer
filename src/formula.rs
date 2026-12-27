@@ -3133,12 +3133,13 @@ pub fn recalculate_workbook_incremental_with_kind(
 
     let mut visiting = HashSet::new();
     {
-        let FormulaDependencyGraph { cache, dependents, range_dependents, .. } = graph;
+        let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, .. } = graph;
         let mut eval = Evaluator {
             workbook,
             current_sheet_idx: 0,
             current_formula: None,
             cache,
+            token_cache,
             dependents,
             range_dependents,
             visiting: &mut visiting,
