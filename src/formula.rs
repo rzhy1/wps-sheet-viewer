@@ -387,6 +387,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
     Ok(tokens)
 }
 
+#[derive(Clone)]
 enum EvalArg {
     Val(FVal),
     Range { sheet_idx: usize, start: (usize, usize), end: (usize, usize) },
@@ -1323,19 +1324,24 @@ impl<'a> Evaluator<'a> {
     }
 
     fn collect_all_values(&mut self, args: &[EvalArg]) -> Vec<FVal> {
+        self.collect_all_values_owned(args.to_vec())
+    }
+
+    /// 消费拥有所有权的参数，直接移动标量 FVal，避免聚合/文本函数重复克隆字符串。
+    fn collect_all_values_owned(&mut self, args: Vec<EvalArg>) -> Vec<FVal> {
         let mut vals = Vec::new();
         for arg in args {
             match arg {
-                EvalArg::Val(v) => vals.push(v.clone()),
-                EvalArg::Range { sheet_idx, start: (r0, c0), end: (r1, c1) } => {
-                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                EvalArg::Val(value) => vals.push(value),
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
                         vals.push(FVal::Err("#REF!"));
                         continue;
                     };
-                    let coords = SparseRangeIter::new(&sheet.rows, (*r0, *c0), (*r1, *c1));
+                    let coords = SparseRangeIter::new(&sheet.rows, start, end);
                     for (row, col) in coords {
-                        let value = self.eval_cell(*sheet_idx, row, col)
-                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        let value = self.eval_cell(sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
                         if !matches!(value, FVal::Empty) { vals.push(value); }
                     }
                 }
@@ -2329,7 +2335,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Num(values[low]+(values[high]-values[low])*(position-low as f64)))
             }
             "AVERAGEA" => {
-                let values=self.collect_all_values(&args);
+                let values=self.collect_all_values_owned(args);
                 let mut sum=0.0; let mut count=0usize;
                 for value in values {match value {
                     FVal::Num(n)=>{sum+=n;count+=1;}
@@ -2368,7 +2374,7 @@ impl<'a> Evaluator<'a> {
             }
             "XOR" => {
                 if args.is_empty() {return Ok(FVal::Err("#VALUE!"));}
-                let values=self.collect_all_values(&args);
+                let values=self.collect_all_values_owned(args);
                 let mut parity=false;
                 for value in values {
                     match value.as_bool() {
@@ -2423,7 +2429,7 @@ impl<'a> Evaluator<'a> {
                 let (Some(delimiter),Some(ignore))=(scalar_arg(&args,0),scalar_arg(&args,1)) else{return Ok(FVal::Err("#VALUE!"));};
                 let Ok(ignore)=ignore.as_bool() else{return Ok(FVal::Err("#VALUE!"));};
                 let delimiter=delimiter.as_text();
-                let values=self.collect_all_values(&args[2..]);
+                let values=self.collect_all_values_owned(args.into_iter().skip(2).collect());
                 let mut parts=Vec::new();
                 for v in values {
                     if let FVal::Err(e)=&v {return Ok(FVal::Err(*e));}
@@ -2739,7 +2745,7 @@ impl<'a> Evaluator<'a> {
                 Err(e) => FVal::Err(e),
             }),
             "COUNTA" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
@@ -2846,7 +2852,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(normalized))
             }
             "CONCAT" | "CONCATENATE" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut out = String::new();
                 for v in vals {
                     if let FVal::Err(e) = v {
@@ -2857,7 +2863,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Text(out))
             }
             "AND" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut res = true;
                 for v in vals {
                     if matches!(v, FVal::Empty) {
@@ -2871,7 +2877,7 @@ impl<'a> Evaluator<'a> {
                 Ok(FVal::Bool(res))
             }
             "OR" => {
-                let vals = self.collect_all_values(&args);
+                let vals = self.collect_all_values_owned(args);
                 let mut res = false;
                 for v in vals {
                     if matches!(v, FVal::Empty) {
