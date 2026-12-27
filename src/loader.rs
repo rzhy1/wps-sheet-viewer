@@ -695,12 +695,18 @@ fn biff_palette_color(palette: &[Option<[u8; 3]>], index: u16) -> Option<[u8; 3]
 fn biff_border_style(code: u32) -> BorderStyle {
     match code {
         1 => BorderStyle::Thin,
-        2 | 10 | 12 => BorderStyle::Medium,
-        3 | 8 | 9 | 11 | 13 => BorderStyle::Dashed,
+        2 => BorderStyle::Medium,
+        3 => BorderStyle::Dashed,
         4 => BorderStyle::Dotted,
         5 => BorderStyle::Thick,
         6 => BorderStyle::Double,
-        7 => BorderStyle::Dotted,
+        7 => BorderStyle::Hair,
+        8 => BorderStyle::MediumDashed,
+        9 => BorderStyle::DashDot,
+        10 => BorderStyle::MediumDashDot,
+        11 => BorderStyle::DashDotDot,
+        12 => BorderStyle::MediumDashDotDot,
+        13 => BorderStyle::SlantDashDot,
         _ => BorderStyle::None,
     }
 }
@@ -2627,12 +2633,19 @@ fn parse_color_attrs(
 
 fn parse_border_style_str(s: &str) -> BorderStyle {
     match s {
-        "thin" | "hair" => BorderStyle::Thin,
-        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => BorderStyle::Medium,
+        "thin" => BorderStyle::Thin,
+        "medium" => BorderStyle::Medium,
         "thick" => BorderStyle::Thick,
-        "dashed" | "dashDot" | "dashDotDot" => BorderStyle::Dashed,
+        "dashed" => BorderStyle::Dashed,
         "dotted" => BorderStyle::Dotted,
         "double" => BorderStyle::Double,
+        "hair" => BorderStyle::Hair,
+        "mediumDashed" => BorderStyle::MediumDashed,
+        "dashDot" => BorderStyle::DashDot,
+        "mediumDashDot" => BorderStyle::MediumDashDot,
+        "dashDotDot" => BorderStyle::DashDotDot,
+        "mediumDashDotDot" => BorderStyle::MediumDashDotDot,
+        "slantDashDot" => BorderStyle::SlantDashDot,
         _ => BorderStyle::None,
     }
 }
@@ -4182,6 +4195,13 @@ fn to_xlsx_border(style: BorderStyle) -> FormatBorder {
         BorderStyle::Dashed => FormatBorder::Dashed,
         BorderStyle::Dotted => FormatBorder::Dotted,
         BorderStyle::Double => FormatBorder::Double,
+        BorderStyle::Hair => FormatBorder::Hair,
+        BorderStyle::MediumDashed => FormatBorder::MediumDashed,
+        BorderStyle::DashDot => FormatBorder::DashDot,
+        BorderStyle::MediumDashDot => FormatBorder::MediumDashDot,
+        BorderStyle::DashDotDot => FormatBorder::DashDotDot,
+        BorderStyle::MediumDashDotDot => FormatBorder::MediumDashDotDot,
+        BorderStyle::SlantDashDot => FormatBorder::SlantDashDot,
     }
 }
 
@@ -7666,6 +7686,78 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff8_border_codes_keep_all_fourteen_distinct_values() {
+        let expected = [
+            BorderStyle::None,
+            BorderStyle::Thin,
+            BorderStyle::Medium,
+            BorderStyle::Dashed,
+            BorderStyle::Dotted,
+            BorderStyle::Thick,
+            BorderStyle::Double,
+            BorderStyle::Hair,
+            BorderStyle::MediumDashed,
+            BorderStyle::DashDot,
+            BorderStyle::MediumDashDot,
+            BorderStyle::DashDotDot,
+            BorderStyle::MediumDashDotDot,
+            BorderStyle::SlantDashDot,
+        ];
+        for (code, style) in expected.into_iter().enumerate() {
+            assert_eq!(biff_border_style(code as u32), style, "BIFF border code {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_border_names_keep_all_distinct_styles() {
+        for (name, expected) in [
+            ("thin", BorderStyle::Thin),
+            ("medium", BorderStyle::Medium),
+            ("dashed", BorderStyle::Dashed),
+            ("dotted", BorderStyle::Dotted),
+            ("thick", BorderStyle::Thick),
+            ("double", BorderStyle::Double),
+            ("hair", BorderStyle::Hair),
+            ("mediumDashed", BorderStyle::MediumDashed),
+            ("dashDot", BorderStyle::DashDot),
+            ("mediumDashDot", BorderStyle::MediumDashDot),
+            ("dashDotDot", BorderStyle::DashDotDot),
+            ("mediumDashDotDot", BorderStyle::MediumDashDotDot),
+            ("slantDashDot", BorderStyle::SlantDashDot),
+        ] {
+            assert_eq!(parse_border_style_str(name), expected, "OOXML border style {name}");
+        }
+    }
+
+    #[test]
+    fn xlsx_border_styles_survive_write_and_reopen() {
+        let path = temp_test_path("all_border_styles_roundtrip.xlsx");
+        let styles = [
+            BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed, BorderStyle::Dotted,
+            BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair, BorderStyle::MediumDashed,
+            BorderStyle::DashDot, BorderStyle::MediumDashDot, BorderStyle::DashDotDot,
+            BorderStyle::MediumDashDotDot, BorderStyle::SlantDashDot,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, border) in styles.iter().copied().enumerate() {
+            let style = CellStyle {
+                border_top: BorderEdge { style: border, color: Some([12, 34, 56]) },
+                ..CellStyle::default()
+            };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).border_top.style, expected, "row {row}");
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
