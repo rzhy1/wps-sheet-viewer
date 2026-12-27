@@ -68,16 +68,37 @@ struct BiffStyleData {
 }
 
 /// BIFF FORMULA 记录中缓存的公式结果。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum BiffCachedResult {
     Number(f64),
     Bool(bool),
     Error(&'static str),
+    String(String),
     Empty,
 }
 
 /// 按 MS-XLS FormulaValue 结构解析缓存结果：
 /// 末两字节为 0xFF 0xFF 时首字节是类型（0 字符串 / 1 布尔 / 2 错误 / 3 空），否则是 IEEE 双精度数值。
+fn biff_formula_cache_is_string(payload: &[u8]) -> bool {
+    payload.get(6..14).is_some_and(|bytes| bytes[0] == 0 && bytes[6] == 0xFF && bytes[7] == 0xFF)
+}
+
+/// BIFF8 STRING 紧跟字符串结果的 FORMULA 记录；解析可选富文本/扩展头后读取字符数据。
+fn parse_biff8_string_record(payload: &[u8]) -> Option<String> {
+    let char_count = biff_u16(payload, 0)? as usize;
+    let flags = *payload.get(2)?;
+    let mut chars_offset = 3usize;
+    if flags & 0x08 != 0 {
+        chars_offset = chars_offset.checked_add(2)?; // cRun
+    }
+    if flags & 0x04 != 0 {
+        chars_offset = chars_offset.checked_add(4)?; // cbExtRst
+    }
+    let byte_count = char_count.checked_mul(if flags & 0x01 != 0 { 2 } else { 1 })?;
+    let chars_end = chars_offset.checked_add(byte_count)?;
+    decode_biff8_chars(payload.get(chars_offset..chars_end)?, char_count, flags)
+}
+
 fn biff_formula_cached_result(payload: &[u8]) -> Option<BiffCachedResult> {
     let bytes = payload.get(6..14)?;
     if bytes[6] == 0xFF && bytes[7] == 0xFF {
@@ -1079,8 +1100,12 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut shared_formula_cells = Vec::new();
         let mut unresolvable_shared_ranges = Vec::new();
         let mut sheet_pos = sheet_offset;
+        let mut pending_string_formula: Option<(usize, usize)> = None;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
+            if record_id != 0x0207 {
+                pending_string_formula = None;
+            }
             let record_len = biff_u16(stream, sheet_pos + 2)? as usize;
             let payload_start = sheet_pos + 4;
             let payload_end = payload_start.checked_add(record_len)?;
@@ -1105,8 +1130,17 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         // 无法解析（或所属共享公式组无法解析）时，记录文件里的数值缓存结果，
                         // 供后续恢复单元格显示值，避免界面出现 #REF!。
                         // 记录所有公式单元格的缓存结果：公式无法解码时用它还原显示值。
-                        if let Some(value) = biff_formula_cached_result(payload) {
+                        if biff_formula_cache_is_string(payload) {
+                            pending_string_formula = Some((row, col));
+                        } else if let Some(value) = biff_formula_cached_result(payload) {
                             cached_formula_values.insert((row, col), value);
+                        }
+                    }
+                }
+                0x0207 => {
+                    if let Some((row, col)) = pending_string_formula.take() {
+                        if let Some(value) = parse_biff8_string_record(payload) {
+                            cached_formula_values.insert((row, col), BiffCachedResult::String(value));
                         }
                     }
                 }
@@ -1420,6 +1454,10 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                         cell.kind = CellKind::Error;
                         error_formula = Some(format!("={text}"));
                     }
+                    BiffCachedResult::String(text) => {
+                        cell.text = text.clone();
+                        cell.kind = CellKind::Text;
+                    }
                     BiffCachedResult::Empty => {
                         cell.text.clear();
                         cell.kind = CellKind::Empty;
@@ -1511,6 +1549,11 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                     BiffCachedResult::Error(text) => {
                         cell.text = (*text).to_string();
                         cell.kind = CellKind::Error;
+                    }
+                    BiffCachedResult::String(text) => {
+                        cell.text = text.clone();
+                        cell.kind = CellKind::Text;
+                        cell.date_serial = None;
                     }
                     _ => continue,
                 }
