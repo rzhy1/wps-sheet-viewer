@@ -5130,7 +5130,7 @@ mod formula_change_kind_tests {
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
         assert!(
-            matches!(result, FVal::Err("#NUM!")),
+            matches!(&result, FVal::Err("#NUM!")),
             "a 100k recursive dependency chain must stop at the explicit depth guard, got {result:?}"
         );
     }
