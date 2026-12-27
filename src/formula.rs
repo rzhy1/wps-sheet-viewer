@@ -5668,3 +5668,38 @@ mod defined_name_formula_tests {
         assert_eq!(workbook.sheets[0].rows[0][0].text, "15");
     }
 }
+
+
+#[cfg(test)]
+mod defined_name_lazy_dependency_tests {
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use crate::model::{DefinedName, SheetData, WorkbookData};
+
+    #[test]
+    fn named_range_in_unselected_lazy_branch_still_invalidates_formula() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=IF(FALSE,SUM(Revenue),0)".to_string());
+        sheet.formulas.insert((0, 1), "=IF(FALSE,SUM(Revenue),0)".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "Revenue".to_string(),
+            formula: "S!$A$1:$A$2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "0");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "9".to_string());
+        recalculate_workbook_incremental_with_kind(&mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "0");
+        assert_eq!(graph.last_recalculated_count, 1,
+            "static dependency expansion must retain named ranges in unselected IF branches");
+    }
+}
