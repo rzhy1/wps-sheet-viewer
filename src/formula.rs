@@ -3692,8 +3692,87 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+fn parse_excel_format_condition(section: &str) -> Option<(&str, f64)> {
+    let condition = section.strip_prefix('[')?.split_once(']')?.0;
+    for operator in [">=", "<=", "<>", ">", "<", "="] {
+        if let Some(value) = condition.strip_prefix(operator) {
+            return value.trim().parse::<f64>().ok().map(|number| (operator, number));
+        }
+    }
+    None
+}
+
+fn excel_format_condition_matches(number: f64, condition: (&str, f64)) -> bool {
+    match condition.0 {
+        ">=" => number >= condition.1,
+        "<=" => number <= condition.1,
+        ">" => number > condition.1,
+        "<" => number < condition.1,
+        "=" => number == condition.1,
+        "<>" => number != condition.1,
+        _ => false,
+    }
+}
+
+fn select_excel_format_section<'a>(number: f64, sections: &'a [&'a str]) -> &'a str {
+    if sections.iter().take(2).any(|section| parse_excel_format_condition(section).is_some()) {
+        for section in sections.iter().take(2) {
+            if let Some(condition) = parse_excel_format_condition(section) {
+                if excel_format_condition_matches(number, condition) {
+                    return section;
+                }
+            } else {
+                return section;
+            }
+        }
+        return sections.get(2).copied().unwrap_or_else(|| sections.last().copied().unwrap_or(""));
+    }
+    if number < 0.0 && sections.len() > 1 {
+        sections[1]
+    } else if number == 0.0 && sections.len() > 2 {
+        sections[2]
+    } else {
+        sections.first().copied().unwrap_or("")
+    }
+}
+
+/// Remove color/condition/locale directives while retaining elapsed-time tokens.
+/// Currency symbols embedded in locale directives are preserved.
+fn strip_excel_format_directives(format: &str) -> String {
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '[' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|ch| *ch == ']') {
+                let end = index + 1 + relative_end;
+                let directive: String = chars[index + 1..end].iter().collect();
+                let lower = directive.to_ascii_lowercase();
+                let elapsed = matches!(lower.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss");
+                if elapsed {
+                    output.push('[');
+                    output.push_str(&directive);
+                    output.push(']');
+                } else if let Some(locale) = directive.strip_prefix('$') {
+                    let symbol = locale.split('-').next().unwrap_or("");
+                    output.push_str(symbol);
+                }
+                index = end + 1;
+                continue;
+            }
+        }
+        output.push(chars[index]);
+        index += 1;
+    }
+    output
+}
+
 fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
     let (year, month, day) = excel_date_parts(serial)?;
+    let sections: Vec<&str> = format.split(';').collect();
+    let selected = select_excel_format_section(serial, &sections);
+    let normalized = strip_excel_format_directives(selected);
+    let total_seconds = (serial * 86_400.0).round() as i64;
     let seconds = (serial.rem_euclid(1.0) * 86_400.0).round() as i64;
     let seconds = seconds.rem_euclid(86_400);
     let hour = (seconds / 3_600) as u32;
@@ -3723,6 +3802,31 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
             index += 1;
             if index < chars.len() { output.push(chars[index]); index += 1; }
             continue;
+        }
+        if chars[index] == '[' {
+            if let Some(relative_end) = chars[index + 1..].iter().position(|ch| *ch == ']') {
+                let end = index + 1 + relative_end;
+                let token: String = chars[index + 1..end].iter().collect();
+                let lower = token.to_ascii_lowercase();
+                let count = lower.len();
+                let elapsed_value = match lower.as_str() {
+                    "h" | "hh" => Some(total_seconds / 3_600),
+                    "m" | "mm" => Some(total_seconds / 60),
+                    "s" | "ss" => Some(total_seconds),
+                    _ => None,
+                };
+                if let Some(value) = elapsed_value {
+                    recognized_date_token = true;
+                    if count >= 2 {
+                        output.push_str(&format!("{:02}", value));
+                    } else {
+                        output.push_str(&value.to_string());
+                    }
+                    time_context = true;
+                    index = end + 1;
+                    continue;
+                }
+            }
         }
         let remaining: String = chars[index..].iter().collect();
         let upper = remaining.to_ascii_uppercase();
@@ -3790,20 +3894,15 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
 }
 
 fn format_excel_number_text(number: f64, format: &str) -> String {
-    if format.contains('@') || format.eq_ignore_ascii_case("general") {
+    let sections: Vec<&str> = format.split(';').collect();
+    let selected = select_excel_format_section(number, &sections);
+    let normalized = strip_excel_format_directives(selected);
+    if normalized.eq_ignore_ascii_case("general") || normalized == "@" {
         return number.to_string();
     }
-    let sections: Vec<&str> = format.split(';').collect();
-    let selected = if number < 0.0 && sections.len() > 1 {
-        sections[1]
-    } else if number == 0.0 && sections.len() > 2 {
-        sections[2]
-    } else {
-        sections[0]
-    };
     let negative = number < 0.0 && sections.len() == 1;
-    let parenthesized = selected.starts_with('(') && selected.ends_with(')');
-    let mut body = selected.trim_matches(|ch: char| ch == '(' || ch == ')').trim().to_string();
+    let parenthesized = normalized.starts_with('(') && normalized.ends_with(')');
+    let mut body = normalized.trim_matches(|ch: char| ch == '(' || ch == ')').trim().replace('@', "");
     let mut prefix = String::new();
     while body.chars().next().is_some_and(|ch| matches!(ch, '$' | '€' | '£' | '¥' | ' ')) {
         let ch = body.remove(0);
@@ -6486,5 +6585,34 @@ mod quoted_three_dimensional_reference_tests {
 
         recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
         assert_eq!(workbook.sheets[3].rows[0][0].text, "6");
+
+
+    #[test]
+    fn text_supports_elapsed_time_locale_color_and_conditional_sections() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            "=TEXT(1.5,\"[h]:mm\")",
+            "=TEXT(1.5,\"[mm]:ss\")",
+            "=TEXT(1234.5,\"[Red]$#,##0.00\")",
+            "=TEXT(1234.5,\"[$€-407]#,##0.00\")",
+            "=TEXT(123,\"[>=100]0.0;[<100]0.00\")",
+            "=TEXT(12,\"[>=100]0.0;[<100]0.00\")",
+            "=TEXT(-12.5,\"0.00;[Red](0.00)\")",
+        ];
+        for (col, formula) in formulas.iter().enumerate() {
+            sheet.set_cell_text_preserve_style(1, col, (*formula).to_string());
+            sheet.formulas.insert((1, col), (*formula).to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        let row = &workbook.sheets[0].rows[1];
+        let expected = ["36:00", "2160:00", "$1,234.50", "€1,234.50", "123.0", "12.00", "(12.50)"];
+        for (col, wanted) in expected.iter().enumerate() {
+            assert_eq!(&row[col].text, wanted, "extended TEXT format result at column {col}");
+        }
+    }
     }
 }
