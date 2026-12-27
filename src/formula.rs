@@ -5054,35 +5054,6 @@ mod reference_metadata_function_tests {
         assert_eq!(rows[0][10].text, "FALSE");
     }
 }
- | '€' | '£' | '¥' | ' ')) {
-        let ch = body.remove(0);
-        prefix.push(ch);
-    }
-    let percent_count = body.chars().filter(|ch| *ch == '%').count();
-    body = body.replace('%', "");
-    let scaled = number.abs() * 100f64.powi(percent_count.min(3) as i32);
-    if let Some((mantissa_format, _)) = body.split_once(['E', 'e']) {
-        let decimals = mantissa_format.split_once('.')
-            .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
-            .unwrap_or(0).min(15);
-        let scientific = format!("{:.*E}", decimals, if parenthesized { number.abs() } else { number });
-        let (mantissa, exponent) = scientific.split_once('E').unwrap_or((&scientific, "0"));
-        let exponent_value = exponent.parse::<i32>().unwrap_or(0);
-        return format!("{prefix}{mantissa}E{}{abs:02}", if exponent_value >= 0 { "+" } else { "-" }, abs = exponent_value.unsigned_abs());
-    }
-    let decimals = body.split_once('.')
-        .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
-        .unwrap_or(0).min(15);
-    let commas = body.contains(',');
-    let formatted = format_grouped_number(if negative || parenthesized { scaled } else if number < 0.0 { -scaled } else { scaled }, decimals, commas);
-    let formatted = if parenthesized && number < 0.0 { format!("({formatted})") } else { formatted };
-    let sign = if negative && !parenthesized { "-" } else { "" };
-    let suffix = if percent_count > 0 { "%".repeat(percent_count) } else { String::new() };
-    format!("{sign}{prefix}{formatted}{suffix}")
-}
-
-
-
 #[cfg(test)]
 mod text_format_compatibility_tests {
     use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
