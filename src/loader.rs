@@ -4976,6 +4976,12 @@ fn verify_saved_xlsx(
 /// 该操作只复制经过加载阶段验证的 externalLink XML 和其关系文件，
 /// 并在新工作簿中重建 externalReferences、workbook relationship 与 Content Type 声明。
 fn restore_external_workbook_links(path: &Path, links: &[ExternalWorkbookLink]) -> Result<(), String> {
+    if let Some(link) = links.iter().find(|link| link.supbook_index.is_some() && link.ooxml_part_path.is_none()) {
+        return Err(format!(
+            "无法安全导出 BIFF 外部工作簿链接：SUPBOOK {} 的路径编码尚不支持，已阻止静默丢失链接",
+            link.supbook_index.unwrap_or_default()
+        ));
+    }
     let links: Vec<_> = links.iter().filter(|link| link.ooxml_part_path.is_some()).collect();
     if links.is_empty() {
         return Ok(());
@@ -7177,6 +7183,26 @@ mod tests {
         assert_eq!(link.target.as_deref(), Some("Book.xlsx"));
         assert_eq!(link.sheet_names, vec!["Sheet1"]);
         assert!(link.defined_names.is_empty());
+
+        let encoded_target = "\x01\x01D工作文件\x03源文件.xls";
+        let mut encoded = Vec::new();
+        encoded.extend_from_slice(&1u16.to_le_bytes());
+        encoded.extend_from_slice(&(encoded_target.encode_utf16().count() as u16).to_le_bytes());
+        encoded.push(1);
+        for unit in encoded_target.encode_utf16() {
+            encoded.extend_from_slice(&unit.to_le_bytes());
+        }
+        encoded.extend_from_slice(&6u16.to_le_bytes());
+        encoded.push(0);
+        encoded.extend_from_slice(b"Sheet1");
+        let encoded_link = parse_biff_supbook(&encoded, 1).unwrap();
+        assert_eq!(
+            encoded_link.ooxml_part_path.as_deref(),
+            Some("xl/externalLinks/externalLink2.xml")
+        );
+        assert!(encoded_link.ooxml_xml.as_ref().unwrap().windows(14).any(|w| w == b"<sheetNames>"));
+        assert!(String::from_utf8(encoded_link.ooxml_rels_xml.clone().unwrap())
+            .unwrap().contains("file:///D:/%E5%B7%A5%E4%BD%9C%E6%96%87%E4%BB%B6/%E6%BA%90%E6%96%87%E4%BB%B6.xls"));
 
         let mut internal = Vec::new();
         internal.extend_from_slice(&1u16.to_le_bytes());
