@@ -82,12 +82,36 @@ fn format_formula_cell_number(f: f64) -> String {
     if f == 0.0 {
         return "0".to_string();
     }
-    let mut rendered = format!("{:.10}", f);
+
+    // Excel numeric cells retain about 15 significant decimal digits. Format
+    // at that precision (rather than truncating to 10 decimal places), then
+    // expand the exponent so the cell text remains a plain decimal string.
+    let scientific = format!("{:.14e}", f);
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific formatting always includes an exponent");
+    let exponent: i32 = exponent.parse().expect("formatted exponent is an integer");
+    let negative = mantissa.starts_with('-');
+    let unsigned = mantissa.strip_prefix('-').unwrap_or(mantissa);
+    let digits: String = unsigned.chars().filter(|&ch| ch != '.').collect();
+    let decimal_pos = 1 + exponent;
+    let mut rendered = if decimal_pos <= 0 {
+        format!("0.{}{}", "0".repeat((-decimal_pos) as usize), digits)
+    } else if decimal_pos as usize >= digits.len() {
+        format!("{}{}", digits, "0".repeat(decimal_pos as usize - digits.len()))
+    } else {
+        let split = decimal_pos as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+
     while rendered.contains('.') && rendered.ends_with('0') {
         rendered.pop();
     }
     if rendered.ends_with('.') {
         rendered.pop();
+    }
+    if negative {
+        rendered.insert(0, '-');
     }
     rendered
 }
@@ -3614,7 +3638,7 @@ mod formula_conformance_matrix_tests {
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
         // Friday + two workdays, skipping the Monday holiday, is Wednesday 2024-03-06.
-        let expected = ["9", "7", "5", "45357", "0.0416666667", "34", "56"];
+        let expected = ["9", "7", "5", "45357", "0.0416666666666667", "34", "56"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
@@ -3678,7 +3702,7 @@ mod formula_conformance_matrix_tests {
 
         recalculate_workbook(&mut workbook);
         let sheet = &workbook.sheets[idx];
-        let expected = ["3", "-4", "1.24", "3.1415926536", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
+        let expected = ["3", "-4", "1.24", "3.14159265358979", "1", "1", "2", "-1", "ab1", "xy", "TRUE", "TRUE", "TRUE", "1", "45351"];
         for (row, value) in expected.iter().enumerate() {
             assert_eq!(sheet.rows[row][2].text, *value, "formula result mismatch at C{}", row + 1);
         }
@@ -4313,12 +4337,12 @@ mod clean_float_precision_tests {
     #[test]
     fn formula_cell_format_keeps_legacy_ten_decimal_display_without_changing_cached_precision() {
         use super::format_formula_cell_number;
-        assert_eq!(format_formula_cell_number(1.0 / 24.0), "0.0416666667");
-        assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.1415926536");
+        assert_eq!(format_formula_cell_number(1.0 / 24.0), "0.0416666666666667");
+        assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.14159265358979");
         assert_eq!(format_formula_cell_number(42.0), "42");
         assert_eq!(format_formula_cell_number(-0.0), "0");
         let precise = 1.234567890123_f64;
         assert_eq!(clean_float(precise).parse::<f64>().unwrap().to_bits(), precise.to_bits());
-        assert_eq!(format_formula_cell_number(precise), "1.2345678901");
+        assert_eq!(format_formula_cell_number(precise), "1.234567890123");
     }
 }
