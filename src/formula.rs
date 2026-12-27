@@ -4627,3 +4627,38 @@ mod clean_float_precision_tests {
         assert_eq!(format_formula_cell_number(precise), "1.234567890123");
     }
 }
+
+
+#[cfg(test)]
+mod formula_range_index_tests {
+    use super::{index_range_dependency, query_range_index, RangeDependency, RangeIndex, SparseRangeIter};
+    use crate::model::SheetData;
+
+    #[test]
+    fn range_index_filters_by_sheet_row_and_column() {
+        let mut index = RangeIndex::new();
+        let a: RangeDependency = ((0, 4, 2), 0, 1, 1, 8, 4);
+        let b: RangeDependency = ((0, 5, 2), 0, 10, 0, 20, 10);
+        let c: RangeDependency = ((1, 4, 2), 1, 0, 0, 20, 20);
+        index_range_dependency(&mut index, a);
+        index_range_dependency(&mut index, b);
+        index_range_dependency(&mut index, c);
+
+        assert_eq!(query_range_index(&index, 0, 4, 3), vec![(0, 4, 2)]);
+        assert!(query_range_index(&index, 0, 9, 3).is_empty());
+        assert_eq!(query_range_index(&index, 0, 12, 5), vec![(0, 5, 2)]);
+        assert_eq!(query_range_index(&index, 1, 12, 5), vec![(1, 4, 2)]);
+    }
+
+    #[test]
+    fn sparse_range_iterator_yields_only_stored_cells_in_bounds() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(0, 0, "outside-left".to_string());
+        sheet.set_cell_text_preserve_style(0, 2, "inside".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "inside".to_string());
+        sheet.set_cell_text_preserve_style(3, 5, "outside-right".to_string());
+
+        let cells = SparseRangeIter::new(&sheet.rows, (0, 1), (3, 3)).collect::<Vec<_>>();
+        assert_eq!(cells, vec![(0, 2), (2, 1)]);
+    }
+}
