@@ -260,6 +260,16 @@ pub enum CellKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    SingleAccounting,
+    DoubleAccounting,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum BorderStyle {
     #[default]
     None,
@@ -305,8 +315,10 @@ pub enum VAlign {
 pub struct CellStyle {
     pub bold: bool,
     pub italic: bool,
-    /// 字体下划线；读取 OOXML/BIFF 并在界面和 XLSX 导出中保留。
+    /// 字体下划线；保留原有布尔值供界面使用。
     pub underline: bool,
+    /// 精确保留单线、双线及会计下划线类型。
+    pub underline_style: UnderlineStyle,
     /// 字体删除线。
     pub strikeout: bool,
     /// 原始字体名称；界面可能使用回退字体，但另存时保留字体族。
