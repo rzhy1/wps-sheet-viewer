@@ -8001,10 +8001,16 @@ mod biff8_style_tests {
         // BIFF 的 0x7FFF 字体颜色表示自动颜色（模型中为 None）。
         // rust_xlsxwriter 写出的默认 Office 主题字体可能显式解析为黑色 RGB。
         // 在默认 Office 主题下两者视觉等效，比较前统一为自动默认色，避免把
-        // OOXML 对默认字体颜色的显式序列化误判成样式变化；其他颜色仍严格比较。
+        // OOXML 对默认字体颜色的显式序列化误判成样式变化。
+        // Excel 的换行与缩小字体填充属于互斥的对齐行为；当两者同时存在时，
+        // XLSX 写入器按换行优先输出。与 style_is_preserved 的校验规则保持一致，
+        // 仅在换行已启用时忽略 shrinkToFit 的冗余标志，其他样式字段仍严格比较。
         let canonicalize_style = |mut style: CellStyle| {
             if style.font_color == Some([0, 0, 0]) {
                 style.font_color = None;
+            }
+            if style.wrap_text {
+                style.shrink_to_fit = false;
             }
             style
         };
