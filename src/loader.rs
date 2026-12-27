@@ -5072,43 +5072,31 @@ fn patch_row_height_xml(xml: &str, heights: &HashMap<usize, f32>) -> Result<Stri
         {
             remaining.remove(&row_index);
             let exact_value = format!("{exact_height:.4}");
+            // 先从右向左替换属性值，避免前面的长度变化使后续字节偏移失效。
+            let mut replacements = Vec::with_capacity(2);
             if let Some((value_start, value_end)) = height_value {
-                tag.splice(value_start..value_end, exact_value.bytes());
-                // 对于与工作簿默认行高接近的值，写入库可能省略 customHeight；
-                // 必须显式设为 1，否则读取端会把该行误判为默认高度。
-                let updated = std::str::from_utf8(&tag)
-                    .map_err(|error| format!("修复行高 row 标签编码无效: {error}"))?;
-                let mut reader = XmlReader::from_str(updated);
-                let custom_height = match reader.read_event() {
-                    Ok(Event::Start(element)) | Ok(Event::Empty(element)) => {
-                        element.attributes().flatten().find_map(|attribute| {
-                            if attribute.key.as_ref() == b"customHeight" {
-                                Some((
-                                    attribute.value.as_ref().as_ptr() as usize
-                                        - tag.as_ptr() as usize,
-                                    attribute.value.as_ref().len(),
-                                ))
-                            } else {
-                                None
-                            }
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some((value_start, value_len)) = custom_height {
-                    let tag_start = tag.as_ptr() as usize;
-                    let value_start = value_start.saturating_sub(tag_start);
-                    tag.splice(value_start..value_start + value_len, b"1".iter().copied());
-                } else {
-                    let insert_at = tag.len() - 1
-                        - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
-                    tag.splice(insert_at..insert_at, b" customHeight=\"1\"".iter().copied());
-                }
-            } else {
+                replacements.push((value_start, value_end, exact_value.clone()));
+            }
+            if let Some((value_start, value_end)) = custom_height_value {
+                replacements.push((value_start, value_end, "1".to_string()));
+            }
+            replacements.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+            for (value_start, value_end, value) in replacements {
+                tag.splice(value_start..value_end, value.bytes());
+            }
+
+            // 即使写入库将 15pt 左右的行高视为默认值，也必须显式保留 BIFF ROW 记录。
+            let mut missing_attributes = String::new();
+            if height_value.is_none() {
+                missing_attributes.push_str(&format!(" ht=\"{exact_value}\""));
+            }
+            if custom_height_value.is_none() {
+                missing_attributes.push_str(" customHeight=\"1\"");
+            }
+            if !missing_attributes.is_empty() {
                 let insert_at = tag.len() - 1
                     - usize::from(tag.get(tag.len() - 2) == Some(&b'/'));
-                let attribute = format!(" ht=\"{exact_value}\" customHeight=\"1\"");
-                tag.splice(insert_at..insert_at, attribute.bytes());
+                tag.splice(insert_at..insert_at, missing_attributes.bytes());
             }
         }
 
