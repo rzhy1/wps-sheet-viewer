@@ -7703,7 +7703,7 @@ mod biff8_style_tests {
                         let row_tags: Vec<_> = xml.split("<row").skip(1).filter_map(|part| {
                             let end = part.find('>')?;
                             let tag = &part[..end + 1];
-                            (tag.contains("hidden") || tag.contains("r=\"13\\"") || tag.contains("r=\"19\\"") || tag.contains("r=\"20\\"") || tag.contains("r=\"21\\"") || tag.contains("r=\"22\\"") || tag.contains("r=\"23\\"")).then(|| format!("<row{tag}"))
+                            (tag.contains("hidden") || tag.contains("r=\"13\"") || tag.contains("r=\"19\"") || tag.contains("r=\"20\"") || tag.contains("r=\"21\"") || tag.contains("r=\"22\"") || tag.contains("r=\"23\"")).then(|| format!("<row{tag}"))
                         }).collect();
                         eprintln!("[ET roundtrip diagnostic] sheet1 relevant row tags={:?}", row_tags);
                         }
