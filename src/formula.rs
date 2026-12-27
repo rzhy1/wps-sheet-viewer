@@ -1018,6 +1018,18 @@ impl<'a> Evaluator<'a> {
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
         if !is_function_call {
+            if let Some((first_sheet, last_sheet, start, end, consumed)) =
+                self.parse_3d_reference_range_tokens(t, *p)
+            {
+                *p += consumed;
+                self.register_dynamic_range_dependency(first_sheet, start, end);
+                if last_sheet > first_sheet {
+                    // A bare 3-D reference in scalar context uses the first sheet's
+                    // top-left cell; aggregate functions retain the complete 3-D area.
+                }
+                return Ok(self.eval_cell(first_sheet, start.0, start.1)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(first_sheet, start.0, start.1)));
+            }
             if let Some(Tok::Ident(name)) = t.get(*p) {
                 if !name.eq_ignore_ascii_case("TRUE") && !name.eq_ignore_ascii_case("FALSE") {
                     if let Some(argument) = self.resolve_defined_name_argument(name) {
@@ -1397,6 +1409,25 @@ impl<'a> Evaluator<'a> {
             }
         }
 
+        if let Some((first_sheet, last_sheet, start, end, consumed)) =
+            self.parse_3d_reference_range_tokens(tokens, *pos)
+        {
+            *pos += consumed;
+            for sheet_idx in first_sheet..=last_sheet {
+                self.register_dynamic_range_dependency(sheet_idx, start, end);
+            }
+            return Ok(match name {
+                "ISREF" => FVal::Bool(true),
+                "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(first_sheet)
+                    .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                "ROW" => FVal::Num((start.0 + 1) as f64),
+                "COLUMN" => FVal::Num((start.1 + 1) as f64),
+                "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
+                "COLUMNS" => FVal::Num((end.1 - start.1 + 1) as f64),
+                _ => FVal::Err("#VALUE!"),
+            });
+        }
+
         let first = *pos;
         let parsed = self.parse_reference_at(tokens, first, self.current_sheet_idx);
         let (sheet_idx, start_ref, end_ref, consumed) = match parsed {
@@ -1655,6 +1686,79 @@ impl<'a> Evaluator<'a> {
         (consumed == tokens.len()).then_some((sheet_idx, start, end))
     }
 
+    fn parse_3d_reference_range_tokens(
+        &self,
+        tokens: &[Tok],
+        pos: usize,
+    ) -> Option<(usize, usize, (usize, usize), (usize, usize), usize)> {
+        let (first_name, last_name, endpoint_pos, prefix_consumed) =
+            match tokens.get(pos) {
+                // Excel quotes the complete 3-D sheet span when either sheet name
+                // contains spaces or punctuation: 'First Sheet:Last Sheet'!A1.
+                Some(Tok::QuotedIdent(span)) if tokens.get(pos + 1) == Some(&Tok::Bang) => {
+                    let (first, last) = span.split_once(':')?;
+                    (first, last, pos + 2, 2)
+                }
+                Some(Tok::Ident(first) | Tok::QuotedIdent(first))
+                    if tokens.get(pos + 1) == Some(&Tok::Colon)
+                        && tokens.get(pos + 3) == Some(&Tok::Bang) =>
+                {
+                    let last = match tokens.get(pos + 2) {
+                        Some(Tok::Ident(name) | Tok::QuotedIdent(name)) => name.as_str(),
+                        _ => return None,
+                    };
+                    (first.as_str(), last, pos + 4, 4)
+                }
+                _ => return None,
+            };
+        let first_sheet = self.find_sheet(first_name)?;
+        let last_sheet = self.find_sheet(last_name)?;
+        if first_sheet > last_sheet {
+            return None;
+        }
+        let (endpoint_sheet, start, end, consumed) =
+            self.parse_reference_range_tokens(tokens, endpoint_pos, first_sheet)?;
+        if endpoint_sheet != first_sheet {
+            return None;
+        }
+        Some((first_sheet, last_sheet, start, end, prefix_consumed + consumed))
+    }
+
+    fn collect_3d_reference_argument(
+        &mut self,
+        first_sheet: usize,
+        last_sheet: usize,
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> Result<EvalArg, FormulaError> {
+        const MAX_3D_REFERENCE_CELLS: usize = 1_000_000;
+        let row_count = end.0.saturating_sub(start.0).saturating_add(1);
+        let col_count = end.1.saturating_sub(start.1).saturating_add(1);
+        let sheet_count = last_sheet.saturating_sub(first_sheet).saturating_add(1);
+        let Some(rows) = row_count.checked_mul(sheet_count) else {
+            return Ok(EvalArg::Val(FVal::Err("#NUM!")));
+        };
+        let Some(total_cells) = rows.checked_mul(col_count) else {
+            return Ok(EvalArg::Val(FVal::Err("#NUM!")));
+        };
+        if total_cells > MAX_3D_REFERENCE_CELLS {
+            return Ok(EvalArg::Val(FVal::Err("#NUM!")));
+        }
+
+        let mut values = Vec::with_capacity(total_cells);
+        for sheet_idx in first_sheet..=last_sheet {
+            self.register_dynamic_range_dependency(sheet_idx, start, end);
+            for row in start.0..=end.0 {
+                for col in start.1..=end.1 {
+                    let value = self.eval_cell(sheet_idx, row, col)
+                        .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col));
+                    values.push(value);
+                }
+            }
+        }
+        Ok(EvalArg::Array { values, rows, cols: col_count })
+    }
+
     fn register_dynamic_range_dependency(
         &mut self,
         sheet_idx: usize,
@@ -1826,6 +1930,12 @@ impl<'a> Evaluator<'a> {
         }
         if t.get(*p) == Some(&Tok::LBrace) {
             return self.parse_array_constant(t, p);
+        }
+        if let Some((first_sheet, last_sheet, start, end, consumed)) =
+            self.parse_3d_reference_range_tokens(t, *p)
+        {
+            *p += consumed;
+            return self.collect_3d_reference_argument(first_sheet, last_sheet, start, end);
         }
         if !is_function_call(t, *p) {
             if let Some(Tok::Ident(name)) = t.get(*p) {
@@ -6240,5 +6350,141 @@ mod dynamic_reference_metadata_tests {
         assert_eq!(workbook.sheets[0].rows[1][1].text, "10");
         assert_eq!(workbook.sheets[0].rows[2][1].text, "TRUE");
         assert_eq!(graph.last_recalculated_count, 2);
+    }
+}
+
+
+#[cfg(test)]
+mod three_dimensional_reference_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn three_dimensional_references_aggregate_across_inclusive_sheet_span() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let middle = add_sheet(&mut workbook, "Middle Data");
+        let last = add_sheet(&mut workbook, "Sheet3");
+        set_value(&mut workbook.sheets[first], 0, 0, "1");
+        set_value(&mut workbook.sheets[middle], 0, 0, "2");
+        set_value(&mut workbook.sheets[last], 0, 0, "3");
+        set_value(&mut workbook.sheets[first], 1, 1, "10");
+        set_value(&mut workbook.sheets[middle], 1, 1, "20");
+        set_value(&mut workbook.sheets[last], 1, 1, "30");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(&mut workbook.sheets[summary], 0, 0, "=SUM(Sheet1:Sheet3!A1)");
+        set_formula(&mut workbook.sheets[summary], 1, 0, "=SUM(Sheet1:Sheet3!B2)");
+        set_formula(&mut workbook.sheets[summary], 2, 0, "=AVERAGE(Sheet1:Sheet3!A1)");
+        set_formula(&mut workbook.sheets[summary], 3, 0, "=COUNT(Sheet1:Sheet3!A1)");
+        set_formula(&mut workbook.sheets[summary], 4, 0, "=COUNTBLANK(Sheet1:Sheet3!A1:B2)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "6");
+        assert_eq!(workbook.sheets[summary].rows[1][0].text, "60");
+        assert_eq!(workbook.sheets[summary].rows[2][0].text, "2");
+        assert_eq!(workbook.sheets[summary].rows[3][0].text, "3");
+        assert_eq!(workbook.sheets[summary].rows[4][0].text, "6");
+    }
+
+    #[test]
+    fn three_dimensional_dependencies_invalidate_when_middle_sheet_changes() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "Sheet1");
+        let middle = add_sheet(&mut workbook, "Sheet2");
+        let last = add_sheet(&mut workbook, "Sheet3");
+        set_value(&mut workbook.sheets[first], 0, 0, "1");
+        set_value(&mut workbook.sheets[middle], 0, 0, "2");
+        set_value(&mut workbook.sheets[last], 0, 0, "3");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(&mut workbook.sheets[summary], 0, 0, "=SUM(Sheet1:Sheet3!A1)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "6");
+
+        set_value(&mut workbook.sheets[middle], 0, 0, "20");
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, middle, 0, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "24");
+        assert_eq!(graph.last_recalculated_count, 1);
+    }
+
+    #[test]
+    fn three_dimensional_reference_metadata_uses_first_sheet_and_range_shape() {
+        let mut workbook = WorkbookData::default();
+        add_sheet(&mut workbook, "Sheet1");
+        add_sheet(&mut workbook, "Sheet2");
+        add_sheet(&mut workbook, "Sheet3");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(&mut workbook.sheets[summary], 0, 0, "=ISREF(Sheet1:Sheet3!A1:B2)");
+        set_formula(&mut workbook.sheets[summary], 1, 0, "=ROWS(Sheet1:Sheet3!A1:B2)");
+        set_formula(&mut workbook.sheets[summary], 2, 0, "=COLUMNS(Sheet1:Sheet3!A1:B2)");
+        set_formula(&mut workbook.sheets[summary], 3, 0, "=ROW(Sheet1:Sheet3!A1:B2)");
+        set_formula(&mut workbook.sheets[summary], 4, 0, "=COLUMN(Sheet1:Sheet3!A1:B2)");
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "TRUE");
+        assert_eq!(workbook.sheets[summary].rows[1][0].text, "2");
+        assert_eq!(workbook.sheets[summary].rows[2][0].text, "2");
+        assert_eq!(workbook.sheets[summary].rows[3][0].text, "1");
+        assert_eq!(workbook.sheets[summary].rows[4][0].text, "1");
+    }
+
+    #[test]
+    fn three_dimensional_references_enforce_materialization_limit() {
+        let mut workbook = WorkbookData::default();
+        add_sheet(&mut workbook, "Sheet1");
+        add_sheet(&mut workbook, "Sheet2");
+        let summary = add_sheet(&mut workbook, "Summary");
+        set_formula(&mut workbook.sheets[summary], 0, 0, "=SUM(Sheet1:Sheet2!A:A)");
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[summary].rows[0][0].text, "#NUM!");
+    }
+}
+
+
+#[cfg(test)]
+mod quoted_three_dimensional_reference_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn quoted_sheet_span_names_with_spaces_are_supported() {
+        let mut workbook = WorkbookData::default();
+        for (name, value) in [("First Sheet", "1"), ("Middle Data", "2"), ("Last Sheet", "3")] {
+            let mut sheet = SheetData::default();
+            sheet.name = name.to_string();
+            sheet.set_cell_text_preserve_style(0, 0, value.to_string());
+            workbook.sheets.push(sheet);
+        }
+        let mut summary = SheetData::default();
+        summary.name = "Summary".to_string();
+        summary.set_cell_text_preserve_style(0, 0, "=SUM('First Sheet:Last Sheet'!A1)".to_string());
+        summary.formulas.insert((0, 0), "=SUM('First Sheet:Last Sheet'!A1)".to_string());
+        workbook.sheets.push(summary);
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        assert_eq!(workbook.sheets[3].rows[0][0].text, "6");
     }
 }
