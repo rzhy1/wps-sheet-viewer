@@ -6223,8 +6223,16 @@ mod tests {
         let file = File::open(&path).unwrap();
         let mut archive = ZipArchive::new(file).unwrap();
         let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
-        assert!(xml.contains("<c r=\"A1\" t=\"str\"") && xml.contains("<f>A2</f><v>080202001001</v>"),
-            "text formula result must be stored as OOXML t=\"str\": {xml}");
+        let cell_xml = xml
+            .split("<c ")
+            .find(|part| part.starts_with("r=\"A1\""))
+            .and_then(|part| part.split("</c>").next())
+            .expect("A1 cell XML must exist");
+        assert!(
+            cell_xml.contains(" t=\"str\"")
+                && cell_xml.contains("<f>A2</f><v>080202001001</v>"),
+            "text formula result must be stored as OOXML t=\"str\": {cell_xml}"
+        );
         let reopened = load_spreadsheet(&path).unwrap();
         let cell = &reopened.sheets[0].rows[0][0];
         assert_eq!(cell.kind, CellKind::Text);
