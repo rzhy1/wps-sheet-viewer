@@ -2414,9 +2414,7 @@ impl<'a> Evaluator<'a> {
                     return if format.contains('@') { Ok(FVal::Text(value.as_text())) } else { Ok(FVal::Err("#VALUE!")) };
                 };
                 if let Some(text) = format_excel_date_text(number, &format) {
-                    if format.chars().any(|ch| matches!(ch.to_ascii_lowercase(), 'y' | 'm' | 'd' | 'h' | 's')) {
-                        return Ok(FVal::Text(text));
-                    }
+                    return Ok(FVal::Text(text));
                 }
                 Ok(FVal::Text(format_excel_number_text(number, &format)))
             }
@@ -2917,6 +2915,7 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
     let mut output = String::new();
     let mut index = 0usize;
     let mut time_context = false;
+    let mut recognized_date_token = false;
     while index < chars.len() {
         if chars[index] == '"' {
             index += 1;
@@ -2941,6 +2940,7 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
         }
         let token = chars[index].to_ascii_lowercase();
         if matches!(token, 'y' | 'm' | 'd' | 'h' | 's') {
+            recognized_date_token = true;
             let mut end = index + 1;
             while end < chars.len() && chars[end].to_ascii_lowercase() == token { end += 1; }
             let count = end - index;
@@ -2989,11 +2989,11 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
             index += 1;
         }
     }
-    Some(output)
+    recognized_date_token.then_some(output)
 }
 
 fn format_excel_number_text(number: f64, format: &str) -> String {
-    if format.contains('@') { return number.to_string(); }
+    if format.contains('@') || format.eq_ignore_ascii_case("general") { return number.to_string(); }
     let sections: Vec<&str> = format.split(';').collect();
     let selected = if number < 0.0 && sections.len() > 1 {
         sections[1]
