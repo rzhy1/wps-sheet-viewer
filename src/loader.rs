@@ -7692,6 +7692,18 @@ mod biff8_style_tests {
                     roundtrip_widths.iter().take(8).collect::<Vec<_>>()
                 );
             }
+            let approval_xml = File::open(&roundtrip_path)
+                .ok()
+                .and_then(|file| ZipArchive::new(file).ok())
+                .and_then(|mut archive| read_zip_string(&mut archive, "xl/worksheets/sheet2.xml"));
+            if let Some(xml) = approval_xml {
+                let hidden_row_tags: Vec<_> = xml.split("<row").skip(1)
+                    .filter_map(|part| part.split('>').next())
+                    .filter(|tag| tag.contains("hidden"))
+                    .map(|tag| format!("<row{tag}>"))
+                    .collect();
+                eprintln!("[ET roundtrip diagnostic] approval sheet2 hidden row tags={:?}", hidden_row_tags);
+            }
         }
         assert!(
             roundtrip_structure == source_structure,
