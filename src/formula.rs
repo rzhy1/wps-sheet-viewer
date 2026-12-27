@@ -432,12 +432,11 @@ type RangeIndex = HashMap<usize, HashMap<usize, Vec<RangeDependency>>>;
 
 /// 惰性遍历范围内实际存储的单元格，不预先构造 runs/坐标数组。
 /// 对稀疏区域仅保留行列游标，避免一次性分配与命中段数量成比例的临时 Vec。
-type SparseRows<'a> = std::iter::Take<
-    std::iter::Skip<std::iter::Enumerate<std::slice::Iter<'a, Vec<CellValue>>>>,
->;
+type SparseRows<'a> = std::iter::Enumerate<std::slice::Iter<'a, Vec<CellValue>>>;
 
 struct SparseRangeIter<'a> {
     rows: SparseRows<'a>,
+    row_offset: usize,
     formulas: &'a HashMap<(usize, usize), String>,
     start: (usize, usize),
     end: (usize, usize),
@@ -451,9 +450,16 @@ impl<'a> SparseRangeIter<'a> {
         start: (usize, usize),
         end: (usize, usize),
     ) -> Self {
-        let row_count = end.0.saturating_sub(start.0).saturating_add(1);
+        // 直接切片定位起始行，避免 enumerate().skip(start_row) 从第 0 行线性跳过。
+        // 对接近工作表底部的范围，构造迭代器保持 O(1)。
+        let row_slice = if start.0 <= end.0 {
+            rows.get(start.0..=end.0).unwrap_or(&[])
+        } else {
+            &[]
+        };
         Self {
-            rows: rows.iter().enumerate().skip(start.0).take(row_count),
+            rows: row_slice.iter().enumerate(),
+            row_offset: start.0,
             formulas,
             start,
             end,
@@ -481,7 +487,8 @@ impl Iterator for SparseRangeIter<'_> {
                 self.current = None;
             }
 
-            let (row, values) = self.rows.next()?;
+            let (relative_row, values) = self.rows.next()?;
+            let row = self.row_offset + relative_row;
             self.current = Some((row, values, self.start.1));
         }
     }
