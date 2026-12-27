@@ -5907,24 +5907,12 @@ mod defined_name_formula_tests {
         sheet.set_cell_text_preserve_style(0, 1, "=SUM(Revenue)".to_string());
         sheet.formulas.insert((0, 1), "=SUM(Revenue)".to_string());
         workbook.sheets.push(sheet);
-        workbook.risk_info.defined_names.extend([
-            DefinedName {
-                name: "Revenue".to_string(),
-                formula: "S!$A$1:$A$2".to_string(),
-                local_sheet_id: None,
-                hidden: false,
-            },
-            DefinedName {
-                name: "FirstCell".to_string(),
-                formula: "S!$A$1".to_string(),
-                local_sheet_id: None,
-                hidden: false,
-            },
-        ]);
-        workbook.sheets[0].set_cell_text_preserve_style(1, 1, "=SUM(OFFSET(FirstCell,1,0))".to_string());
-        workbook.sheets[0].formulas.insert((1, 1), "=SUM(OFFSET(FirstCell,1,0))".to_string());
-        workbook.sheets[0].set_cell_text_preserve_style(2, 1, "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
-        workbook.sheets[0].formulas.insert((2, 1), "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "Revenue".to_string(),
+            formula: "S!$A$1:$A$2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
 
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
@@ -6219,13 +6207,25 @@ mod dynamic_reference_metadata_tests {
         sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
         sheet.set_cell_text_preserve_style(0, 1, "=SUM(INDIRECT(\"Revenue\"))".to_string());
         sheet.formulas.insert((0, 1), "=SUM(INDIRECT(\"Revenue\"))".to_string());
+        sheet.set_cell_text_preserve_style(1, 1, "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        sheet.formulas.insert((1, 1), "=SUM(OFFSET(FirstCell,1,0))".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
+        sheet.formulas.insert((2, 1), "=ISREF(INDIRECT(\"FirstCell\"))".to_string());
         workbook.sheets.push(sheet);
-        workbook.risk_info.defined_names.push(DefinedName {
-            name: "Revenue".to_string(),
-            formula: "S!$A$1:$A$2".to_string(),
-            local_sheet_id: None,
-            hidden: false,
-        });
+        workbook.risk_info.defined_names.extend([
+            DefinedName {
+                name: "Revenue".to_string(),
+                formula: "S!$A$1:$A$2".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "FirstCell".to_string(),
+                formula: "S!$A$1".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
 
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
