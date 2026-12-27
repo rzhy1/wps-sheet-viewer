@@ -401,6 +401,8 @@ enum EvalOutcome {
 enum RefParse {
     NotRef,
     Valid { sheet_idx: usize, row: usize, col: usize, consumed: usize },
+    FullColumn { sheet_idx: usize, col: usize, consumed: usize },
+    FullRow { sheet_idx: usize, row: usize, consumed: usize },
     MissingSheet { consumed: usize },
 }
 
@@ -475,6 +477,28 @@ fn query_range_index(index: &RangeIndex, sheet_idx: usize, row: usize, col: usiz
 }
 
 /// 与解析器共用的引用识别逻辑，确保静态依赖扫描和运行时求值对引用语法的理解一致。
+fn parse_excel_column(coord: &str) -> Option<usize> {
+    if coord.is_empty() || !coord.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut value = 0usize;
+    for byte in coord.bytes() {
+        value = value.checked_mul(26)?
+            .checked_add((byte.to_ascii_uppercase() - b'A' + 1) as usize)?;
+        if value > 16_384 { return None; }
+    }
+    (value > 0).then_some(value - 1)
+}
+
+fn parse_excel_row_token(token: &Tok) -> Option<usize> {
+    match token {
+        Tok::Num(value) if value.is_finite()
+            && value.fract() == 0.0
+            && (1.0..=1_048_576.0).contains(value) => Some(*value as usize - 1),
+        _ => None,
+    }
+}
+
 fn parse_reference_tokens(
     workbook: &WorkbookData,
     tokens: &[Tok],
@@ -482,21 +506,40 @@ fn parse_reference_tokens(
     default_sheet: usize,
 ) -> RefParse {
     match (tokens.get(pos), tokens.get(pos + 1), tokens.get(pos + 2)) {
-        (Some(Tok::Ident(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord)))
-        | (Some(Tok::QuotedIdent(sheet_name)), Some(Tok::Bang), Some(Tok::Ident(coord))) => {
-            let Some((row, col)) = parse_excel_coord(coord) else {
-                return RefParse::NotRef;
-            };
+        (Some(Tok::Ident(sheet_name)) | Some(Tok::QuotedIdent(sheet_name)), Some(Tok::Bang), Some(endpoint)) => {
             let target = sheet_name.to_lowercase();
-            match workbook.sheets.iter().position(|sheet| sheet.name.to_lowercase() == target) {
-                Some(sheet_idx) => RefParse::Valid { sheet_idx, row, col, consumed: 3 },
-                None => RefParse::MissingSheet { consumed: 3 },
+            let Some(sheet_idx) = workbook.sheets.iter()
+                .position(|sheet| sheet.name.to_lowercase() == target) else {
+                return RefParse::MissingSheet { consumed: 3 };
+            };
+            match endpoint {
+                Tok::Ident(coord) => {
+                    if let Some((row, col)) = parse_excel_coord(coord) {
+                        RefParse::Valid { sheet_idx, row, col, consumed: 3 }
+                    } else if let Some(col) = parse_excel_column(coord) {
+                        RefParse::FullColumn { sheet_idx, col, consumed: 3 }
+                    } else {
+                        RefParse::NotRef
+                    }
+                }
+                Tok::Num(_) => parse_excel_row_token(endpoint)
+                    .map(|row| RefParse::FullRow { sheet_idx, row, consumed: 3 })
+                    .unwrap_or(RefParse::NotRef),
+                _ => RefParse::NotRef,
             }
         }
-        (Some(Tok::Ident(coord)), _, _) => match parse_excel_coord(coord) {
-            Some((row, col)) => RefParse::Valid { sheet_idx: default_sheet, row, col, consumed: 1 },
-            None => RefParse::NotRef,
-        },
+        (Some(Tok::Ident(coord)), _, _) => {
+            if let Some((row, col)) = parse_excel_coord(coord) {
+                RefParse::Valid { sheet_idx: default_sheet, row, col, consumed: 1 }
+            } else if let Some(col) = parse_excel_column(coord) {
+                RefParse::FullColumn { sheet_idx: default_sheet, col, consumed: 1 }
+            } else {
+                RefParse::NotRef
+            }
+        }
+        (Some(endpoint @ Tok::Num(_)), _, _) => parse_excel_row_token(endpoint)
+            .map(|row| RefParse::FullRow { sheet_idx: default_sheet, row, consumed: 1 })
+            .unwrap_or(RefParse::NotRef),
         _ => RefParse::NotRef,
     }
 }
@@ -518,48 +561,63 @@ fn extract_static_dependencies(
     range_dependents: &mut HashSet<RangeDependency>,
     range_index: &mut RangeIndex,
 ) {
-
     let mut pos = 0usize;
     while pos < tokens.len() {
         if is_function_call(tokens, pos) {
             pos += 1;
             continue;
         }
-
         match parse_reference_tokens(workbook, tokens, pos, formula_key.0) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 let end_pos = pos + consumed;
                 if tokens.get(end_pos) == Some(&Tok::Colon) {
                     match parse_reference_tokens(workbook, tokens, end_pos + 1, sheet_idx) {
-                        RefParse::Valid {
-                            sheet_idx: end_sheet,
-                            row: end_row,
-                            col: end_col,
-                            consumed: end_consumed,
-                        } if end_sheet == sheet_idx => {
-                            let start = (row.min(end_row), col.min(end_col));
-                            let end = (row.max(end_row), col.max(end_col));
-                            let dependency = (formula_key, sheet_idx, start.0, start.1, end.0, end.1);
-                            if range_dependents.insert(dependency) {
-                                index_range_dependency(range_index, dependency);
+                        RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
+                            if end_sheet == sheet_idx => {
+                                let start = (row.min(end_row), col.min(end_col));
+                                let end = (row.max(end_row), col.max(end_col));
+                                let dependency = (formula_key, sheet_idx, start.0, start.1, end.0, end.1);
+                                if range_dependents.insert(dependency) { index_range_dependency(range_index, dependency); }
+                                pos = end_pos + 1 + end_consumed;
+                                continue;
                             }
-                            pos = end_pos + 1 + end_consumed;
-                            continue;
-                        }
                         _ => {}
                     }
                 }
-
-                dependents
-                    .entry((sheet_idx, row, col))
-                    .or_default()
-                    .insert(formula_key);
+                dependents.entry((sheet_idx, row, col)).or_default().insert(formula_key);
                 pos += consumed;
             }
-            RefParse::MissingSheet { consumed } => {
-                // 不存在的工作表引用在求值时会得到 #REF!，但不对应任何可失效的单元格。
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                let end_pos = pos + consumed;
+                if tokens.get(end_pos) == Some(&Tok::Colon) {
+                    if let RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: end_consumed } =
+                        parse_reference_tokens(workbook, tokens, end_pos + 1, sheet_idx) {
+                        if end_sheet == sheet_idx {
+                            let dependency = (formula_key, sheet_idx, 0, col.min(end_col), 1_048_575, col.max(end_col));
+                            if range_dependents.insert(dependency) { index_range_dependency(range_index, dependency); }
+                            pos = end_pos + 1 + end_consumed;
+                            continue;
+                        }
+                    }
+                }
                 pos += consumed;
             }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                let end_pos = pos + consumed;
+                if tokens.get(end_pos) == Some(&Tok::Colon) {
+                    if let RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: end_consumed } =
+                        parse_reference_tokens(workbook, tokens, end_pos + 1, sheet_idx) {
+                        if end_sheet == sheet_idx {
+                            let dependency = (formula_key, sheet_idx, row.min(end_row), 0, row.max(end_row), 16_383);
+                            if range_dependents.insert(dependency) { index_range_dependency(range_index, dependency); }
+                            pos = end_pos + 1 + end_consumed;
+                            continue;
+                        }
+                    }
+                }
+                pos += consumed;
+            }
+            RefParse::MissingSheet { consumed } => pos += consumed,
             RefParse::NotRef => pos += 1,
         }
     }
@@ -905,6 +963,7 @@ impl<'a> Evaluator<'a> {
                 *p += consumed;
                 return Ok(FVal::Err("#REF!"));
             }
+                RefParse::FullColumn { .. } | RefParse::FullRow { .. } => {}
                 RefParse::NotRef => {}
             }
         }
@@ -1191,48 +1250,65 @@ impl<'a> Evaluator<'a> {
         }
 
         let first = *pos;
-        let (sheet_idx, start_ref, end_ref, consumed) =
-            match self.parse_reference_at(tokens, first, self.current_sheet_idx) {
-                RefParse::Valid { sheet_idx, row, col, consumed } => {
-                    let mut end_ref = (row, col);
-                    let mut total_consumed = consumed;
-                    let colon_pos = first + consumed;
-                    if tokens.get(colon_pos) == Some(&Tok::Colon) {
-                        match self.parse_reference_at(tokens, colon_pos + 1, sheet_idx) {
-                            RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
-                                if end_sheet == sheet_idx => {
-                                    end_ref = (end_row, end_col);
-                                    total_consumed += 1 + end_consumed;
-                                }
-                            _ => return Ok(FVal::Err("#REF!")),
+        let parsed = self.parse_reference_at(tokens, first, self.current_sheet_idx);
+        let (sheet_idx, start_ref, end_ref, consumed) = match parsed {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let mut end_ref = (row, col);
+                let mut total = consumed;
+                if tokens.get(first + consumed) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(tokens, first + consumed + 1, sheet_idx) {
+                        RefParse::Valid { sheet_idx: end_sheet, row: er, col: ec, consumed: n } if end_sheet == sheet_idx => {
+                            end_ref = (er, ec);
+                            total += 1 + n;
                         }
+                        _ => return Ok(FVal::Err("#REF!")),
                     }
-                    (sheet_idx, (row, col), end_ref, total_consumed)
                 }
-                RefParse::MissingSheet { consumed } => {
-                    *pos += consumed;
-                    if tokens.get(*pos) == Some(&Tok::Colon) {
-                        *pos += 1;
-                        if let RefParse::Valid { consumed, .. } | RefParse::MissingSheet { consumed } =
-                            self.parse_reference_at(tokens, *pos, self.current_sheet_idx) {
-                            *pos += consumed;
-                        }
+                (sheet_idx, (row, col), end_ref, total)
+            }
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                let colon_pos = first + consumed;
+                if tokens.get(colon_pos) != Some(&Tok::Colon) {
+                    *pos = colon_pos;
+                    return if matches!(name, "ISREF" | "ISFORMULA") { Ok(FVal::Bool(false)) } else { Ok(FVal::Err("#VALUE!")) };
+                }
+                match self.parse_reference_at(tokens, colon_pos + 1, sheet_idx) {
+                    RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: n } if end_sheet == sheet_idx =>
+                        (sheet_idx, (0, col.min(end_col)), (1_048_575, col.max(end_col)), consumed + 1 + n),
+                    _ => return Ok(FVal::Err("#REF!")),
+                }
+            }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                let colon_pos = first + consumed;
+                if tokens.get(colon_pos) != Some(&Tok::Colon) {
+                    *pos = colon_pos;
+                    return if matches!(name, "ISREF" | "ISFORMULA") { Ok(FVal::Bool(false)) } else { Ok(FVal::Err("#VALUE!")) };
+                }
+                match self.parse_reference_at(tokens, colon_pos + 1, sheet_idx) {
+                    RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: n } if end_sheet == sheet_idx =>
+                        (sheet_idx, (row.min(end_row), 0), (row.max(end_row), 16_383), consumed + 1 + n),
+                    _ => return Ok(FVal::Err("#REF!")),
+                }
+            }
+            RefParse::MissingSheet { consumed } => {
+                *pos = first + consumed;
+                if tokens.get(*pos) == Some(&Tok::Colon) {
+                    *pos += 1;
+                    match self.parse_reference_at(tokens, *pos, self.current_sheet_idx) {
+                        RefParse::Valid { consumed, .. }
+                        | RefParse::FullColumn { consumed, .. }
+                        | RefParse::FullRow { consumed, .. }
+                        | RefParse::MissingSheet { consumed } => *pos += consumed,
+                        RefParse::NotRef => {}
                     }
-                    return if matches!(name, "ISREF" | "ISFORMULA") {
-                        Ok(FVal::Bool(false))
-                    } else {
-                        Ok(FVal::Err("#REF!"))
-                    };
                 }
-                RefParse::NotRef => {
-                    let _ = self.parse_cmp(tokens, pos)?;
-                    return if matches!(name, "ISREF" | "ISFORMULA") {
-                        Ok(FVal::Bool(false))
-                    } else {
-                        Ok(FVal::Err("#VALUE!"))
-                    };
-                }
-            };
+                return if matches!(name, "ISREF" | "ISFORMULA") { Ok(FVal::Bool(false)) } else { Ok(FVal::Err("#REF!")) };
+            }
+            RefParse::NotRef => {
+                let _ = self.parse_cmp(tokens, pos)?;
+                return if matches!(name, "ISREF" | "ISFORMULA") { Ok(FVal::Bool(false)) } else { Ok(FVal::Err("#VALUE!")) };
+            }
+        };
         *pos = first + consumed;
         let start = (start_ref.0.min(end_ref.0), start_ref.1.min(end_ref.1));
         let end = (start_ref.0.max(end_ref.0), start_ref.1.max(end_ref.1));
@@ -1263,9 +1339,7 @@ impl<'a> Evaluator<'a> {
                                 let end = (row.max(end_row), col.max(end_col));
                                 if let Some(formula) = self.current_formula {
                                     let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
-                                    if self.range_dependents.insert(dependency) {
-                                        index_range_dependency(self.range_index, dependency);
-                                    }
+                                    if self.range_dependents.insert(dependency) { index_range_dependency(self.range_index, dependency); }
                                 }
                                 return Ok(EvalArg::Range { sheet_idx, start, end });
                             }
@@ -1276,8 +1350,6 @@ impl<'a> Evaluator<'a> {
                         _ => {}
                     }
                 }
-                // A lone cell argument can use the fast path. If an operator follows,
-                // parse the complete expression (for example A1>0 or A1+1).
                 if matches!(t.get(colon_pos), None | Some(Tok::Comma | Tok::RParen)) {
                     *p = first_pos + consumed;
                     return Ok(EvalArg::Val(self.eval_cell(sheet_idx, row, col)
@@ -1285,13 +1357,62 @@ impl<'a> Evaluator<'a> {
                 }
                 return Ok(EvalArg::Val(self.parse_cmp(t, p)?));
             }
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                let colon_pos = first_pos + consumed;
+                if t.get(colon_pos) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(t, colon_pos + 1, sheet_idx) {
+                        RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: end_consumed }
+                            if end_sheet == sheet_idx => {
+                                *p = colon_pos + 1 + end_consumed;
+                                let start = (0, col.min(end_col));
+                                let end = (1_048_575, col.max(end_col));
+                                if let Some(formula) = self.current_formula {
+                                    let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+                                    if self.range_dependents.insert(dependency) { index_range_dependency(self.range_index, dependency); }
+                                }
+                                return Ok(EvalArg::Range { sheet_idx, start, end });
+                            }
+                        RefParse::MissingSheet { consumed } => {
+                            *p = colon_pos + 1 + consumed;
+                            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                        }
+                        _ => return Ok(EvalArg::Val(FVal::Err("#REF!"))),
+                    }
+                }
+            }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                let colon_pos = first_pos + consumed;
+                if t.get(colon_pos) == Some(&Tok::Colon) {
+                    match self.parse_reference_at(t, colon_pos + 1, sheet_idx) {
+                        RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: end_consumed }
+                            if end_sheet == sheet_idx => {
+                                *p = colon_pos + 1 + end_consumed;
+                                let start = (row.min(end_row), 0);
+                                let end = (row.max(end_row), 16_383);
+                                if let Some(formula) = self.current_formula {
+                                    let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+                                    if self.range_dependents.insert(dependency) { index_range_dependency(self.range_index, dependency); }
+                                }
+                                return Ok(EvalArg::Range { sheet_idx, start, end });
+                            }
+                        RefParse::MissingSheet { consumed } => {
+                            *p = colon_pos + 1 + consumed;
+                            return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                        }
+                        _ => return Ok(EvalArg::Val(FVal::Err("#REF!"))),
+                    }
+                }
+            }
             RefParse::MissingSheet { consumed } => {
                 *p = first_pos + consumed;
                 if t.get(*p) == Some(&Tok::Colon) {
                     *p += 1;
-                    if let RefParse::Valid { consumed, .. } | RefParse::MissingSheet { consumed } =
-                        self.parse_reference_at(t, *p, self.current_sheet_idx) {
-                        *p += consumed;
+                    match self.parse_reference_at(t, *p, self.current_sheet_idx) {
+                        RefParse::Valid { consumed, .. }
+                        | RefParse::FullColumn { consumed, .. }
+                        | RefParse::FullRow { consumed, .. }
+                        | RefParse::MissingSheet { consumed } => *p += consumed,
+                        RefParse::NotRef => {}
                     }
                 }
                 return Ok(EvalArg::Val(FVal::Err("#REF!")));
@@ -5104,5 +5225,60 @@ mod text_format_compatibility_tests {
         for (col, wanted) in expected.iter().enumerate() {
             assert_eq!(&row[col].text, wanted, "TEXT format result at column {col}");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod whole_row_column_reference_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn whole_row_and_column_references_work_in_functions() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "1".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "3".to_string());
+        let formulas = [
+            (0, 3, "=SUM(A:A)"),
+            (2, 3, "=SUM(1:1)"),
+            (3, 3, "=ROWS(A:A)"),
+            (4, 3, "=COLUMNS(1:1)"),
+            (5, 3, "=ISREF(A:A)"),
+            (6, 3, "=ISREF(1:1)"),
+            (7, 3, "=SUM(A:C)"),
+            (8, 3, "=SUM(1:3)"),
+        ];
+        for (row, col, formula) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][3].text, "3");
+        assert_eq!(rows[2][3].text, "7");
+        assert_eq!(rows[3][3].text, "1048576");
+        assert_eq!(rows[4][3].text, "16384");
+        assert_eq!(rows[5][3].text, "TRUE");
+        assert_eq!(rows[6][3].text, "TRUE");
+        assert_eq!(rows[7][3].text, "6");
+        assert_eq!(rows[8][3].text, "16");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][3].text, "11");
+        assert_eq!(workbook.sheets[0].rows[2][3].text, "15");
+        assert_eq!(workbook.sheets[0].rows[8][3].text, "40");
     }
 }
