@@ -6040,6 +6040,22 @@ mod formula_range_index_tests {
     }
 
     #[test]
+    fn sparse_range_iterator_returns_empty_when_start_is_beyond_stored_rows() {
+        let mut sheet = SheetData::default();
+        sheet.set_cell_text_preserve_style(1, 0, "earlier".to_string());
+
+        let cells = SparseRangeIter::new(
+            &sheet.rows,
+            &sheet.formulas,
+            (100_000, 0),
+            (1_048_575, 16_383),
+        )
+        .collect::<Vec<_>>();
+
+        assert!(cells.is_empty());
+    }
+
+    #[test]
     fn sparse_range_iterator_yields_only_stored_cells_in_bounds() {
         let mut sheet = SheetData::default();
         sheet.set_cell_text_preserve_style(0, 0, "outside-left".to_string());
