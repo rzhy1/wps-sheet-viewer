@@ -6585,7 +6585,13 @@ mod quoted_three_dimensional_reference_tests {
 
         recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
         assert_eq!(workbook.sheets[3].rows[0][0].text, "6");
+    }
+}
 
+#[cfg(test)]
+mod extended_text_format_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
 
     #[test]
     fn text_supports_elapsed_time_locale_color_and_conditional_sections() {
@@ -6613,6 +6619,5 @@ mod quoted_three_dimensional_reference_tests {
         for (col, wanted) in expected.iter().enumerate() {
             assert_eq!(&row[col].text, wanted, "extended TEXT format result at column {col}");
         }
-    }
     }
 }
