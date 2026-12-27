@@ -68,13 +68,12 @@ fn number_result(value: f64) -> FVal {
 }
 fn clean_float(f: f64) -> String {
     debug_assert!(f.is_finite(), "non-finite values must be represented by FVal::Err");
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        format!("{:.0}", f)
-    } else {
-        let formatted = format!("{:.10}", f);
-        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        if trimmed == "-0" { "0".to_string() } else { trimmed.to_string() }
+    // Use Rust's shortest round-trip representation. Fixed 10-decimal formatting
+    // silently changed valid Excel values with more than 10 fractional digits.
+    if f == 0.0 {
+        return "0".to_string();
     }
+    f.to_string()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4276,5 +4275,22 @@ mod formula_diagnostic_tests {
         assert_eq!(diagnostics.len(),1);
         assert!(matches!(&diagnostics[0].error,FormulaError::UnknownFunction{name} if name=="UNKNOWN_FUNCTION"));
         assert_eq!(workbook.sheets[0].rows[0][0].text,"cached-value");
+    }
+}
+
+
+#[cfg(test)]
+mod clean_float_precision_tests {
+    use super::clean_float;
+
+    #[test]
+    fn preserves_f64_round_trip_precision_without_trailing_zero_noise() {
+        for value in [1.234567890123, 0.000000000123456789, 123456789.12345679, -1.234567890123] {
+            let rendered = clean_float(value);
+            let parsed: f64 = rendered.parse().expect("clean_float must emit a parseable number");
+            assert_eq!(parsed.to_bits(), value.to_bits(), "precision lost for {value}: {rendered}");
+        }
+        assert_eq!(clean_float(-0.0), "0");
+        assert_eq!(clean_float(42.0), "42");
     }
 }
