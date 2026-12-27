@@ -5418,7 +5418,9 @@ mod array_constant_function_tests {
         let mut graph = FormulaDependencyGraph::default();
         let diagnostics = super::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
         assert!(diagnostics.iter().any(|diagnostic| {
-            diagnostic.formula == formula
+            diagnostic.sheet_idx == 0
+                && diagnostic.row == 0
+                && diagnostic.col == 0
                 && matches!(diagnostic.error, super::FormulaError::Parse { .. })
         }));
     }
