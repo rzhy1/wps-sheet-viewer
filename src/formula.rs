@@ -4862,3 +4862,49 @@ mod address_function_tests {
         assert_eq!(rows[4][4].text, "A1");
     }
 }
+
+
+#[cfg(test)]
+mod reference_metadata_function_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn reference_functions_report_reference_and_range_metadata() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formulas = [
+            (0, 0, "=1+1"),
+            (0, 1, "=ISREF(A1)"),
+            (0, 2, "=ISFORMULA(A1)"),
+            (0, 3, "=ISFORMULA(B1)"),
+            (0, 4, "=ROW(A1:B3)"),
+            (0, 5, "=COLUMN(A1:B3)"),
+            (0, 6, "=ROWS(A1:B3)"),
+            (0, 7, "=COLUMNS(A1:B3)"),
+            (1, 8, "=ROW()"),
+            (1, 9, "=COLUMN()"),
+            (0, 10, "=ISREF(123)"),
+        ];
+        for (row, col, formula) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[0].rows;
+        assert_eq!(rows[0][1].text, "TRUE");
+        assert_eq!(rows[0][2].text, "TRUE");
+        assert_eq!(rows[0][3].text, "FALSE");
+        assert_eq!(rows[0][4].text, "1");
+        assert_eq!(rows[0][5].text, "1");
+        assert_eq!(rows[0][6].text, "3");
+        assert_eq!(rows[0][7].text, "2");
+        assert_eq!(rows[1][8].text, "2");
+        assert_eq!(rows[1][9].text, "10");
+        assert_eq!(rows[0][10].text, "FALSE");
+    }
+}
