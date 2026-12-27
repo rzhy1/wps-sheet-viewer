@@ -569,6 +569,19 @@ fn is_function_call(tokens: &[Tok], pos: usize) -> bool {
 }
 
 /// 扫描完整 token 流，为公式建立静态依赖。惰性分支不会执行，但其中的引用仍必须参与失效传播。
+fn find_defined_name<'a>(
+    workbook: &'a WorkbookData,
+    current_sheet_idx: usize,
+    name: &str,
+) -> Option<&'a crate::model::DefinedName> {
+    workbook.risk_info.defined_names.iter()
+        .find(|defined| defined.local_sheet_id == Some(current_sheet_idx)
+            && defined.name.eq_ignore_ascii_case(name))
+        .or_else(|| workbook.risk_info.defined_names.iter()
+            .find(|defined| defined.local_sheet_id.is_none()
+                && defined.name.eq_ignore_ascii_case(name)))
+}
+
 fn extract_static_dependencies(
     workbook: &WorkbookData,
     formula_key: CellKey,
@@ -577,6 +590,24 @@ fn extract_static_dependencies(
     range_dependents: &mut HashSet<RangeDependency>,
     range_index: &mut RangeIndex,
 ) {
+    let mut expanding_names = HashSet::new();
+    extract_static_dependencies_inner(
+        workbook, formula_key, tokens, dependents, range_dependents, range_index,
+        &mut expanding_names, 0,
+    );
+}
+
+fn extract_static_dependencies_inner(
+    workbook: &WorkbookData,
+    formula_key: CellKey,
+    tokens: &[Tok],
+    dependents: &mut HashMap<CellKey, HashSet<CellKey>>,
+    range_dependents: &mut HashSet<RangeDependency>,
+    range_index: &mut RangeIndex,
+    expanding_names: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > 32 { return; }
     let mut pos = 0usize;
     while pos < tokens.len() {
         if is_function_call(tokens, pos) {
@@ -634,14 +665,32 @@ fn extract_static_dependencies(
                 pos += consumed;
             }
             RefParse::MissingSheet { consumed } => pos += consumed,
-            RefParse::NotRef => pos += 1,
+            RefParse::NotRef => {
+                if let Some(Tok::Ident(name)) = tokens.get(pos) {
+                    if !is_function_call(tokens, pos) {
+                        if let Some(defined) = find_defined_name(workbook, formula_key.0, name) {
+                            let key = format!("{}:{}", defined.local_sheet_id.map_or_else(|| "*".to_string(), |id| id.to_string()), defined.name.to_ascii_lowercase());
+                            if expanding_names.insert(key.clone()) {
+                                let expr = defined.formula.trim().trim_start_matches('=');
+                                if let Ok(expanded) = tokenize(expr) {
+                                    extract_static_dependencies_inner(
+                                        workbook, formula_key, &expanded, dependents,
+                                        range_dependents, range_index, expanding_names, depth + 1,
+                                    );
+                                }
+                                expanding_names.remove(&key);
+                            }
+                        }
+                    }
+                }
+                pos += 1;
+            }
         }
     }
 }
 
 
-/// 公式引擎对外可见的诊断类型。当前 parser 内部仍保留兼容用的单位错误，
-/// 此类型先用于重算后的可诊断结果，后续可逐步替换词法/语法内部错误。
+/// 公式引擎对外可见的结构化诊断类型；词法、语法、函数和求值错误均通过此类型传播。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormulaError {
     Lex { pos: usize, ch: char },
@@ -969,6 +1018,20 @@ impl<'a> Evaluator<'a> {
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
         if !is_function_call {
+            if let Some(Tok::Ident(name)) = t.get(*p) {
+                if !name.eq_ignore_ascii_case("TRUE") && !name.eq_ignore_ascii_case("FALSE") {
+                    if let Some(argument) = self.resolve_defined_name_argument(name) {
+                        *p += 1;
+                        return match argument {
+                            EvalArg::Val(value) => Ok(value),
+                            EvalArg::Range { sheet_idx, start, .. } =>
+                                Ok(self.eval_cell(sheet_idx, start.0, start.1)
+                                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, start.0, start.1))),
+                            EvalArg::Array { values, .. } => Ok(values.into_iter().next().unwrap_or(FVal::Empty)),
+                        };
+                    }
+                }
+            }
             match self.parse_reference_at(t, *p, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
                 *p += consumed;
@@ -1404,9 +1467,96 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn resolve_defined_name_argument(&mut self, name: &str) -> Option<EvalArg> {
+        let formula = find_defined_name(self.workbook, self.current_sheet_idx, name)?.formula.clone();
+        let expr = formula.trim().trim_start_matches('=').to_string();
+        let tokenized = match self.token_cache.get(&expr) {
+            Some(cached) => cached.clone(),
+            None => {
+                let parsed = tokenize(&expr).map(Arc::new);
+                self.token_cache.insert(expr.clone(), parsed.clone());
+                parsed
+            }
+        };
+        let tokens = tokenized.ok()?;
+
+        if tokens.len() == 1 {
+            let literal = match tokens.first()? {
+                Tok::Num(value) => Some(FVal::Num(*value)),
+                Tok::Str(value) => Some(FVal::Text(value.clone())),
+                Tok::Ident(value) if value.eq_ignore_ascii_case("TRUE") => Some(FVal::Bool(true)),
+                Tok::Ident(value) if value.eq_ignore_ascii_case("FALSE") => Some(FVal::Bool(false)),
+                Tok::RefError => Some(FVal::Err("#REF!")),
+                _ => None,
+            };
+            if let Some(value) = literal { return Some(EvalArg::Val(value)); }
+        }
+
+        let (sheet_idx, start, end, consumed) = match parse_reference_tokens(
+            self.workbook, &tokens, 0, self.current_sheet_idx,
+        ) {
+            RefParse::Valid { sheet_idx, row, col, consumed } => {
+                let mut end = (row, col);
+                let mut total = consumed;
+                if tokens.get(consumed) == Some(&Tok::Colon) {
+                    match parse_reference_tokens(self.workbook, &tokens, consumed + 1, sheet_idx) {
+                        RefParse::Valid { sheet_idx: end_sheet, row: end_row, col: end_col, consumed: end_consumed }
+                            if end_sheet == sheet_idx => {
+                                end = (end_row, end_col);
+                                total += 1 + end_consumed;
+                            }
+                        _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                    }
+                }
+                (sheet_idx, (row.min(end.0), col.min(end.1)), (row.max(end.0), col.max(end.1)), total)
+            }
+            RefParse::FullColumn { sheet_idx, col, consumed } => {
+                if tokens.get(consumed) != Some(&Tok::Colon) { return None; }
+                match parse_reference_tokens(self.workbook, &tokens, consumed + 1, sheet_idx) {
+                    RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: end_consumed }
+                        if end_sheet == sheet_idx => (sheet_idx, (0, col.min(end_col)), (1_048_575, col.max(end_col)), consumed + 1 + end_consumed),
+                    _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                }
+            }
+            RefParse::FullRow { sheet_idx, row, consumed } => {
+                if tokens.get(consumed) != Some(&Tok::Colon) { return None; }
+                match parse_reference_tokens(self.workbook, &tokens, consumed + 1, sheet_idx) {
+                    RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: end_consumed }
+                        if end_sheet == sheet_idx => (sheet_idx, (row.min(end_row), 0), (row.max(end_row), 16_383), consumed + 1 + end_consumed),
+                    _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                }
+            }
+            RefParse::MissingSheet { .. } => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+            RefParse::NotRef => return None,
+        };
+        if consumed != tokens.len() { return None; }
+        if start == end {
+            let value = self.eval_cell(sheet_idx, start.0, start.1)
+                .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, start.0, start.1));
+            return Some(EvalArg::Val(value));
+        }
+        if let Some(formula) = self.current_formula {
+            let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
+            if self.range_dependents.insert(dependency) {
+                index_range_dependency(self.range_index, dependency);
+            }
+        }
+        Some(EvalArg::Range { sheet_idx, start, end })
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
         if t.get(*p) == Some(&Tok::LBrace) {
             return self.parse_array_constant(t, p);
+        }
+        if !is_function_call(t, *p) {
+            if let Some(Tok::Ident(name)) = t.get(*p) {
+                if !name.eq_ignore_ascii_case("TRUE") && !name.eq_ignore_ascii_case("FALSE") {
+                    if let Some(argument) = self.resolve_defined_name_argument(name) {
+                        *p += 1;
+                        return Ok(argument);
+                    }
+                }
+            }
         }
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
@@ -5443,5 +5593,113 @@ mod array_constant_function_tests {
                 && diagnostic.col == 0
                 && matches!(diagnostic.error, super::FormulaError::Parse { .. })
         }));
+    }
+}
+
+
+#[cfg(test)]
+mod defined_name_formula_tests {
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use crate::model::{DefinedName, SheetData, WorkbookData};
+
+    #[test]
+    fn named_ranges_are_resolved_and_participate_in_incremental_dependencies() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=SUM(Revenue)".to_string());
+        sheet.formulas.insert((0, 1), "=SUM(Revenue)".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "Revenue".to_string(),
+            formula: "S!$A$1:$A$2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        recalculate_workbook_incremental_with_kind(&mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+    }
+
+    #[test]
+    fn local_defined_name_takes_precedence_over_workbook_name() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "5".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "20".to_string());
+        sheet.set_cell_text_preserve_style(0, 2, "=SUM(Rate)".to_string());
+        sheet.formulas.insert((0, 2), "=SUM(Rate)".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.extend([
+            DefinedName { name: "Rate".to_string(), formula: "S!$A$1".to_string(), local_sheet_id: None, hidden: false },
+            DefinedName { name: "Rate".to_string(), formula: "S!$B$1".to_string(), local_sheet_id: Some(0), hidden: false },
+        ]);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][2].text, "20");
+    }
+
+    #[test]
+    fn literal_defined_names_work_in_scalar_expressions() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "=TaxRate*100".to_string());
+        sheet.formulas.insert((0, 0), "=TaxRate*100".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "TaxRate".to_string(),
+            formula: "0.15".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "15");
+    }
+}
+
+
+#[cfg(test)]
+mod defined_name_lazy_dependency_tests {
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use crate::model::{DefinedName, SheetData, WorkbookData};
+
+    #[test]
+    fn named_range_in_unselected_lazy_branch_still_invalidates_formula() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=IF(FALSE,SUM(Revenue),0)".to_string());
+        sheet.formulas.insert((0, 1), "=IF(FALSE,SUM(Revenue),0)".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "Revenue".to_string(),
+            formula: "S!$A$1:$A$2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "0");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "9".to_string());
+        recalculate_workbook_incremental_with_kind(&mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "0");
+        assert_eq!(graph.last_recalculated_count, 1,
+            "static dependency expansion must retain named ranges in unselected IF branches");
     }
 }
