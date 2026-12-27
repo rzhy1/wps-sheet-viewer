@@ -1353,6 +1353,50 @@ impl<'a> Evaluator<'a> {
             };
         }
 
+        // OFFSET / INDIRECT produce references, so reference metadata functions
+        // must inspect the reference itself instead of its implicit-intersection value.
+        if is_function_call(tokens, *pos) {
+            if let Some(Tok::Ident(function_name)) = tokens.get(*pos) {
+                let function_name = function_name.to_ascii_uppercase();
+                if matches!(function_name.as_str(), "OFFSET" | "INDIRECT") {
+                    *pos += 2;
+                    let argument = self.parse_dynamic_reference_function_after_open(
+                        &function_name, tokens, pos,
+                    )?;
+                    if tokens.get(*pos) != Some(&Tok::RParen) {
+                        return Err(FormulaError::Parse {
+                            pos: *pos,
+                            expected: "动态引用函数右括号 ')'".to_string(),
+                        });
+                    }
+                    *pos += 1;
+                    return Ok(match argument {
+                        EvalArg::Range { sheet_idx, start, end } => match name {
+                            "ISREF" => FVal::Bool(true),
+                            "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(sheet_idx)
+                                .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                            "ROW" => FVal::Num((start.0 + 1) as f64),
+                            "COLUMN" => FVal::Num((start.1 + 1) as f64),
+                            "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
+                            "COLUMNS" => FVal::Num((end.1 - start.1 + 1) as f64),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                        EvalArg::Array { rows, cols, .. } => match name {
+                            "ISREF" | "ISFORMULA" => FVal::Bool(false),
+                            "ROWS" => FVal::Num(rows as f64),
+                            "COLUMNS" => FVal::Num(cols as f64),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                        EvalArg::Val(FVal::Err(error)) => FVal::Err(error),
+                        EvalArg::Val(_) => match name {
+                            "ISREF" | "ISFORMULA" => FVal::Bool(false),
+                            _ => FVal::Err("#VALUE!"),
+                        },
+                    });
+                }
+            }
+        }
+
         let first = *pos;
         let parsed = self.parse_reference_at(tokens, first, self.current_sheet_idx);
         let (sheet_idx, start_ref, end_ref, consumed) = match parsed {
@@ -1635,21 +1679,37 @@ impl<'a> Evaluator<'a> {
                 Ok(parsed) => parsed,
                 Err(_) => return Ok(EvalArg::Val(FVal::Err("#REF!"))),
             };
-            let Some((sheet_idx, start, end, consumed)) =
+            if let Some((sheet_idx, start, end, consumed)) =
                 self.parse_reference_range_tokens(&parsed_tokens, 0, self.current_sheet_idx)
-            else {
-                return Ok(EvalArg::Val(FVal::Err("#REF!")));
-            };
-            if consumed != parsed_tokens.len() {
-                return Ok(EvalArg::Val(FVal::Err("#REF!")));
+            {
+                if consumed != parsed_tokens.len() {
+                    return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                }
+                self.register_dynamic_range_dependency(sheet_idx, start, end);
+                return Ok(EvalArg::Range { sheet_idx, start, end });
             }
-            self.register_dynamic_range_dependency(sheet_idx, start, end);
-            return Ok(EvalArg::Range { sheet_idx, start, end });
+            // INDIRECT also accepts workbook- and sheet-scoped defined names.
+            if let [Tok::Ident(name)] = parsed_tokens.as_slice() {
+                if let Some(argument) = self.resolve_defined_name_argument(name) {
+                    return Ok(argument);
+                }
+            }
+            return Ok(EvalArg::Val(FVal::Err("#REF!")));
         }
 
-        let Some((sheet_idx, base_start, base_end, consumed)) =
+        let base_reference =
             self.parse_reference_range_tokens(tokens, *pos, self.current_sheet_idx)
-        else {
+                .or_else(|| {
+                    if let Some(Tok::Ident(name)) = tokens.get(*pos) {
+                        if let Some(EvalArg::Range { sheet_idx, start, end }) =
+                            self.resolve_defined_name_argument(name)
+                        {
+                            return Some((sheet_idx, start, end, 1));
+                        }
+                    }
+                    None
+                });
+        let Some((sheet_idx, base_start, base_end, consumed)) = base_reference else {
             return Ok(EvalArg::Val(FVal::Err("#REF!")));
         };
         *pos += consumed;
@@ -6080,5 +6140,70 @@ mod offset_indirect_reference_tests {
         assert_eq!(workbook.sheets[data].rows[0][1].text, "#REF!");
         assert_eq!(workbook.sheets[data].rows[1][1].text, "#REF!");
         assert_eq!(workbook.sheets[data].rows[2][1].text, "#VALUE!");
+    }
+}
+
+
+#[cfg(test)]
+mod dynamic_reference_metadata_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{DefinedName, SheetData, WorkbookData};
+
+    #[test]
+    fn reference_metadata_functions_preserve_dynamic_reference_identity() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "1".to_string());
+        sheet.set_cell_text_preserve_style(1, 1, "2".to_string());
+        sheet.set_cell_text_preserve_style(2, 1, "=1+1".to_string());
+        sheet.formulas.insert((2, 1), "=1+1".to_string());
+        let formulas = [
+            (0, 3, "=ISREF(OFFSET(A1,1,1))", "TRUE"),
+            (1, 3, "=ISREF(INDIRECT(\"A1\"))", "TRUE"),
+            (2, 3, "=ROW(OFFSET(A1,1,1))", "2"),
+            (3, 3, "=COLUMN(INDIRECT(\"B2\"))", "2"),
+            (4, 3, "=ROWS(OFFSET(A1,0,0,2,3))", "2"),
+            (5, 3, "=COLUMNS(INDIRECT(\"A1:B3\"))", "2"),
+            (6, 3, "=ISFORMULA(INDIRECT(\"B3\"))", "TRUE"),
+        ];
+        for (row, col, formula, _) in formulas {
+            sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+            sheet.formulas.insert((row, col), formula.to_string());
+        }
+        workbook.sheets.push(sheet);
+
+        recalculate_workbook_with_graph(&mut workbook, &mut FormulaDependencyGraph::default());
+        for (row, col, _, expected) in formulas {
+            assert_eq!(workbook.sheets[0].rows[row][col].text, expected);
+        }
+    }
+
+    #[test]
+    fn indirect_resolves_defined_names_and_keeps_incremental_dependencies() {
+        use super::{recalculate_workbook_incremental_with_kind, ChangeKind};
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=SUM(INDIRECT(\"Revenue\"))".to_string());
+        sheet.formulas.insert((0, 1), "=SUM(INDIRECT(\"Revenue\"))".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "Revenue".to_string(),
+            formula: "S!$A$1:$A$2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
     }
 }
