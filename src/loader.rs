@@ -8011,9 +8011,15 @@ mod biff8_style_tests {
         let cell_style_snapshot = |workbook: &WorkbookData| {
             workbook.sheets.iter().map(|sheet| {
                 let cells = sheet.rows.iter().enumerate().flat_map(|(r, row)| {
-                    row.iter().enumerate().filter_map(|(c, cell)| {
+                    row.iter().enumerate().filter_map(move |(c, cell)| {
                         (cell.style_idx != 0 || !cell.text.is_empty())
-                            .then(|| (r, c, canonicalize_style(sheet.style_of(cell.style_idx).clone())))
+                            .then(|| {
+                                (
+                                    r,
+                                    c,
+                                    canonicalize_style(sheet.style_of(cell.style_idx).clone()),
+                                )
+                            })
                     })
                 }).collect::<Vec<_>>();
                 (sheet.name.clone(), cells)
