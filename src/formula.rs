@@ -260,8 +260,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                 }
             }
             '"' => {
+                let quote_pos = i;
                 i += 1;
                 let mut s = String::new();
+                let mut closed = false;
                 while i < chars.len() {
                     if chars[i] == '"' {
                         if chars.get(i + 1) == Some(&'"') {
@@ -270,10 +272,14 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                             continue;
                         }
                         i += 1;
+                        closed = true;
                         break;
                     }
                     s.push(chars[i]);
                     i += 1;
+                }
+                if !closed {
+                    return Err(FormulaError::Lex { pos: quote_pos, ch: '"' });
                 }
                 tokens.push(Tok::Str(s));
             }
@@ -4334,18 +4340,53 @@ mod extended_formula_function_tests {
 mod formula_diagnostic_tests {
     use super::{recalculate_workbook_with_diagnostics,FormulaDependencyGraph,FormulaError};
     use crate::model::{SheetData,WorkbookData};
-    #[test]
-    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache(){
-        let mut workbook=WorkbookData::default();
-        let mut sheet=SheetData::default();sheet.name="S".into();
-        sheet.set_cell_text_preserve_style(0,0,"cached-value".into());
-        sheet.formulas.insert((0,0),"=UNKNOWN_FUNCTION(1)".into());
+    fn diagnose(formula: &str) -> FormulaError {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".into();
+        sheet.set_cell_text_preserve_style(0, 0, "cached-value".into());
+        sheet.formulas.insert((0, 0), formula.into());
         workbook.sheets.push(sheet);
-        let mut graph=FormulaDependencyGraph::default();
-        let diagnostics=recalculate_workbook_with_diagnostics(&mut workbook,&mut graph);
-        assert_eq!(diagnostics.len(),1);
-        assert!(matches!(&diagnostics[0].error,FormulaError::UnknownFunction{name} if name=="UNKNOWN_FUNCTION"));
-        assert_eq!(workbook.sheets[0].rows[0][0].text,"cached-value");
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "cached-value");
+        diagnostics[0].error.clone()
+    }
+
+    #[test]
+    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache() {
+        assert!(matches!(
+            diagnose("=UNKNOWN_FUNCTION(1)"),
+            FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION"
+        ));
+    }
+
+    #[test]
+    fn lexer_reports_the_exact_position_of_an_unsupported_character() {
+        assert_eq!(
+            diagnose("=SUM(1,@2)"),
+            FormulaError::Lex { pos: 6, ch: '@' }
+        );
+    }
+
+    #[test]
+    fn unterminated_string_is_a_lexical_error() {
+        assert_eq!(
+            diagnose("=\"unterminated"),
+            FormulaError::Lex { pos: 0, ch: '"' }
+        );
+    }
+
+    #[test]
+    fn parser_reports_a_missing_operand_with_its_token_position() {
+        assert_eq!(
+            diagnose("=1+"),
+            FormulaError::Parse {
+                pos: 2,
+                expected: "有效表达式或闭合括号".to_string(),
+            }
+        );
     }
 }
 
