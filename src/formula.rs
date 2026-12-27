@@ -3739,7 +3739,7 @@ fn select_excel_format_section<'a>(number: f64, sections: &'a [&'a str]) -> &'a 
 /// Remove color/condition/locale directives while retaining elapsed-time tokens.
 /// Currency symbols embedded in locale directives are preserved.
 fn strip_excel_format_directives(format: &str) -> String {
-    let chars: Vec<char> = normalized.chars().collect();
+    let chars: Vec<char> = format.chars().collect();
     let mut output = String::new();
     let mut index = 0usize;
     while index < chars.len() {
@@ -3783,7 +3783,7 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
     const MONTHS_LONG: [&str; 12] = ["January","February","March","April","May","June","July","August","September","October","November","December"];
     const WEEKDAYS_SHORT: [&str; 7] = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
     const WEEKDAYS_LONG: [&str; 7] = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
-    let chars: Vec<char> = format.chars().collect();
+    let chars: Vec<char> = normalized.chars().collect();
     let mut output = String::new();
     let mut index = 0usize;
     let mut time_context = false;
