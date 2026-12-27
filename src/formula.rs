@@ -138,7 +138,10 @@ enum Tok {
     Ge,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
     Comma,
+    Semicolon,
     Colon,
     RefError,
 }
@@ -201,8 +204,20 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                 tokens.push(Tok::RParen);
                 i += 1;
             }
-            ',' | ';' => {
+            '{' => {
+                tokens.push(Tok::LBrace);
+                i += 1;
+            }
+            '}' => {
+                tokens.push(Tok::RBrace);
+                i += 1;
+            }
+            ',' => {
                 tokens.push(Tok::Comma);
+                i += 1;
+            }
+            ';' => {
+                tokens.push(Tok::Semicolon);
                 i += 1;
             }
             ':' => {
@@ -390,6 +405,7 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
 #[derive(Clone)]
 enum EvalArg {
     Val(FVal),
+    Array { values: Vec<FVal>, rows: usize, cols: usize },
     Range { sheet_idx: usize, start: (usize, usize), end: (usize, usize) },
 }
 
@@ -1325,7 +1341,56 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn parse_array_constant(&self, tokens: &[Tok], pos: &mut usize) -> Result<EvalArg, FormulaError> {
+        if tokens.get(*pos) != Some(&Tok::LBrace) {
+            return Err(FormulaError::Parse { pos: *pos, expected: "数组常量起始符 '{'".to_string() });
+        }
+        *pos += 1;
+        let mut values = Vec::new();
+        let mut rows = 1usize;
+        let mut row_cols = 0usize;
+        let mut expected_cols = None;
+        loop {
+            let value = match tokens.get(*pos) {
+                Some(Tok::Num(number)) => FVal::Num(*number),
+                Some(Tok::Str(text)) => FVal::Text(text.clone()),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("TRUE") => FVal::Bool(true),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("FALSE") => FVal::Bool(false),
+                Some(Tok::RefError) => FVal::Err("#REF!"),
+                _ => return Err(FormulaError::Parse { pos: *pos, expected: "数组常量中的数字、文本、逻辑值或错误值".to_string() }),
+            };
+            values.push(value);
+            row_cols += 1;
+            *pos += 1;
+
+            match tokens.get(*pos) {
+                Some(Tok::Comma) => *pos += 1,
+                Some(Tok::Semicolon) => {
+                    if expected_cols.is_some_and(|cols| cols != row_cols) {
+                        return Err(FormulaError::Parse { pos: *pos, expected: "每行具有相同列数的矩形数组".to_string() });
+                    }
+                    expected_cols = Some(row_cols);
+                    rows += 1;
+                    row_cols = 0;
+                    *pos += 1;
+                }
+                Some(Tok::RBrace) => {
+                    if expected_cols.is_some_and(|cols| cols != row_cols) {
+                        return Err(FormulaError::Parse { pos: *pos, expected: "每行具有相同列数的矩形数组".to_string() });
+                    }
+                    let cols = expected_cols.unwrap_or(row_cols);
+                    *pos += 1;
+                    return Ok(EvalArg::Array { values, rows, cols });
+                }
+                _ => return Err(FormulaError::Parse { pos: *pos, expected: "数组列分隔符 ','、行分隔符 ';' 或结束符 '}'".to_string() }),
+            }
+        }
+    }
+
     fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
+        if t.get(*p) == Some(&Tok::LBrace) {
+            return self.parse_array_constant(t, p);
+        }
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
