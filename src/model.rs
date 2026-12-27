@@ -82,7 +82,7 @@ pub struct WorkbookRiskInfo {
     pub has_conditional_formatting: bool,
     pub has_data_validations: bool,
     pub has_external_links: bool,
-    /// 已解析的外部工作簿链接元数据；写入器尚未完成原始部件回写，风险提示继续保留。
+    /// 已解析的外部工作簿链接元数据；仅在原始部件及关系均完整时允许写回。
     pub external_workbook_links: Vec<ExternalWorkbookLink>,
     /// BIFF EXTERNSHEET 的 XTI 索引映射，供外部 3D 公式引用解析使用。
     pub external_sheet_references: Vec<ExternalSheetReference>,
