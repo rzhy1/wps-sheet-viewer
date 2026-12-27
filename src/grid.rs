@@ -687,7 +687,7 @@ pub fn draw_spreadsheet_grid(
                                 let te = ui.add_sized(
                                     inner_size,
                                     egui::TextEdit::singleline(editing_text)
-                                        .align(egui::Align::Center)
+                                        .align(egui::Align2::CENTER_CENTER)
                                         .frame(egui::Frame::NONE),
                                 );
                                 if *editing_just_started {
