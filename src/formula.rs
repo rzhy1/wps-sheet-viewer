@@ -4477,7 +4477,7 @@ mod formula_diagnostic_tests {
             diagnose("=1+"),
             FormulaError::Parse {
                 pos: 2,
-                expected: "有效表达式或闭合括号".to_string(),
+                expected: "值、引用或函数调用".to_string(),
             }
         );
     }
