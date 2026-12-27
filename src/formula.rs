@@ -68,12 +68,28 @@ fn number_result(value: f64) -> FVal {
 }
 fn clean_float(f: f64) -> String {
     debug_assert!(f.is_finite(), "non-finite values must be represented by FVal::Err");
-    // Use Rust's shortest round-trip representation. Fixed 10-decimal formatting
-    // silently changed valid Excel values with more than 10 fractional digits.
+    // Internal text coercion must preserve the exact f64 value.
     if f == 0.0 {
         return "0".to_string();
     }
     f.to_string()
+}
+
+/// Preserve the formula-cell text convention while keeping the cached FVal
+/// at full f64 precision. This is a presentation boundary, not a calculation
+/// conversion: formula-to-formula coercion continues to use clean_float().
+fn format_formula_cell_number(f: f64) -> String {
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    let mut rendered = format!("{:.10}", f);
+    while rendered.contains('.') && rendered.ends_with('0') {
+        rendered.pop();
+    }
+    if rendered.ends_with('.') {
+        rendered.pop();
+    }
+    rendered
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2871,7 +2887,7 @@ fn apply_formula_results(
             let style_idx = sheet.rows[r][c].style_idx;
             let (text, kind) = match val {
                 FVal::Num(n) if !n.is_finite() => ("#NUM!".to_string(), CellKind::Error),
-                FVal::Num(n) => (clean_float(*n), CellKind::Number),
+                FVal::Num(n) => (format_formula_cell_number(*n), CellKind::Number),
                 FVal::Text(s) => (s.clone(), CellKind::Text),
                 FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
                 FVal::Empty => (String::new(), CellKind::Empty),
@@ -4292,5 +4308,17 @@ mod clean_float_precision_tests {
         }
         assert_eq!(clean_float(-0.0), "0");
         assert_eq!(clean_float(42.0), "42");
+    }
+
+    #[test]
+    fn formula_cell_format_keeps_legacy_ten_decimal_display_without_changing_cached_precision() {
+        use super::format_formula_cell_number;
+        assert_eq!(format_formula_cell_number(1.0 / 24.0), "0.0416666667");
+        assert_eq!(format_formula_cell_number(std::f64::consts::PI), "3.1415926536");
+        assert_eq!(format_formula_cell_number(42.0), "42");
+        assert_eq!(format_formula_cell_number(-0.0), "0");
+        let precise = 1.234567890123_f64;
+        assert_eq!(clean_float(precise).parse::<f64>().unwrap().to_bits(), precise.to_bits());
+        assert_eq!(format_formula_cell_number(precise), "1.2345678901");
     }
 }
