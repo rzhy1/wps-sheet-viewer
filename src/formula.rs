@@ -550,21 +550,6 @@ fn is_known_function_name(name: &str) -> bool {
         "OFFSET"|"INDIRECT"|"ADDRESS"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
 }
 
-fn diagnose_unsupported_formula(formula: &str) -> FormulaError {
-    let expression=formula.trim().trim_start_matches('=');
-    if let Ok(tokens)=tokenize(expression) {
-        for pair in tokens.windows(2) {
-            if let [Tok::Ident(name),Tok::LParen]=pair {
-                let upper=name.to_ascii_uppercase();
-                if !is_known_function_name(&upper) {
-                    return FormulaError::UnknownFunction{name:upper};
-                }
-            }
-        }
-    }
-    FormulaError::Unsupported{feature:"公式语法、引用形式或函数参数尚未实现".to_string()}
-}
-
 /// 完整重算并返回未计算公式的诊断。Unsupported 公式仍保留原缓存单元格，不会被错误文本覆盖。
 pub fn recalculate_workbook_with_diagnostics(
     workbook: &mut WorkbookData,
@@ -719,23 +704,11 @@ impl<'a> Evaluator<'a> {
                 pos,
                 expected: "公式结束".to_string(),
             }),
-            Err(()) => {
-                let has_function_call = tokens.windows(2).any(|pair| {
-                    matches!(pair, [Tok::Ident(_), Tok::LParen])
-                });
-                if has_function_call {
-                    EvalOutcome::Unsupported(diagnose_unsupported_formula(formula))
-                } else {
-                    EvalOutcome::Unsupported(FormulaError::Parse {
-                        pos,
-                        expected: "有效表达式或闭合括号".to_string(),
-                    })
-                }
-            }
+            Err(error) => EvalOutcome::Unsupported(error),
         }
     }
 
-    fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_concat(t, p)?;
         while let Some(op) = t.get(*p) {
             let op_code = match op {
@@ -754,7 +727,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_concat(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_concat(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_add_sub(t, p)?;
         while t.get(*p) == Some(&Tok::Amp) {
             *p += 1;
@@ -770,7 +743,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_add_sub(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_add_sub(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_mul_div(t, p)?;
         while let Some(op) = t.get(*p) {
             let is_add = match op {
@@ -788,7 +761,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_mul_div(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_mul_div(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_pow(t, p)?;
         while let Some(op) = t.get(*p) {
             let is_mul = match op {
@@ -810,7 +783,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let left = self.parse_unary(t, p)?;
         if t.get(*p) == Some(&Tok::Caret) {
             *p += 1;
@@ -823,7 +796,7 @@ impl<'a> Evaluator<'a> {
         Ok(left)
     }
 
-    fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         match t.get(*p) {
             Some(Tok::Plus) => {
                 *p += 1;
@@ -841,7 +814,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         // Function names such as LOG10 also match Excel A1-style cell references.
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
@@ -860,7 +833,9 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let Some(tok) = t.get(*p).cloned() else { return Err(()); };
+        let Some(tok) = t.get(*p).cloned() else {
+            return Err(FormulaError::Parse { pos: *p, expected: "值、引用或函数调用".to_string() });
+        };
         match tok {
             Tok::RefError => {
                 *p += 1;
@@ -877,7 +852,7 @@ impl<'a> Evaluator<'a> {
             Tok::LParen => {
                 *p += 1;
                 let v = self.parse_cmp(t, p)?;
-                if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                 *p += 1;
                 Ok(v)
             }
@@ -888,7 +863,7 @@ impl<'a> Evaluator<'a> {
                     let upper = name.to_ascii_uppercase();
                     if matches!(upper.as_str(), "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE") {
                         let value = self.parse_lazy_function(&upper, t, p)?;
-                        if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                        if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                         *p += 1;
                         return Ok(value);
                     }
@@ -903,7 +878,7 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     }
-                    if t.get(*p) != Some(&Tok::RParen) { return Err(()); }
+                    if t.get(*p) != Some(&Tok::RParen) { return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() }); }
                     *p += 1;
                     self.eval_function(&upper, args)
                 } else if name.eq_ignore_ascii_case("TRUE") {
@@ -911,14 +886,14 @@ impl<'a> Evaluator<'a> {
                 } else if name.eq_ignore_ascii_case("FALSE") {
                     Ok(FVal::Bool(false))
                 } else {
-                    Err(())
+                    Err(FormulaError::Parse { pos: *p, expected: "单元格引用、TRUE/FALSE 或函数调用".to_string() })
                 }
             }
-            _ => Err(()),
+            _ => Err(FormulaError::Parse { pos: *p, expected: "值、引用或函数调用".to_string() }),
         }
     }
 
-    fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+    fn skip_remaining_fn_args(&self, t: &[Tok], p: &mut usize) -> Result<(), FormulaError> {
         if !matches!(t.get(*p), Some(Tok::Comma | Tok::RParen) | None) {
             self.skip_fn_argument(t, p)?;
         }
@@ -946,7 +921,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// 跳过当前函数参数而不求值；用于 IF/IFERROR/IFNA 的惰性分支。
-    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), ()> {
+    fn skip_fn_argument(&self, t: &[Tok], p: &mut usize) -> Result<(), FormulaError> {
         let start = *p;
         let mut depth = 0usize;
         while let Some(token) = t.get(*p) {
@@ -959,10 +934,14 @@ impl<'a> Evaluator<'a> {
             }
             *p += 1;
         }
-        if *p == start { Err(()) } else { Ok(()) }
+        if *p == start {
+            Err(FormulaError::Parse { pos: *p, expected: "函数参数".to_string() })
+        } else {
+            Ok(())
+        }
     }
 
-    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, ()> {
+    fn parse_lazy_function(&mut self, name: &str, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let first = self.parse_fn_arg(t, p)?;
         if t.get(*p) != Some(&Tok::Comma) { return Ok(FVal::Err("#VALUE!")); }
         *p += 1;
@@ -1109,11 +1088,11 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
-            _ => Err(()),
+            _ => Err(FormulaError::Unsupported { feature: format!("惰性函数 {name} 尚未实现") }),
         }
     }
 
-    fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, ()> {
+    fn parse_fn_arg(&mut self, t: &[Tok], p: &mut usize) -> Result<EvalArg, FormulaError> {
         let first_pos = *p;
         match self.parse_reference_at(t, first_pos, self.current_sheet_idx) {
             RefParse::Valid { sheet_idx, row, col, consumed } => {
@@ -1622,7 +1601,7 @@ impl<'a> Evaluator<'a> {
         number_result(total)
     }
 
-    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, ()> {
+    fn eval_function(&mut self, name: &str, args: Vec<EvalArg>) -> Result<FVal, FormulaError> {
         match name {
             "DATEDIF" => {
                 if args.len()!=3 {return Ok(FVal::Err("#VALUE!"));}
@@ -2555,7 +2534,9 @@ impl<'a> Evaluator<'a> {
                 let cnt = vals.into_iter().filter(|v| v.is_non_empty()).count();
                 Ok(FVal::Num(cnt as f64))
             }
-            "COUNTBLANK" => Ok(FVal::Num(self.count_blank(&args)? as f64)),
+            "COUNTBLANK" => Ok(FVal::Num(self.count_blank(&args).map_err(|_| FormulaError::Unsupported {
+                feature: "COUNTBLANK 范围计数溢出或引用无效".to_string(),
+            })? as f64)),
             "MIN" => Ok(match self.collect_numbers(&args) {
                 Ok(nums) => FVal::Num(nums.into_iter().reduce(f64::min).unwrap_or(0.0)),
                 Err(e) => FVal::Err(e),
@@ -2705,7 +2686,8 @@ impl<'a> Evaluator<'a> {
                     Err(e) => FVal::Err(e),
                 })
             }
-            _ => Err(()),
+            _ if !is_known_function_name(name) => Err(FormulaError::UnknownFunction { name: name.to_string() }),
+            _ => Err(FormulaError::Unsupported { feature: format!("函数 {name} 尚未实现或当前参数形式不受支持") }),
         }
     }
 }
