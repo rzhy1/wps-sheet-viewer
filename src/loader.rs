@@ -3613,9 +3613,7 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
                 in_value = current.is_some();
             }
             Ok(Event::Text(element)) if in_value => {
-                if let Ok(value) = std::str::from_utf8(element.as_ref()) {
-                    raw_value.push_str(value);
-                }
+                raw_value.push_str(element.as_ref());
             }
             Ok(Event::End(element)) if element.name().as_ref() == "v" => {
                 in_value = false;
