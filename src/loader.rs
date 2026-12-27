@@ -3807,7 +3807,10 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                 && name.ends_with(".xml")
                 && !name.contains("/_rels/"))
                 // 工作表关系文件只描述超链接/表格等引用，对应功能已单独提示。
-                || (name.starts_with("xl/worksheets/_rels/") && name.ends_with(".rels"));
+                || (name.starts_with("xl/worksheets/_rels/") && name.ends_with(".rels"))
+                // externalLink XML 与关系文件会在导出时按原始字节恢复；
+                // 解析失败会单独设置 metadata_scan_incomplete，不能再误报为必然丢失。
+                || name.starts_with("xl/externallinks/");
             if name.starts_with("xl/") && !supported_core_part {
                 if name.starts_with("xl/printerSettings/") {
                     workbook.risk_info.mark_layout_loss("页面设置与打印布局");
@@ -7281,11 +7284,16 @@ mod tests {
         drop(archive);
 
         let reopened = load_spreadsheet(&path).unwrap();
+        assert!(reopened.risk_info.has_external_links);
         assert!(reopened.risk_info.external_workbook_links.iter().any(|item| {
             item.target.as_deref() == Some("file:///C:/Data/Source.xlsx")
                 && item.sheet_names == vec!["Summary".to_string()]
                 && item.ooxml_xml.as_deref() == Some(raw_xml.as_slice())
         }));
+        assert!(
+            !reopened.risk_info.unsupported_features.iter().any(|feature| feature == "外部工作簿链接"),
+            "validated raw externalLink parts are preserved and must not be reported as unsupported"
+        );
         let _ = std::fs::remove_file(path);
     }
 
