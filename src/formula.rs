@@ -3006,7 +3006,9 @@ fn format_excel_date_text(serial: f64, format: &str) -> Option<String> {
 }
 
 fn format_excel_number_text(number: f64, format: &str) -> String {
-    if format.contains('@') || format.eq_ignore_ascii_case("general") { return number.to_string(); }
+    if format.contains('@') || format.eq_ignore_ascii_case("general") {
+        return number.to_string();
+    }
     let sections: Vec<&str> = format.split(';').collect();
     let selected = if number < 0.0 && sections.len() > 1 {
         sections[1]
@@ -3019,14 +3021,31 @@ fn format_excel_number_text(number: f64, format: &str) -> String {
     let parenthesized = selected.starts_with('(') && selected.ends_with(')');
     let mut body = selected.trim_matches(|ch: char| ch == '(' || ch == ')').trim().to_string();
     let mut prefix = String::new();
-    while body.chars().next().is_some_and(|ch| matches!(ch, 'mut column: usize) -> String {
-    let mut name = Vec::new();
-    while column > 0 {
-        let digit = (column - 1) % 26;
-        name.push((b'A' + digit as u8) as char);
-        column = (column - 1) / 26;
+    while body.chars().next().is_some_and(|ch| matches!(ch, '$' | '€' | '£' | '¥' | ' ')) {
+        let ch = body.remove(0);
+        prefix.push(ch);
     }
-    name.iter().rev().collect()
+    let percent_count = body.chars().filter(|ch| *ch == '%').count();
+    body = body.replace('%', "");
+    let scaled = number.abs() * 100f64.powi(percent_count.min(3) as i32);
+    if let Some((mantissa_format, _)) = body.split_once(['E', 'e']) {
+        let decimals = mantissa_format.split_once('.')
+            .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
+            .unwrap_or(0).min(15);
+        let scientific = format!("{:.*E}", decimals, if parenthesized { number.abs() } else { number });
+        let (mantissa, exponent) = scientific.split_once('E').unwrap_or((&scientific, "0"));
+        let exponent_value = exponent.parse::<i32>().unwrap_or(0);
+        return format!("{prefix}{mantissa}E{}{abs:02}", if exponent_value >= 0 { "+" } else { "-" }, abs = exponent_value.unsigned_abs());
+    }
+    let decimals = body.split_once('.')
+        .map(|(_, fraction)| fraction.chars().filter(|ch| matches!(ch, '0' | '#')).count())
+        .unwrap_or(0).min(15);
+    let commas = body.contains(',');
+    let formatted = format_grouped_number(if negative || parenthesized { scaled } else if number < 0.0 { -scaled } else { scaled }, decimals, commas);
+    let formatted = if parenthesized && number < 0.0 { format!("({formatted})") } else { formatted };
+    let sign = if negative && !parenthesized { "-" } else { "" };
+    let suffix = if percent_count > 0 { "%".repeat(percent_count) } else { String::new() };
+    format!("{sign}{prefix}{formatted}{suffix}")
 }
 
 fn excel_column_name(mut column: usize) -> String {
