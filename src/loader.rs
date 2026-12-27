@@ -1,5 +1,5 @@
 use crate::model::{
-    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData,
+    AutoFilterRange, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, DefinedName, ExternalSheetReference, ExternalWorkbookLink, HAlign, MergeRange, SheetData, UnderlineStyle,
     SheetLayoutState, SourceFormat, VAlign, WorkbookData, WorkbookRiskInfo,
 };
 use crate::theme::{col_to_excel_name, parse_excel_coord};
@@ -38,6 +38,7 @@ struct BiffFontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    underline_style: UnderlineStyle,
     strikeout: bool,
     font_name: Option<String>,
     color_index: u16,
@@ -67,16 +68,37 @@ struct BiffStyleData {
 }
 
 /// BIFF FORMULA 记录中缓存的公式结果。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum BiffCachedResult {
     Number(f64),
     Bool(bool),
     Error(&'static str),
+    String(String),
     Empty,
 }
 
 /// 按 MS-XLS FormulaValue 结构解析缓存结果：
 /// 末两字节为 0xFF 0xFF 时首字节是类型（0 字符串 / 1 布尔 / 2 错误 / 3 空），否则是 IEEE 双精度数值。
+fn biff_formula_cache_is_string(payload: &[u8]) -> bool {
+    payload.get(6..14).is_some_and(|bytes| bytes[0] == 0 && bytes[6] == 0xFF && bytes[7] == 0xFF)
+}
+
+/// BIFF8 STRING 紧跟字符串结果的 FORMULA 记录；解析可选富文本/扩展头后读取字符数据。
+fn parse_biff8_string_record(payload: &[u8]) -> Option<String> {
+    let char_count = biff_u16(payload, 0)? as usize;
+    let flags = *payload.get(2)?;
+    let mut chars_offset = 3usize;
+    if flags & 0x08 != 0 {
+        chars_offset = chars_offset.checked_add(2)?; // cRun
+    }
+    if flags & 0x04 != 0 {
+        chars_offset = chars_offset.checked_add(4)?; // cbExtRst
+    }
+    let byte_count = char_count.checked_mul(if flags & 0x01 != 0 { 2 } else { 1 })?;
+    let chars_end = chars_offset.checked_add(byte_count)?;
+    decode_biff8_chars(payload.get(chars_offset..chars_end)?, char_count, flags)
+}
+
 fn biff_formula_cached_result(payload: &[u8]) -> Option<BiffCachedResult> {
     let bytes = payload.get(6..14)?;
     if bytes[6] == 0xFF && bytes[7] == 0xFF {
@@ -692,15 +714,51 @@ fn biff_palette_color(palette: &[Option<[u8; 3]>], index: u16) -> Option<[u8; 3]
     palette.get(index as usize).copied().flatten()
 }
 
+fn biff_underline_style(code: u8) -> UnderlineStyle {
+    match code {
+        1 => UnderlineStyle::Single,
+        2 => UnderlineStyle::Double,
+        33 => UnderlineStyle::SingleAccounting,
+        34 => UnderlineStyle::DoubleAccounting,
+        _ => UnderlineStyle::None,
+    }
+}
+
+fn parse_underline_style_str(value: &str) -> UnderlineStyle {
+    match value {
+        "single" => UnderlineStyle::Single,
+        "double" => UnderlineStyle::Double,
+        "singleAccounting" => UnderlineStyle::SingleAccounting,
+        "doubleAccounting" => UnderlineStyle::DoubleAccounting,
+        _ => UnderlineStyle::None,
+    }
+}
+
+fn effective_underline_style(style: &CellStyle) -> UnderlineStyle {
+    if style.underline_style != UnderlineStyle::None {
+        style.underline_style
+    } else if style.underline {
+        UnderlineStyle::Single
+    } else {
+        UnderlineStyle::None
+    }
+}
+
 fn biff_border_style(code: u32) -> BorderStyle {
     match code {
         1 => BorderStyle::Thin,
-        2 | 10 | 12 => BorderStyle::Medium,
-        3 | 8 | 9 | 11 | 13 => BorderStyle::Dashed,
+        2 => BorderStyle::Medium,
+        3 => BorderStyle::Dashed,
         4 => BorderStyle::Dotted,
         5 => BorderStyle::Thick,
         6 => BorderStyle::Double,
-        7 => BorderStyle::Dotted,
+        7 => BorderStyle::Hair,
+        8 => BorderStyle::MediumDashed,
+        9 => BorderStyle::DashDot,
+        10 => BorderStyle::MediumDashDot,
+        11 => BorderStyle::DashDotDot,
+        12 => BorderStyle::MediumDashDotDot,
+        13 => BorderStyle::SlantDashDot,
         _ => BorderStyle::None,
     }
 }
@@ -812,6 +870,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         bold: bold_weight >= 700,
                         italic: flags & 0x0002 != 0,
                         underline: payload[10] != 0,
+                        underline_style: biff_underline_style(payload[10]),
                         strikeout: flags & 0x0008 != 0,
                         font_name,
                         color_index,
@@ -933,6 +992,7 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
             bold: font.bold,
             italic: font.italic,
             underline: font.underline,
+            underline_style: font.underline_style,
             strikeout: font.strikeout,
             font_name: font.font_name.clone(),
             font_size: (font.height_twips > 0).then_some(font.height_twips as f32 / 20.0),
@@ -1040,8 +1100,12 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
         let mut shared_formula_cells = Vec::new();
         let mut unresolvable_shared_ranges = Vec::new();
         let mut sheet_pos = sheet_offset;
+        let mut pending_string_formula: Option<(usize, usize)> = None;
         while sheet_pos.checked_add(4)? <= stream.len() {
             let record_id = biff_u16(stream, sheet_pos)?;
+            if record_id != 0x0207 {
+                pending_string_formula = None;
+            }
             let record_len = biff_u16(stream, sheet_pos + 2)? as usize;
             let payload_start = sheet_pos + 4;
             let payload_end = payload_start.checked_add(record_len)?;
@@ -1066,8 +1130,17 @@ fn parse_biff8_style_data(stream: &[u8]) -> Option<BiffStyleData> {
                         // 无法解析（或所属共享公式组无法解析）时，记录文件里的数值缓存结果，
                         // 供后续恢复单元格显示值，避免界面出现 #REF!。
                         // 记录所有公式单元格的缓存结果：公式无法解码时用它还原显示值。
-                        if let Some(value) = biff_formula_cached_result(payload) {
+                        if biff_formula_cache_is_string(payload) {
+                            pending_string_formula = Some((row, col));
+                        } else if let Some(value) = biff_formula_cached_result(payload) {
                             cached_formula_values.insert((row, col), value);
+                        }
+                    }
+                }
+                0x0207 => {
+                    if let Some((row, col)) = pending_string_formula.take() {
+                        if let Some(value) = parse_biff8_string_record(payload) {
+                            cached_formula_values.insert((row, col), BiffCachedResult::String(value));
                         }
                     }
                 }
@@ -1381,6 +1454,10 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                         cell.kind = CellKind::Error;
                         error_formula = Some(format!("={text}"));
                     }
+                    BiffCachedResult::String(text) => {
+                        cell.text = text.clone();
+                        cell.kind = CellKind::Text;
+                    }
                     BiffCachedResult::Empty => {
                         cell.text.clear();
                         cell.kind = CellKind::Empty;
@@ -1472,6 +1549,11 @@ fn apply_ole2_biff_styles(path: &Path, workbook: &mut WorkbookData) -> bool {
                     BiffCachedResult::Error(text) => {
                         cell.text = (*text).to_string();
                         cell.kind = CellKind::Error;
+                    }
+                    BiffCachedResult::String(text) => {
+                        cell.text = text.clone();
+                        cell.kind = CellKind::Text;
+                        cell.date_serial = None;
                     }
                     _ => continue,
                 }
@@ -2581,6 +2663,7 @@ struct FontDef {
     bold: bool,
     italic: bool,
     underline: bool,
+    underline_style: UnderlineStyle,
     strikeout: bool,
     name: Option<String>,
     size: Option<f32>,
@@ -2641,12 +2724,19 @@ fn parse_color_attrs(
 
 fn parse_border_style_str(s: &str) -> BorderStyle {
     match s {
-        "thin" | "hair" => BorderStyle::Thin,
-        "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" => BorderStyle::Medium,
+        "thin" => BorderStyle::Thin,
+        "medium" => BorderStyle::Medium,
         "thick" => BorderStyle::Thick,
-        "dashed" | "dashDot" | "dashDotDot" => BorderStyle::Dashed,
+        "dashed" => BorderStyle::Dashed,
         "dotted" => BorderStyle::Dotted,
         "double" => BorderStyle::Double,
+        "hair" => BorderStyle::Hair,
+        "mediumDashed" => BorderStyle::MediumDashed,
+        "dashDot" => BorderStyle::DashDot,
+        "mediumDashDot" => BorderStyle::MediumDashDot,
+        "dashDotDot" => BorderStyle::DashDotDot,
+        "mediumDashDotDot" => BorderStyle::MediumDashDotDot,
+        "slantDashDot" => BorderStyle::SlantDashDot,
         _ => BorderStyle::None,
     }
 }
@@ -2826,13 +2916,16 @@ fn parse_styles_xml(xml: &str, theme: &[[u8; 3]]) -> Vec<CellStyle> {
                     cur_font.italic = val;
                 }
                 "u" if in_font => {
-                    let mut val = true;
+                    let mut underline = UnderlineStyle::Single;
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "val" {
-                            val = a.value.as_ref() != "none" && a.value.as_ref() != "0" && a.value.as_ref() != "false";
+                            if let Ok(value) = std::str::from_utf8(a.value.as_bytes()) {
+                                underline = parse_underline_style_str(value);
+                            }
                         }
                     }
-                    cur_font.underline = val;
+                    cur_font.underline_style = underline;
+                    cur_font.underline = underline != UnderlineStyle::None;
                 }
                 "strike" if in_font => {
                     let mut val = true;
@@ -3002,6 +3095,7 @@ fn parse_xf_attrs(
         st.bold = f.bold;
         st.italic = f.italic;
         st.underline = f.underline;
+        st.underline_style = f.underline_style;
         st.strikeout = f.strikeout;
         st.font_name = f.name.clone();
         st.font_size = f.size;
@@ -4196,6 +4290,13 @@ fn to_xlsx_border(style: BorderStyle) -> FormatBorder {
         BorderStyle::Dashed => FormatBorder::Dashed,
         BorderStyle::Dotted => FormatBorder::Dotted,
         BorderStyle::Double => FormatBorder::Double,
+        BorderStyle::Hair => FormatBorder::Hair,
+        BorderStyle::MediumDashed => FormatBorder::MediumDashed,
+        BorderStyle::DashDot => FormatBorder::DashDot,
+        BorderStyle::MediumDashDot => FormatBorder::MediumDashDot,
+        BorderStyle::DashDotDot => FormatBorder::DashDotDot,
+        BorderStyle::MediumDashDotDot => FormatBorder::MediumDashDotDot,
+        BorderStyle::SlantDashDot => FormatBorder::SlantDashDot,
     }
 }
 
@@ -4217,8 +4318,13 @@ fn build_xlsx_format(st: &CellStyle) -> Format {
     if st.italic {
         fmt = fmt.set_italic();
     }
-    if st.underline {
-        fmt = fmt.set_underline(FormatUnderline::Single);
+    match st.underline_style {
+        UnderlineStyle::None if st.underline => fmt = fmt.set_underline(FormatUnderline::Single),
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => fmt = fmt.set_underline(FormatUnderline::Single),
+        UnderlineStyle::Double => fmt = fmt.set_underline(FormatUnderline::Double),
+        UnderlineStyle::SingleAccounting => fmt = fmt.set_underline(FormatUnderline::SingleAccounting),
+        UnderlineStyle::DoubleAccounting => fmt = fmt.set_underline(FormatUnderline::DoubleAccounting),
     }
     if st.strikeout {
         fmt = fmt.set_font_strikethrough();
@@ -4480,6 +4586,7 @@ fn style_is_preserved(expected: &CellStyle, actual: &CellStyle) -> bool {
     expected.bold == actual.bold
         && expected.italic == actual.italic
         && expected.underline == actual.underline
+        && effective_underline_style(expected) == effective_underline_style(actual)
         && expected.strikeout == actual.strikeout
         && expected.font_name.as_ref().is_none_or(|value| actual.font_name.as_ref() == Some(value))
         && expected.font_size.is_none_or(|value| actual.font_size.is_some_and(|got| (value - got).abs() < 0.02))
@@ -4534,7 +4641,8 @@ fn style_difference_summary(expected: &CellStyle, actual: &CellStyle) -> String 
     // 避免把写入器补齐的默认属性误报为真正差异。
     compare!("bold", expected.bold != actual.bold);
     compare!("italic", expected.italic != actual.italic);
-    compare!("underline", expected.underline != actual.underline);
+    compare!("underline", expected.underline != actual.underline
+        || effective_underline_style(expected) != effective_underline_style(actual));
     compare!("strikeout", expected.strikeout != actual.strikeout);
     compare!("font_name", expected.font_name.as_ref()
         .is_some_and(|value| actual.font_name.as_ref() != Some(value)));
@@ -7698,6 +7806,228 @@ mod biff8_style_tests {
         assert_eq!(style.border_left.style, BorderStyle::Thin);
         assert_eq!(style.border_top.style, BorderStyle::Thin);
         assert_eq!(style.border_bottom.style, BorderStyle::Thin);
+    }
+
+    #[test]
+    fn biff_formula_string_cache_records_support_compressed_utf16_and_rich_text() {
+        assert_eq!(parse_biff8_string_record(&[3, 0, 0, b'a', b'b', b'c']).as_deref(), Some("abc"));
+        assert_eq!(
+            parse_biff8_string_record(&[2, 0, 1, b'\x2D', 0x4E, b'\x87', 0x65]).as_deref(),
+            Some("中文")
+        );
+        assert_eq!(
+            parse_biff8_string_record(&[2, 0, 0x08, 1, 0, b'x', b'y']).as_deref(),
+            Some("xy")
+        );
+        assert_eq!(
+            parse_biff8_string_record(&[1, 0, 0x04, 4, 0, 0, 0, b'z']).as_deref(),
+            Some("z")
+        );
+    }
+
+    #[test]
+    fn biff_formula_cache_detects_following_string_record() {
+        let mut payload = vec![0u8; 22];
+        payload[6] = 0;
+        payload[12] = 0xFF;
+        payload[13] = 0xFF;
+        assert!(biff_formula_cache_is_string(&payload));
+        assert_eq!(biff_formula_cached_result(&payload), None);
+        payload[6] = 1;
+        assert!(!biff_formula_cache_is_string(&payload));
+    }
+
+    #[test]
+    fn biff_formula_string_cache_is_associated_with_its_formula_record() {
+        let mut stream = synthetic_biff8_stream();
+        let mut position = 0usize;
+        let mut inserted = false;
+        while position + 4 <= stream.len() {
+            let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+            let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+            let payload_start = position + 4;
+            let record_end = payload_start + record_len;
+            if record_id == 0x0006
+                && u16::from_le_bytes([stream[payload_start], stream[payload_start + 1]]) == 3
+                && u16::from_le_bytes([stream[payload_start + 2], stream[payload_start + 3]]) == 1
+            {
+                stream[payload_start + 6] = 0;
+                stream[payload_start + 12] = 0xFF;
+                stream[payload_start + 13] = 0xFF;
+                let string_payload = [4u8, 0, 0, b't', b'e', b's', b't'];
+                let mut string_record = vec![0x07, 0x02, string_payload.len() as u8, 0];
+                string_record.extend_from_slice(&string_payload);
+                stream.splice(record_end..record_end, string_record);
+                inserted = true;
+                break;
+            }
+            position = record_end;
+        }
+        assert!(inserted, "synthetic BIFF stream must contain an external FORMULA record");
+        let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+        assert_eq!(
+            parsed.cached_formula_values_by_sheet.get("S").and_then(|values| values.get(&(3, 1))),
+            Some(&BiffCachedResult::String("test".to_string()))
+        );
+    }
+
+    #[test]
+    fn biff_and_ooxml_underline_types_are_preserved() {
+        for (code, expected) in [
+            (0, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            assert_eq!(biff_underline_style(code), expected, "BIFF underline code {code}");
+        }
+        for (name, expected) in [
+            ("single", UnderlineStyle::Single),
+            ("double", UnderlineStyle::Double),
+            ("singleAccounting", UnderlineStyle::SingleAccounting),
+            ("doubleAccounting", UnderlineStyle::DoubleAccounting),
+            ("none", UnderlineStyle::None),
+        ] {
+            assert_eq!(parse_underline_style_str(name), expected, "OOXML underline {name}");
+        }
+    }
+
+    #[test]
+    fn biff8_font_records_preserve_all_underline_codes() {
+        for (code, expected) in [
+            (0u8, UnderlineStyle::None),
+            (1, UnderlineStyle::Single),
+            (2, UnderlineStyle::Double),
+            (33, UnderlineStyle::SingleAccounting),
+            (34, UnderlineStyle::DoubleAccounting),
+        ] {
+            let mut stream = synthetic_biff8_stream();
+            let mut position = 0usize;
+            let mut found_font = false;
+            while position + 4 <= stream.len() {
+                let record_id = u16::from_le_bytes([stream[position], stream[position + 1]]);
+                let record_len = u16::from_le_bytes([stream[position + 2], stream[position + 3]]) as usize;
+                if record_id == 0x0031 {
+                    stream[position + 4 + 10] = code;
+                    found_font = true;
+                    break;
+                }
+                position += 4 + record_len;
+            }
+            assert!(found_font, "synthetic BIFF stream must contain a FONT record");
+            let parsed = parse_biff8_style_data(&stream).expect("synthetic BIFF8 style stream");
+            let style_idx = parsed.xf_to_style_idx[0] as usize;
+            assert_eq!(parsed.styles[style_idx].underline_style, expected, "BIFF underline {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_font_records_preserve_all_underline_variants() {
+        let xml = r#"<styleSheet>
+            <fonts count="5">
+                <font><u/></font>
+                <font><u val="double"/></font>
+                <font><u val="singleAccounting"/></font>
+                <font><u val="doubleAccounting"/></font>
+                <font><u val="none"/></font>
+            </fonts>
+            <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellXfs count="5">
+                <xf fontId="0" fillId="0" borderId="0"/>
+                <xf fontId="1" fillId="0" borderId="0"/>
+                <xf fontId="2" fillId="0" borderId="0"/>
+                <xf fontId="3" fillId="0" borderId="0"/>
+                <xf fontId="4" fillId="0" borderId="0"/>
+            </cellXfs>
+        </styleSheet>"#;
+        let styles = parse_styles_xml(xml, &default_office_theme());
+        assert_eq!(styles[0].underline_style, UnderlineStyle::Single);
+        assert_eq!(styles[1].underline_style, UnderlineStyle::Double);
+        assert_eq!(styles[2].underline_style, UnderlineStyle::SingleAccounting);
+        assert_eq!(styles[3].underline_style, UnderlineStyle::DoubleAccounting);
+        assert_eq!(styles[4].underline_style, UnderlineStyle::None);
+    }
+
+    #[test]
+    fn xlsx_underline_variants_survive_write_and_reopen() {
+        let path = biff_test_temp_path("all_underline_styles_roundtrip.xlsx");
+        let styles = [
+            UnderlineStyle::Single,
+            UnderlineStyle::Double,
+            UnderlineStyle::SingleAccounting,
+            UnderlineStyle::DoubleAccounting,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, underline_style) in styles.iter().copied().enumerate() {
+            let style = CellStyle { underline: true, underline_style, ..CellStyle::default() };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).underline_style, expected, "row {row}");
+            assert!(sheet.style_of(cell.style_idx).underline);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn biff8_border_codes_keep_all_fourteen_distinct_values() {
+        let expected = [
+            BorderStyle::None, BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed,
+            BorderStyle::Dotted, BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair,
+            BorderStyle::MediumDashed, BorderStyle::DashDot, BorderStyle::MediumDashDot,
+            BorderStyle::DashDotDot, BorderStyle::MediumDashDotDot, BorderStyle::SlantDashDot,
+        ];
+        for (code, style) in expected.into_iter().enumerate() {
+            assert_eq!(biff_border_style(code as u32), style, "BIFF border code {code}");
+        }
+    }
+
+    #[test]
+    fn ooxml_border_names_keep_all_distinct_styles() {
+        for (name, expected) in [
+            ("thin", BorderStyle::Thin), ("medium", BorderStyle::Medium),
+            ("dashed", BorderStyle::Dashed), ("dotted", BorderStyle::Dotted),
+            ("thick", BorderStyle::Thick), ("double", BorderStyle::Double),
+            ("hair", BorderStyle::Hair), ("mediumDashed", BorderStyle::MediumDashed),
+            ("dashDot", BorderStyle::DashDot), ("mediumDashDot", BorderStyle::MediumDashDot),
+            ("dashDotDot", BorderStyle::DashDotDot),
+            ("mediumDashDotDot", BorderStyle::MediumDashDotDot),
+            ("slantDashDot", BorderStyle::SlantDashDot),
+        ] {
+            assert_eq!(parse_border_style_str(name), expected, "OOXML border style {name}");
+        }
+    }
+
+    #[test]
+    fn xlsx_border_styles_survive_write_and_reopen() {
+        let path = biff_test_temp_path("all_border_styles_roundtrip.xlsx");
+        let styles = [
+            BorderStyle::Thin, BorderStyle::Medium, BorderStyle::Dashed, BorderStyle::Dotted,
+            BorderStyle::Thick, BorderStyle::Double, BorderStyle::Hair, BorderStyle::MediumDashed,
+            BorderStyle::DashDot, BorderStyle::MediumDashDot, BorderStyle::DashDotDot,
+            BorderStyle::MediumDashDotDot, BorderStyle::SlantDashDot,
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        for (row, border) in styles.iter().copied().enumerate() {
+            let style = CellStyle { border_top: BorderEdge { style: border, color: Some([12, 34, 56]) }, ..CellStyle::default() };
+            worksheet.write_with_format(row as u32, 0, "x", &build_xlsx_format(&style)).unwrap();
+        }
+        workbook.save(&path).unwrap();
+        let reopened = load_spreadsheet(&path).unwrap();
+        let sheet = &reopened.sheets[0];
+        for (row, expected) in styles.iter().copied().enumerate() {
+            let cell = &sheet.rows[row][0];
+            assert_eq!(sheet.style_of(cell.style_idx).border_top.style, expected, "row {row}");
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

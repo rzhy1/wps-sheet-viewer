@@ -1836,8 +1836,11 @@ fn edge_stroke(edge: BorderEdge) -> Option<(egui::Stroke, BorderStyle)> {
     }
     let width = match edge.style {
         BorderStyle::None => 0.0,
-        BorderStyle::Thin | BorderStyle::Dashed | BorderStyle::Dotted => 1.0,
-        BorderStyle::Medium => 1.8,
+        BorderStyle::Hair => 0.5,
+        BorderStyle::Thin | BorderStyle::Dashed | BorderStyle::Dotted
+        | BorderStyle::DashDot | BorderStyle::DashDotDot => 1.0,
+        BorderStyle::Medium | BorderStyle::MediumDashed | BorderStyle::MediumDashDot
+        | BorderStyle::MediumDashDotDot | BorderStyle::SlantDashDot => 1.8,
         BorderStyle::Thick => 2.6,
         BorderStyle::Double => 1.0,
     };
@@ -1853,11 +1856,17 @@ fn draw_edge_line(painter: &egui::Painter, p1: egui::Pos2, p2: egui::Pos2, edge:
         return;
     };
     match style {
-        BorderStyle::Dashed => {
+        BorderStyle::Dashed | BorderStyle::MediumDashed => {
             painter.add(egui::Shape::dashed_line(&[p1, p2], stroke, 4.0, 3.0));
         }
-        BorderStyle::Dotted => {
+        BorderStyle::Dotted | BorderStyle::Hair => {
             painter.add(egui::Shape::dashed_line(&[p1, p2], stroke, 1.5, 2.0));
+        }
+        BorderStyle::DashDot | BorderStyle::MediumDashDot | BorderStyle::SlantDashDot => {
+            painter.add(egui::Shape::dashed_line(&[p1, p2], stroke, 4.0, 2.0));
+        }
+        BorderStyle::DashDotDot | BorderStyle::MediumDashDotDot => {
+            painter.add(egui::Shape::dashed_line(&[p1, p2], stroke, 4.0, 1.5));
         }
         BorderStyle::Double => {
             painter.line_segment([p1, p2], stroke);
