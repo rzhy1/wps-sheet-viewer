@@ -943,11 +943,6 @@ struct Evaluator<'a> {
 }
 
 impl<'a> Evaluator<'a> {
-    fn find_sheet(&self, name: &str) -> Option<usize> {
-        let target = name.to_lowercase();
-        self.workbook.sheets.iter().position(|sheet| sheet.name.to_lowercase() == target)
-    }
-
     fn parse_reference_at(&self, tokens: &[Tok], pos: usize, default_sheet: usize) -> RefParse {
         parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
