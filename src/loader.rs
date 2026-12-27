@@ -269,7 +269,7 @@ fn biff_defined_name_formula(
         let link = supbooks.get(supbook_index as usize)?.as_ref()?;
         let target = link.target.as_deref()?;
         let sheet = link.sheet_names.get(sheet_index)?;
-        let target = target.strip_prefix("file:///").unwrap_or(target).replace('/', "\\");
+        let target = target.strip_prefix("file:///").unwrap_or(target).replace('/', "\");
         let (directory, file_name) = target.rsplit_once(char::from(92)).unwrap_or(("", target.as_str()));
         if file_name.is_empty() { return None; }
         let qualifier = if directory.is_empty() {
@@ -7703,7 +7703,7 @@ mod biff8_style_tests {
                         let row_tags: Vec<_> = xml.split("<row").skip(1).filter_map(|part| {
                             let end = part.find('>')?;
                             let tag = &part[..end + 1];
-                            (tag.contains("hidden") || tag.contains("r=\\"13\\"") || tag.contains("r=\\"19\\"") || tag.contains("r=\\"20\\"") || tag.contains("r=\\"21\\"") || tag.contains("r=\\"22\\"") || tag.contains("r=\\"23\\"")).then(|| format!("<row{tag}"))
+                            (tag.contains("hidden") || tag.contains("r=\"13\\"") || tag.contains("r=\"19\\"") || tag.contains("r=\"20\\"") || tag.contains("r=\"21\\"") || tag.contains("r=\"22\\"") || tag.contains("r=\"23\\"")).then(|| format!("<row{tag}"))
                         }).collect();
                         eprintln!("[ET roundtrip diagnostic] sheet1 relevant row tags={:?}", row_tags);
                         }
