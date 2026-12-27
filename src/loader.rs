@@ -7692,24 +7692,6 @@ mod biff8_style_tests {
                     roundtrip_widths.iter().take(8).collect::<Vec<_>>()
                 );
             }
-            if let Ok(file) = File::open(&roundtrip_path) {
-                if let Ok(mut archive) = ZipArchive::new(file) {
-                    if let Some(xml) = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml") {
-                        if let Some(start) = xml.find("<cols") {
-                            let end = xml[start..].find("</cols>").map(|offset| start + offset + 7)
-                                .unwrap_or_else(|| (start + 3000).min(xml.len()));
-                            eprintln!("[ET roundtrip diagnostic] sheet1 cols XML={}", &xml[start..end]);
-                        }
-                        let row_tags: Vec<_> = xml.split("<row").skip(1).filter_map(|part| {
-                            let end = part.find('>')?;
-                            let tag = &part[..end + 1];
-                            (tag.contains("hidden") || tag.contains("r=\"13\"") || tag.contains("r=\"19\"") || tag.contains("r=\"20\"") || tag.contains("r=\"21\"") || tag.contains("r=\"22\"") || tag.contains("r=\"23\"")).then(|| format!("<row{tag}"))
-                        }).collect();
-                        eprintln!("[ET roundtrip diagnostic] sheet1 relevant row tags={:?}", row_tags);
-                        }
-                    }
-                }
-            }
         }
         assert!(
             roundtrip_structure == source_structure,
