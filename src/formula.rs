@@ -4878,7 +4878,7 @@ mod reference_metadata_function_tests {
             (0, 0, "=1+1"),
             (0, 1, "=ISREF(A1)"),
             (0, 2, "=ISFORMULA(A1)"),
-            (0, 3, "=ISFORMULA(B1)"),
+            (0, 3, "=ISFORMULA(A2)"),
             (0, 4, "=ROW(A1:B3)"),
             (0, 5, "=COLUMN(A1:B3)"),
             (0, 6, "=ROWS(A1:B3)"),
