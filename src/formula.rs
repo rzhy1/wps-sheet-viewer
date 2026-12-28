@@ -2365,14 +2365,17 @@ impl<'a> Evaluator<'a> {
                 }
                 EvalArg::Range { sheet_idx, start, end } => {
                     let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                    let hidden_rows = if exclude_hidden_rows {
+                    let manually_hidden_rows = if exclude_hidden_rows {
                         sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
                     } else {
                         HashSet::new()
                     };
+                    let filtered_rows = sheet.filtered_rows_hint.iter().copied().collect::<HashSet<_>>();
                     let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
                     for (row, col) in coords {
-                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        // 1–11 始终排除自动筛选隐藏行；101–111 另外排除手动隐藏行。
+                        if filtered_rows.contains(&row)
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
                             FVal::Num(number) => nums.push(number),
@@ -2401,14 +2404,16 @@ impl<'a> Evaluator<'a> {
                         values.push(FVal::Err("#REF!"));
                         continue;
                     };
-                    let hidden_rows = if exclude_hidden_rows {
+                    let manually_hidden_rows = if exclude_hidden_rows {
                         sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
                     } else {
                         HashSet::new()
                     };
+                    let filtered_rows = sheet.filtered_rows_hint.iter().copied().collect::<HashSet<_>>();
                     let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
                     for (row, col) in coords {
-                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        if filtered_rows.contains(&row)
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
                         let value = self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
                         if !matches!(value, FVal::Empty) { values.push(value); }
