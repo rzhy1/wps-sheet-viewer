@@ -52,6 +52,6 @@
 
 ## Unicode、数字与日期边界
 
-- `LEN` 已按 Excel UTF-16 code unit 计数，例如单个补充平面 emoji 的长度为 2。`LEFT`、`RIGHT`、`MID`、`FIND` 等其他文本函数仍按 Rust Unicode scalar value（char）边界处理，尚未统一为 Excel 的 UTF-16 计数语义。
+- `LEN`、`LEFT`、`RIGHT`、`MID`、`FIND`、`SEARCH` 和 `REPLACE` 的位置/长度参数按 UTF-16 code unit 计数，例如单个补充平面 emoji 的长度为 2。若截取边界落在代理对中间，Rust 字符串无法保存孤立代理项，当前以 U+FFFD 替代该半个代理对；这与 Excel 内部 UTF-16 字符串的底层表示仍有差异。
 - 数值文本转换支持常见千分位逗号、百分号、科学计数法、常见货币符号及前后空格；不等同于 Excel 对所有区域设置、会计格式和本地化分隔符的完整解析。
 - TODAY/NOW 当前以 UTC 系统时间计算序列值，尚未应用 Windows 本地时区偏移；跨时区工作簿应将其视为兼容性限制。
