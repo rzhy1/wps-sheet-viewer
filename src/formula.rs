@@ -110,16 +110,16 @@ fn find_case_insensitive_utf16(source: &str, target: &str, start: usize) -> Opti
 
 fn search_wildcard_match_prefix(pattern: &str, source: &[char]) -> bool {
     let mut tokens: Vec<(u8, char)> = Vec::new();
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '~' {
-            match chars.next() {
-                Some(next @ ('*' | '?' | '~')) => {
-                    for lowered in next.to_lowercase() {
-                        tokens.push((0, lowered));
-                    }
+            if chars.peek().is_some_and(|next| matches!(next, '*' | '?' | '~')) {
+                let next = chars.next().unwrap_or('~');
+                for lowered in next.to_lowercase() {
+                    tokens.push((0, lowered));
                 }
-                Some(_) | None => tokens.push((0, '~')),
+            } else {
+                tokens.push((0, '~'));
             }
         } else if ch == '*' {
             tokens.push((1, '\0'));
@@ -4002,7 +4002,7 @@ impl<'a> Evaluator<'a> {
                 let source_len = source.encode_utf16().count();
                 if start > source_len + 1 { return Ok(FVal::Err("#VALUE!")); }
                 let found = if name == "SEARCH" {
-                    if target.contains('*') || target.contains('?') {
+                    if target.contains('*') || target.contains('?') || target.contains('~') {
                         find_search_wildcard_utf16(&source, &target, start - 1)
                     } else {
                         find_case_insensitive_utf16(&source, &target, start - 1)
