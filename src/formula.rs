@@ -6061,7 +6061,7 @@ mod extended_formula_function_tests {
         for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
             val(&mut w.sheets[s], row, 0, value);
         }
-        w.sheets[s].hidden_rows_hint.push(1);
+        w.sheets[s].hidden_rows_hint.insert(1);
         formula(&mut w.sheets[s], 3, 0, "=SUBTOTAL(9,A1:A3)");
         formula(&mut w.sheets[s], 4, 0, "=SUBTOTAL(109,A1:A3)");
         formula(&mut w.sheets[s], 5, 0, "=SUBTOTAL(3,A1:A3)");
