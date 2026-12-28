@@ -9570,3 +9570,44 @@ mod export_fallback_regression_tests {
     }
 }
 
+#[cfg(test)]
+mod iterative_calculation_xml_tests {
+    use super::{parse_workbook_calc_properties, set_workbook_iterative_calc_xml};
+
+    #[test]
+    fn parses_excel_calcpr_iterative_settings() {
+        let xml = r#"<workbook><sheets/><calcPr calcId="191029" iterate="1" iterateCount="75" iterateDelta="0.0005"/></workbook>"#;
+        assert_eq!(
+            parse_workbook_calc_properties(xml),
+            Some((true, 75, 0.0005))
+        );
+
+        let disabled = r#"<workbook><calcPr iterate="0" iterateCount="50" iterateDelta="0.2"/></workbook>"#;
+        assert_eq!(
+            parse_workbook_calc_properties(disabled),
+            Some((false, 50, 0.2))
+        );
+    }
+
+    #[test]
+    fn writes_iterative_settings_without_dropping_other_calcpr_attributes() {
+        let xml = r#"<workbook><sheets/><calcPr calcId="191029" fullCalcOnLoad="1" iterate="0"/></workbook>"#;
+        let output = set_workbook_iterative_calc_xml(xml, 80, 0.00025).unwrap();
+        assert!(output.contains(r#"calcId="191029""#));
+        assert!(output.contains(r#"fullCalcOnLoad="1""#));
+        assert!(output.contains(r#"iterate="1""#));
+        assert!(output.contains(r#"iterateCount="80""#));
+        assert!(output.contains(r#"iterateDelta="0.00025""#));
+    }
+
+    #[test]
+    fn inserts_calcpr_when_writer_omits_it() {
+        let xml = r#"<workbook><sheets/></workbook>"#;
+        let output = set_workbook_iterative_calc_xml(xml, 0, 0.0).unwrap();
+        assert!(output.contains(r#"iterate="1""#));
+        assert!(output.contains(r#"iterateCount="100""#));
+        assert!(output.contains(r#"iterateDelta="0.001""#));
+        assert!(output.find("<calcPr").unwrap() < output.find("</workbook>").unwrap());
+    }
+}
+
