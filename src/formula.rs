@@ -82,32 +82,6 @@ fn find_utf16_subsequence(source: &str, target: &str, start: usize) -> Option<us
         .map(|offset| start + offset)
 }
 
-fn find_case_insensitive_utf16(source: &str, target: &str, start: usize) -> Option<usize> {
-    let source_units: Vec<u16> = source.encode_utf16().collect();
-    if start > source_units.len() {
-        return None;
-    }
-    let suffix = String::from_utf16_lossy(&source_units[start..]);
-    let mut lowered_source = Vec::new();
-    let mut original_positions = Vec::new();
-    let mut source_offset = start;
-    for ch in suffix.chars() {
-        for lowered in ch.to_lowercase() {
-            lowered_source.push(lowered);
-            original_positions.push(source_offset);
-        }
-        source_offset += ch.len_utf16();
-    }
-    let lowered_target: Vec<char> = target.chars().flat_map(char::to_lowercase).collect();
-    if lowered_target.is_empty() {
-        return Some(start);
-    }
-    lowered_source
-        .windows(lowered_target.len())
-        .position(|window| window == lowered_target)
-        .and_then(|index| original_positions.get(index).copied())
-}
-
 fn parse_excel_number(input: &str) -> Option<f64> {
     let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
@@ -6184,6 +6158,29 @@ mod formula_semantics_hardening_tests {
         recalculate_workbook(&mut wb);
         assert_eq!(wb.sheets[s].rows[0][1].text,"6");
         assert!(started.elapsed().as_millis()<100,"sparse SUM took {:?}",started.elapsed());
+    }
+
+    #[test]
+    fn search_supports_excel_wildcards_and_tilde_escapes() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        let formulas = [
+            (0, "=SEARCH(\"b?d\",\"xxBcdyy\")"),
+            (1, "=SEARCH(\"a*e\",\"xxAbcDeYY\")"),
+            (2, "=SEARCH(\"~*\",\"a*b\")"),
+            (3, "=SEARCH(\"~?\",\"a?b\")"),
+            (4, "=FIND(\"*\",\"a*b\")"),
+            (5, "=SEARCH(\"*\",\"abc\")"),
+            (6, "=SEARCH(\"\",\"abc\",2)"),
+        ];
+        for (col, formula) in formulas {
+            set_formula(&mut wb.sheets[s],0,col,formula);
+        }
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        let expected=["3","3","2","2","2","1","2"];
+        for (col, value) in expected.iter().enumerate() {
+            assert_eq!(row[col].text,*value,"SEARCH/FIND column {col}");
+        }
     }
 
     #[test]
