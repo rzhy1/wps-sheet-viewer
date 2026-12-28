@@ -3286,12 +3286,8 @@ fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnR
         return values.iter().any(|value| value.eq_ignore_ascii_case(actual));
     }
     if !rule.custom_filters.is_empty() {
-        if is_blank {
-            return rule.custom_filters.iter().any(|(operator, value)| {
-                auto_filter_custom_match(&CellValue::default(), operator, value)
-            }) && !rule.custom_and;
-        }
-        let cell = cell.expect("nonblank cell must exist");
+        let empty_cell = CellValue::default();
+        let cell = cell.unwrap_or(&empty_cell);
         let mut matches = rule.custom_filters.iter().map(|(operator, value)| {
             auto_filter_custom_match(cell, operator, value)
         });
@@ -4593,6 +4589,20 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
                     break;
                 }
                 _ => {}
+            }
+        }
+        if let (Some(range), Some(filter_xml)) =
+            (sheet.auto_filter_range, sheet.auto_filter_xml.as_deref())
+        {
+            match derive_autofilter_hidden_rows(sheet, range, filter_xml) {
+                Ok(rows) => sheet.filtered_rows_hint = rows,
+                Err(reason) => {
+                    workbook.risk_info.mark_unsupported("自动筛选条件的行可见性计算");
+                    workbook.risk_info.notes.push(format!(
+                        "工作表 [{}] 的自动筛选条件已保留原始 XML，但当前无法完整计算筛选隐藏行：{reason}",
+                        sheet.name
+                    ));
+                }
             }
         }
     }
