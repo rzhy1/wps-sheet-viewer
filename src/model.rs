@@ -415,6 +415,8 @@ pub struct SheetData {
     pub col_widths_hint: HashMap<usize, f32>,
     pub row_heights_hint: HashMap<usize, f32>,
     pub hidden_rows_hint: HashSet<usize>,
+    /// 根据 OOXML 自动筛选条件推导出的筛选隐藏行（不包含纯手动隐藏行）。
+    pub filtered_rows_hint: HashSet<usize>,
     pub hidden_cols_hint: HashSet<usize>,
     /// XLSX OOXML 冻结窗格提示：冻结的顶部行数。
     pub freeze_rows_hint: usize,
@@ -438,6 +440,7 @@ impl Default for SheetData {
             col_widths_hint: HashMap::new(),
             row_heights_hint: HashMap::new(),
             hidden_rows_hint: HashSet::new(),
+            filtered_rows_hint: HashSet::new(),
             hidden_cols_hint: HashSet::new(),
             freeze_rows_hint: 0,
             freeze_cols_hint: 0,
@@ -514,6 +517,7 @@ impl SheetData {
         let at = at.min(self.rows.len());
         shift_index_map_on_insert(&mut self.row_heights_hint, at);
         shift_index_set_on_insert(&mut self.hidden_rows_hint, at);
+        shift_index_set_on_insert(&mut self.filtered_rows_hint, at);
         self.rows.insert(at, Vec::new());
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
@@ -537,6 +541,7 @@ impl SheetData {
             self.rows.remove(at);
             shift_index_map_on_delete(&mut self.row_heights_hint, at);
             shift_index_set_on_delete(&mut self.hidden_rows_hint, at);
+        shift_index_set_on_delete(&mut self.filtered_rows_hint, at);
         }
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
