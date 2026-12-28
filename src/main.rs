@@ -1172,6 +1172,16 @@ impl ViewerApp {
         else { self.sync_formula_bar_from_focus(); }
     }
 
+    /// 提交公式栏中的内容到当前单元格。
+    /// 独立封装提交路径，确保公式栏与网格内编辑使用同一套重算、撤销和脏状态逻辑。
+    pub fn commit_formula_bar(&mut self, move_down: bool) {
+        let Some((r, c)) = self.focus_cell() else {
+            return;
+        };
+        let input = self.formula_bar_text.clone();
+        self.apply_cell_input(r, c, input, move_down);
+    }
+
     pub fn clear_selection_content(&mut self) {
         let ranges = self.selected_ranges();
         if ranges.is_empty() {
@@ -2769,6 +2779,38 @@ mod window_and_decimal_toolbar_regression_tests {
 mod inline_formula_edit_regression_tests {
     use super::ViewerApp;
     use crate::model::{CellValue, SheetData, SheetLayoutState, SourceFormat, WorkbookData, WorkbookRiskInfo};
+
+    #[test]
+    fn formula_bar_commits_formula_and_plain_text_to_selected_cell() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default(); 2]];
+        sheet.col_count = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "formula-bar-edit-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.select_single_cell(Some((0, 0)), false);
+
+        app.formula_bar_text = "=40+2".to_string();
+        app.commit_formula_bar(false);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=40+2"));
+        assert_eq!(sheet.rows[0][0].text, "42");
+
+        app.formula_bar_text = "formula bar text".to_string();
+        app.commit_formula_bar(false);
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert!(!sheet.formulas.contains_key(&(0, 0)));
+        assert_eq!(sheet.rows[0][0].text, "formula bar text");
+        assert!(app.is_dirty);
+    }
 
     #[test]
     fn recommitting_unchanged_formula_recalculates_cell_value() {
