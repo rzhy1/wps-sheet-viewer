@@ -76,6 +76,12 @@ pub struct ExternalWorkbookLink {
 pub struct WorkbookRiskInfo {
     /// 源工作簿是否使用 Excel 1904 日期系统；内部日期序列始终规范化为 1900 系统。
     pub date1904: bool,
+    /// Excel calcPr iterate：是否启用循环引用迭代计算。
+    pub iterate_enabled: bool,
+    /// Excel calcPr iterateCount；0 表示采用 Excel 默认值 100。
+    pub iterate_count: u32,
+    /// Excel calcPr iterateDelta；非正数或非有限值时采用默认值 0.001。
+    pub iterate_delta: f64,
     pub has_macros: bool,
     pub has_charts: bool,
     pub has_drawings_or_images: bool,
