@@ -5085,23 +5085,76 @@ fn apply_formula_results(
     }
 }
 
+fn snapshot_formula_texts(workbook: &WorkbookData) -> HashMap<CellKey, String> {
+    workbook.sheets.iter().enumerate().flat_map(|(sheet_idx, sheet)| {
+        sheet.formulas.keys().map(move |&(row, col)| {
+            let text = sheet.rows.get(row).and_then(|cells| cells.get(col))
+                .map(|cell| cell.text.clone()).unwrap_or_default();
+            ((sheet_idx, row, col), text)
+        })
+    }).collect()
+}
+
+fn iterative_results_converged(
+    previous: &HashMap<CellKey, String>,
+    workbook: &WorkbookData,
+    delta: f64,
+) -> bool {
+    let mut max_change = 0.0f64;
+    for (sheet_idx, sheet) in workbook.sheets.iter().enumerate() {
+        for &(row, col) in sheet.formulas.keys() {
+            let key = (sheet_idx, row, col);
+            let before = previous.get(&key).map(String::as_str).unwrap_or("");
+            let after = sheet.rows.get(row).and_then(|cells| cells.get(col))
+                .map(|cell| cell.text.as_str()).unwrap_or("");
+            if before == after {
+                continue;
+            }
+            match (before.trim().parse::<f64>(), after.trim().parse::<f64>()) {
+                (Ok(old), Ok(new)) if old.is_finite() && new.is_finite() => {
+                    max_change = max_change.max((new - old).abs());
+                }
+                _ => return false,
+            }
+        }
+    }
+    max_change <= delta
+}
+
 /// 完整重建依赖图并重新计算整个工作簿。
-/// 自动筛选工作簿最多执行三轮：先按当前值刷新筛选行，再计算公式；
-/// 如果筛选列本身包含公式，则在公式缓存更新后再次刷新并重算。
+/// AutoFilter 最多刷新三轮；启用 Excel 迭代计算时，循环公式按 iterateCount / iterateDelta 收敛。
 pub fn recalculate_workbook_with_graph(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
 ) {
-    for _ in 0..3 {
+    let iterative_enabled = workbook.risk_info.iterate_enabled;
+    let max_iterations = if iterative_enabled {
+        let configured = workbook.risk_info.iterate_count;
+        if configured == 0 { 100 } else { configured.clamp(1, 32_767) as usize }
+    } else {
+        3
+    };
+    let configured_delta = workbook.risk_info.iterate_delta;
+    let delta = if configured_delta.is_finite() && configured_delta > 0.0 {
+        configured_delta
+    } else {
+        0.001
+    };
+
+    for _ in 0..max_iterations {
+        let previous = snapshot_formula_texts(workbook);
         for sheet in &mut workbook.sheets {
             crate::loader::refresh_autofilter_visibility(sheet);
         }
-        recalculate_workbook_with_graph_once(workbook, graph);
+        let cycle_detected = recalculate_workbook_with_graph_once(workbook, graph, iterative_enabled);
         let mut visibility_changed = false;
         for sheet in &mut workbook.sheets {
             visibility_changed |= crate::loader::refresh_autofilter_visibility(sheet);
         }
-        if !visibility_changed {
+        let iterative_converged = !iterative_enabled
+            || !cycle_detected
+            || iterative_results_converged(&previous, workbook, delta);
+        if iterative_converged && !visibility_changed {
             break;
         }
     }
@@ -5110,7 +5163,8 @@ pub fn recalculate_workbook_with_graph(
 fn recalculate_workbook_with_graph_once(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
-) {
+    iterative_enabled: bool,
+) -> bool {
     let coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
         .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
             .map(move |&(r, c)| (sheet_idx, r, c)))
@@ -5156,10 +5210,11 @@ fn recalculate_workbook_with_graph_once(
     graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
-        return;
+        return false;
     }
 
     let mut visiting = HashSet::new();
+    let iterative_cycle_detected;
     {
         let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
@@ -5173,13 +5228,17 @@ fn recalculate_workbook_with_graph_once(
             range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+            iterative_enabled,
+            iterative_cycle_detected: false,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
         }
+        iterative_cycle_detected = eval.iterative_cycle_detected;
     }
     graph.valid = true;
     apply_formula_results(workbook, &coords, &graph.cache);
+    iterative_cycle_detected
 }
 
 /// 仅重算发生变化的输入单元格所影响的公式及其下游依赖。
