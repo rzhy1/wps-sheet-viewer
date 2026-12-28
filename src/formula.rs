@@ -54,14 +54,57 @@ impl FVal {
 }
 
 fn parse_excel_number(input: &str) -> Option<f64> {
-    let mut text = input.trim().replace("$", "").replace("€", "").replace("£", "").replace("¥", "");
+    let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
+    let currency = ['$', '€', '£', '¥'];
+    if text.chars().next().is_some_and(|ch| currency.contains(&ch)) {
+        text.remove(0);
+        text = text.trim_start().to_string();
+    } else if text.chars().last().is_some_and(|ch| currency.contains(&ch)) {
+        return None;
+    }
+    if text.chars().any(|ch| currency.contains(&ch)) { return None; }
     let percent = text.ends_with('%');
-    if percent { text.pop(); }
-    text.retain(|ch| ch != ',' && !ch.is_whitespace());
-    let value = text.parse::<f64>().ok()?;
-    if !value.is_finite() { return None; }
-    let value = if percent { value / 100.0 } else { value };
+    if percent {
+        text.pop();
+        text = text.trim_end().to_string();
+        if text.ends_with('%') { return None; }
+    }
+    if text.is_empty() || text.chars().any(char::is_whitespace) { return None; }
+
+    let exponent_index = text.find(['e', 'E']);
+    let (mantissa, exponent) = match exponent_index {
+        Some(index) => {
+            let (mantissa, suffix) = text.split_at(index);
+            let digits = suffix[1..].strip_prefix('+')
+                .or_else(|| suffix[1..].strip_prefix('-')).unwrap_or(&suffix[1..]);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            (mantissa, Some(suffix))
+        }
+        None => (text.as_str(), None),
+    };
+    let unsigned = mantissa.strip_prefix('+').or_else(|| mantissa.strip_prefix('-')).unwrap_or(mantissa);
+    if unsigned.is_empty() { return None; }
+    let mut decimal = unsigned.split('.');
+    let integer = decimal.next()?;
+    let fraction = decimal.next();
+    if decimal.next().is_some() { return None; }
+    if fraction.is_some_and(|part| !part.bytes().all(|b| b.is_ascii_digit())) { return None; }
+    if integer.contains(',') {
+        let mut groups = integer.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        if groups.any(|group| group.len() != 3 || !group.bytes().all(|b| b.is_ascii_digit())) { return None; }
+    } else if !integer.is_empty() && !integer.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if integer.is_empty() && fraction.is_none_or(str::is_empty) { return None; }
+
+    let mantissa_end = exponent_index.unwrap_or(text.len());
+    let mut normalized = text[..mantissa_end].replace(',', "");
+    if let Some(exponent) = exponent { normalized.push_str(exponent); }
+    let mut value = normalized.parse::<f64>().ok()?;
+    if percent { value /= 100.0; }
     value.is_finite().then_some(value)
 }
 fn number_result(value: f64) -> FVal {
@@ -948,9 +991,26 @@ struct Evaluator<'a> {
     range_dependents: &'a mut HashSet<RangeDependency>,
     range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
+    parse_depth: usize,
 }
 
 impl<'a> Evaluator<'a> {
+    fn with_parse_depth<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, FormulaError>,
+    ) -> Result<T, FormulaError> {
+        const MAX_PARSE_DEPTH: usize = 128;
+        if self.parse_depth >= MAX_PARSE_DEPTH {
+            return Err(FormulaError::Unsupported {
+                feature: format!("公式解析递归深度超过 {MAX_PARSE_DEPTH} 层"),
+            });
+        }
+        self.parse_depth += 1;
+        let result = parse(self);
+        self.parse_depth -= 1;
+        result
+    }
+
     fn parse_reference_at(&self, tokens: &[Tok], pos: usize, default_sheet: usize) -> RefParse {
         parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
@@ -977,7 +1037,13 @@ impl<'a> Evaluator<'a> {
             let previous_formula = self.current_formula;
             self.current_sheet_idx = sheet_idx;
             self.current_formula = Some(key);
+            // Each referenced cell starts a new formula parse. Do not count the
+            // caller's active parser frames as parser nesting in the dependency.
+            // Dependency recursion has its own visiting-set depth guard.
+            let previous_parse_depth = self.parse_depth;
+            self.parse_depth = 0;
             let res = self.eval_formula_str(&formula);
+            self.parse_depth = previous_parse_depth;
             self.current_sheet_idx = previous_sheet;
             self.current_formula = previous_formula;
             self.visiting.remove(&key);
@@ -1063,6 +1129,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_cmp_inner(t, p))
+    }
+
+    fn parse_cmp_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_concat(t, p)?;
         while let Some(op) = t.get(*p) {
             let op_code = match op {
@@ -1138,6 +1208,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_pow_inner(t, p))
+    }
+
+    fn parse_pow_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let left = self.parse_unary(t, p)?;
         if t.get(*p) == Some(&Tok::Caret) {
             *p += 1;
@@ -1151,6 +1225,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_unary_inner(t, p))
+    }
+
+    fn parse_unary_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         match t.get(*p) {
             Some(Tok::Plus) => {
                 *p += 1;
@@ -1169,6 +1247,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_primary_inner(t, p))
+    }
+
+    fn parse_primary_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         // Function names such as LOG10 also match Excel A1-style cell references.
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
@@ -3766,7 +3848,7 @@ impl<'a> Evaluator<'a> {
                 let Some(EvalArg::Val(v)) = args.first() else {
                     return Ok(FVal::Err("#VALUE!"));
                 };
-                Ok(FVal::Num(v.as_text().chars().count() as f64))
+                Ok(FVal::Num(v.as_text().encode_utf16().count() as f64))
             }
             "UPPER" => {
                 let Some(EvalArg::Val(v)) = args.first() else {
@@ -4451,6 +4533,7 @@ pub fn recalculate_workbook_with_graph(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
@@ -4535,12 +4618,43 @@ pub fn recalculate_workbook_incremental_with_kind(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
         }
     }
     apply_formula_results(workbook, &coords, &graph.cache);
+}
+
+/// 增量重算并返回当前缓存中所有未计算公式的诊断。
+/// 与完整重算诊断 API 使用相同的 FormulaDiagnostic 结构，便于 UI 统一展示。
+pub fn recalculate_workbook_incremental_with_diagnostics(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+    changed_sheet: usize,
+    changed_row: usize,
+    changed_col: usize,
+    changed_kind: ChangeKind,
+) -> Vec<FormulaDiagnostic> {
+    recalculate_workbook_incremental_with_kind(
+        workbook,
+        graph,
+        changed_sheet,
+        changed_row,
+        changed_col,
+        changed_kind,
+    );
+    let mut diagnostics = graph.cache.iter().filter_map(|(key, result)| {
+        result.as_ref().err().map(|error| FormulaDiagnostic {
+            sheet_idx: key.0,
+            row: key.1,
+            col: key.2,
+            error: error.clone(),
+        })
+    }).collect::<Vec<_>>();
+    diagnostics.sort_by_key(|diagnostic| (diagnostic.sheet_idx, diagnostic.row, diagnostic.col));
+    diagnostics
 }
 
 /// 兼容旧调用方：默认认为只修改了单元格值。
@@ -5517,6 +5631,21 @@ mod formula_semantics_hardening_tests {
     }
 
     #[test]
+    fn numeric_text_rejects_malformed_grouping_and_currency_placement() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        set_formula(&mut wb.sheets[s],0,0,"=\"1,,000\"+1");
+        set_formula(&mut wb.sheets[s],0,1,"=\"12,34\"+1");
+        set_formula(&mut wb.sheets[s],0,2,"=\"1,000$\"+1");
+        set_formula(&mut wb.sheets[s],0,3,"=\"$1,000\"+1");
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        assert_eq!(row[0].text,"#VALUE!");
+        assert_eq!(row[1].text,"#VALUE!");
+        assert_eq!(row[2].text,"#VALUE!");
+        assert_eq!(row[3].text,"1001");
+    }
+
+    #[test]
     fn countif_can_match_error_codes_as_text_criteria() {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
         set_value(&mut wb.sheets[s],0,0,"#N/A");
@@ -5565,6 +5694,22 @@ mod formula_semantics_hardening_tests {
     }
 
     #[test]
+    fn parser_depth_guard_returns_unsupported_before_stack_exhaustion() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formula = format!("={}1{}", "(".repeat(128), ")".repeat(128));
+        sheet.set_cell_text_preserve_style(0, 0, formula.clone());
+        sheet.formulas.insert((0, 0), formula);
+        workbook.sheets.push(sheet);
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = super::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            matches!(&diagnostic.error, super::FormulaError::Unsupported { feature } if feature.contains("解析递归深度"))
+        }));
+    }
+
+    #[test]
     fn parser_rejects_extreme_parenthesis_nesting_without_panicking() {
         let expr=format!("{}1{}","(".repeat(10_000),")".repeat(10_000));
         assert!(tokenize(&expr).is_err());
@@ -5584,13 +5729,12 @@ mod formula_semantics_hardening_tests {
     }
 
     #[test]
-    fn unicode_len_uses_current_codepoint_semantics_and_left_preserves_chinese() {
+    fn unicode_len_matches_excel_utf16_semantics_and_left_preserves_chinese() {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
         set_formula(&mut wb.sheets[s],0,0,"=LEN(\"😀\")");
         set_formula(&mut wb.sheets[s],0,1,"=LEFT(\"中文测试\",2)");
         recalculate_workbook(&mut wb);
-        // 当前引擎按 Unicode scalar value 计数；Excel 的 LEN 按 UTF-16 code unit 计数。
-        assert_eq!(wb.sheets[s].rows[0][0].text,"1");
+        assert_eq!(wb.sheets[s].rows[0][0].text,"2");
         assert_eq!(wb.sheets[s].rows[0][1].text,"中文");
     }
 
@@ -5764,6 +5908,7 @@ mod formula_change_kind_tests {
             range_dependents: &mut range_dependents,
             range_index: &mut range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
         assert!(
@@ -5934,6 +6079,40 @@ mod formula_diagnostic_tests {
     }
 }
 
+
+#[cfg(test)]
+mod incremental_diagnostic_api_tests {
+    use super::{
+        recalculate_workbook_incremental_with_diagnostics, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph, FormulaError,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn incremental_diagnostics_report_unsupported_formula_with_cell_location() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "=UNKNOWN_FUNCTION(1)".to_string());
+        sheet.formulas.insert((0, 0), "=UNKNOWN_FUNCTION(1)".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "1".to_string());
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        workbook.sheets[0].set_cell_text_preserve_style(0, 1, "2".to_string());
+
+        let diagnostics = recalculate_workbook_incremental_with_diagnostics(
+            &mut workbook, &mut graph, 0, 0, 1, ChangeKind::Value,
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.sheet_idx == 0
+                && diagnostic.row == 0
+                && diagnostic.col == 0
+                && matches!(&diagnostic.error, FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION")
+        }));
+    }
+}
 
 #[cfg(test)]
 mod clean_float_precision_tests {
