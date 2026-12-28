@@ -3608,6 +3608,7 @@ fn restore_date1904_workbook_property(path: &Path, date1904: bool) -> Result<(),
             writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件内容失败: {e}"))?;
         }
     }
+    drop(archive);
     if !found_workbook {
         return Err("恢复 1904 日期系统失败：缺少 xl/workbook.xml".to_string());
     }
