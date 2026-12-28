@@ -4488,8 +4488,14 @@ fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
     let actual = value.as_text().to_lowercase();
     let wanted = expected.to_lowercase();
     if wanted.contains('*') || wanted.contains('?') || wanted.contains('~') {
-        let matched = wildcard_match(&wanted, &actual);
-        return if operator == "<>" { !matched } else { matched };
+        // Excel COUNTIF/SUMIF wildcards match text cells, not numeric or Boolean
+        // values after coercing them to display strings. Relational criteria
+        // (>, >=, <, <=) are ordinary comparisons, not wildcard patterns.
+        if matches!(operator, "=" | "<>") {
+            let matched = matches!(value, FVal::Text(_))
+                && wildcard_match(&wanted, &actual);
+            return if operator == "<>" { !matched } else { matched };
+        }
     }
     let equal = actual == wanted;
     match operator {
@@ -4507,10 +4513,16 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     let pattern = pattern.to_lowercase();
     let text = text.to_lowercase();
     let mut tokens = Vec::new();
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '~' {
-            tokens.push((chars.next().unwrap_or('~'), false));
+            match chars.peek().copied() {
+                Some(next @ ('*' | '?' | '~')) => {
+                    chars.next();
+                    tokens.push((next, false));
+                }
+                _ => tokens.push(('~', false)),
+            }
         } else {
             tokens.push((ch, ch == '*' || ch == '?'));
         }
@@ -5818,8 +5830,29 @@ mod formula_semantics_hardening_tests {
         assert!(wildcard_match("~*","*"));
         assert!(wildcard_match("~?","?"));
         assert!(wildcard_match("~~","~"));
+        assert!(wildcard_match("a~b","a~b"));
+        assert!(wildcard_match("tail~","tail~"));
         assert!(wildcard_match("中?","中文"));
         assert!(!wildcard_match("~*","anything"));
+    }
+
+    #[test]
+    fn countif_wildcards_match_text_cells_without_coercing_numbers() {
+        let mut wb = WorkbookData::default();
+        let s = add_sheet(&mut wb, "S");
+        set_value(&mut wb.sheets[s], 0, 0, "123");
+        wb.sheets[s].rows[0][0].kind = CellKind::Text;
+        set_value(&mut wb.sheets[s], 1, 0, "123");
+        wb.sheets[s].rows[1][0].kind = CellKind::Number;
+        set_value(&mut wb.sheets[s], 2, 0, "abc");
+        set_value(&mut wb.sheets[s], 3, 0, "*");
+        set_formula(&mut wb.sheets[s], 0, 1, "=COUNTIF(A1:A4,\"*\")");
+        set_formula(&mut wb.sheets[s], 1, 1, "=COUNTIF(A1:A4,\"<>*\")");
+        set_formula(&mut wb.sheets[s], 2, 1, "=COUNTIF(A1:A4,\"~*\")");
+        recalculate_workbook(&mut wb);
+        assert_eq!(wb.sheets[s].rows[0][1].text, "3");
+        assert_eq!(wb.sheets[s].rows[1][1].text, "1");
+        assert_eq!(wb.sheets[s].rows[2][1].text, "1");
     }
 
     #[test]
