@@ -974,7 +974,7 @@ pub struct FormulaDependencyGraph {
     dependents: HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: HashSet<RangeDependency>,
     range_index: RangeIndex,
-    cache: HashMap<CellKey, Result<FVal, FormulaError>>,
+    cache: HashMap<CellKey, Result<Arc<FVal>, FormulaError>>,
     /// Formula-text keyed token cache shared by static dependency scanning and evaluation.
     token_cache: HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     valid: bool,
@@ -985,7 +985,7 @@ struct Evaluator<'a> {
     workbook: &'a WorkbookData,
     current_sheet_idx: usize,
     current_formula: Option<CellKey>,
-    cache: &'a mut HashMap<CellKey, Result<FVal, FormulaError>>,
+    cache: &'a mut HashMap<CellKey, Result<Arc<FVal>, FormulaError>>,
     token_cache: &'a mut HashMap<String, Result<Arc<Vec<Tok>>, FormulaError>>,
     dependents: &'a mut HashMap<CellKey, HashSet<CellKey>>,
     range_dependents: &'a mut HashSet<RangeDependency>,
@@ -1023,7 +1023,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         if let Some(cached) = self.cache.get(&key) {
-            return cached.clone();
+            return cached.as_ref().map(|value| (**value).clone()).map_err(Clone::clone);
         }
         let Some(sheet) = self.workbook.sheets.get(sheet_idx) else {
             return Ok(FVal::Err("#REF!"));
@@ -1049,7 +1049,7 @@ impl<'a> Evaluator<'a> {
             self.visiting.remove(&key);
             match res {
                 EvalOutcome::Value(v) => {
-                    self.cache.insert(key, Ok(v.clone()));
+                    self.cache.insert(key, Ok(Arc::new(v.clone())));
                     Ok(v)
                 }
                 EvalOutcome::Unsupported(error) => {
@@ -4528,7 +4528,7 @@ fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
 fn apply_formula_results(
     workbook: &mut WorkbookData,
     coords: &[CellKey],
-    cache: &HashMap<CellKey, Result<FVal, FormulaError>>,
+    cache: &HashMap<CellKey, Result<Arc<FVal>, FormulaError>>,
 ) {
     for &(sheet_idx, r, c) in coords {
         if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
@@ -4536,7 +4536,7 @@ fn apply_formula_results(
             if sheet.rows.len() <= r { sheet.rows.resize_with(r + 1, Vec::new); }
             if sheet.rows[r].len() <= c { sheet.rows[r].resize_with(c + 1, CellValue::default); }
             let style_idx = sheet.rows[r][c].style_idx;
-            let (text, kind) = match val {
+            let (text, kind) = match val.as_ref() {
                 FVal::Num(n) if !n.is_finite() => ("#NUM!".to_string(), CellKind::Error),
                 FVal::Num(n) => (format_formula_cell_number(*n), CellKind::Number),
                 FVal::Text(s) => (s.clone(), CellKind::Text),
@@ -5761,7 +5761,7 @@ mod formula_semantics_hardening_tests {
     fn empty_formula_result_is_written_as_empty_cell_not_numeric_zero() {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
         let mut cache=HashMap::new();
-        cache.insert((s,0,0),Ok(FVal::Empty));
+        cache.insert((s,0,0),Ok(Arc::new(FVal::Empty)));
         apply_formula_results(&mut wb,&[(s,0,0)],&cache);
         assert_eq!(wb.sheets[s].rows[0][0].kind,CellKind::Empty);
         assert_eq!(wb.sheets[s].rows[0][0].text,"");
