@@ -6107,13 +6107,33 @@ mod formula_semantics_hardening_tests {
     }
 
     #[test]
-    fn unicode_len_matches_excel_utf16_semantics_and_left_preserves_chinese() {
+    fn unicode_text_positions_follow_excel_utf16_code_units() {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
-        set_formula(&mut wb.sheets[s],0,0,"=LEN(\"😀\")");
-        set_formula(&mut wb.sheets[s],0,1,"=LEFT(\"中文测试\",2)");
+        let formulas = [
+            (0, "=LEN(\"😀\")"),
+            (1, "=LEFT(\"中文测试\",2)"),
+            (2, "=LEFT(\"😀\",1)"),
+            (3, "=RIGHT(\"😀\",1)"),
+            (4, "=MID(\"A😀B\",2,2)"),
+            (5, "=MID(\"A😀B\",2,1)"),
+            (6, "=FIND(\"B\",\"A😀B\")"),
+            (7, "=SEARCH(\"b\",\"A😀B\")"),
+            (8, "=REPLACE(\"A😀B\",2,2,\"X\")"),
+        ];
+        for (col, formula) in formulas {
+            set_formula(&mut wb.sheets[s],0,col,formula);
+        }
         recalculate_workbook(&mut wb);
-        assert_eq!(wb.sheets[s].rows[0][0].text,"2");
-        assert_eq!(wb.sheets[s].rows[0][1].text,"中文");
+        let row=&wb.sheets[s].rows[0];
+        assert_eq!(row[0].text,"2");
+        assert_eq!(row[1].text,"中文");
+        assert_eq!(row[2].text,"�");
+        assert_eq!(row[3].text,"�");
+        assert_eq!(row[4].text,"😀");
+        assert_eq!(row[5].text,"�");
+        assert_eq!(row[6].text,"4");
+        assert_eq!(row[7].text,"4");
+        assert_eq!(row[8].text,"AXB");
     }
 
     #[test]
