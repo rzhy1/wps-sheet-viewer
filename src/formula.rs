@@ -108,26 +108,26 @@ fn find_case_insensitive_utf16(source: &str, target: &str, start: usize) -> Opti
         .and_then(|index| original_positions.get(index).copied())
 }
 
-fn search_wildcard_match_prefix(pattern: &str, source: &[char]) -> bool {
-    let mut tokens: Vec<(u8, char)> = Vec::new();
+fn search_wildcard_match_prefix(pattern: &str, source: &[u16]) -> bool {
+    let mut tokens: Vec<(u8, u16)> = Vec::new();
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '~' {
             if chars.peek().is_some_and(|next| matches!(*next, '*' | '?' | '~')) {
                 let next = chars.next().unwrap_or('~');
                 for lowered in next.to_lowercase() {
-                    tokens.push((0, lowered));
+                    tokens.extend(lowered.encode_utf16().map(|unit| (0, unit)));
                 }
             } else {
-                tokens.push((0, '~'));
+                tokens.extend('~'.encode_utf16().map(|unit| (0, unit)));
             }
         } else if ch == '*' {
-            tokens.push((1, '\0'));
+            tokens.push((1, 0));
         } else if ch == '?' {
-            tokens.push((2, '\0'));
+            tokens.push((2, 0));
         } else {
             for lowered in ch.to_lowercase() {
-                tokens.push((0, lowered));
+                tokens.extend(lowered.encode_utf16().map(|unit| (0, unit)));
             }
         }
     }
@@ -163,8 +163,10 @@ fn find_search_wildcard_utf16(source: &str, pattern: &str, start: usize) -> Opti
     let mut source_offset = start;
     for ch in suffix.chars() {
         for lowered in ch.to_lowercase() {
-            lowered_source.push(lowered);
-            original_positions.push(source_offset);
+            for unit in lowered.encode_utf16() {
+                lowered_source.push(unit);
+                original_positions.push(source_offset);
+            }
         }
         source_offset += ch.len_utf16();
     }
