@@ -1701,6 +1701,10 @@ fn normalize_date_serial(serial: f64, date1904: bool) -> f64 {
     if date1904 { serial + 1462.0 } else { serial }
 }
 
+fn output_date_serial(serial: f64, date1904: bool) -> f64 {
+    if date1904 { serial - 1462.0 } else { serial }
+}
+
 fn convert_cell(cell: &Data, date1904: bool) -> CellValue {
     match cell {
         Data::Empty => CellValue::default(),
@@ -2079,6 +2083,7 @@ where
     }
 
     let mut risk_info = WorkbookRiskInfo::default();
+    risk_info.date1904 = date1904;
     risk_info.defined_names_count = defined_names_count;
     risk_info.defined_names = defined_names;
     risk_info.hidden_sheets_count = sheets.iter().filter(|sheet| sheet.hidden).count();
@@ -3512,6 +3517,107 @@ fn replace_xml_element(xml: &str, target: &[u8], replacement: &str) -> Result<St
 }
 
 /// 将原始筛选 XML 注回 rust_xlsxwriter 生成的工作表 XML，其他 ZIP 部件保持原样。
+fn set_workbook_date1904_xml(xml: &str) -> Result<String, String> {
+    let mut output = xml.to_string();
+    let mut reader = XmlReader::from_str(xml);
+    let mut workbook_pr = None;
+    let mut root_end = None;
+    loop {
+        let event_start = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let event_end = reader.buffer_position() as usize;
+                if e.name().as_ref() == "workbookPr" {
+                    workbook_pr = Some((event_start, event_end));
+                    break;
+                }
+                if e.name().as_ref() == "workbook" {
+                    root_end = Some(event_end);
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let event_end = reader.buffer_position() as usize;
+                if e.name().as_ref() == "workbookPr" {
+                    workbook_pr = Some((event_start, event_end));
+                    break;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("解析 workbook.xml 日期系统属性失败: {error}")),
+            _ => {}
+        }
+    }
+
+    if let Some((start, end)) = workbook_pr {
+        let tag_end = output[start..end].find('>')
+            .map(|offset| start + offset)
+            .ok_or_else(|| "workbookPr 标签不完整".to_string())?;
+        let mut tag = output[start..=tag_end].to_string();
+        if let Some(attr) = tag.find("date1904=") {
+            let value_start = attr + "date1904=".len();
+            let quote = tag.as_bytes().get(value_start).copied()
+                .filter(|ch| *ch == b'"' || *ch == b'\'')
+                .ok_or_else(|| "workbookPr date1904 属性格式无效".to_string())? as char;
+            let value_end = tag[value_start + 1..].find(quote)
+                .map(|offset| value_start + 1 + offset)
+                .ok_or_else(|| "workbookPr date1904 属性值未闭合".to_string())?;
+            tag.replace_range(value_start + 1..value_end, "1");
+        } else {
+            let insert_at = if tag.ends_with("/>") { tag.len() - 2 } else { tag.len() - 1 };
+            tag.insert_str(insert_at, " date1904=\"1\"");
+        }
+        output.replace_range(start..=tag_end, &tag);
+        return Ok(output);
+    }
+
+    let root_end = root_end.ok_or_else(|| "workbook.xml 缺少 workbook 根元素".to_string())?;
+    output.insert_str(root_end, "<workbookPr date1904=\"1\"/>");
+    Ok(output)
+}
+
+/// 保留源工作簿的 1904 日期系统标志；单元格日期序列在写入时同步减去 1462。
+fn restore_date1904_workbook_property(path: &Path, date1904: bool) -> Result<(), String> {
+    if !date1904 {
+        return Ok(());
+    }
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let rewrite_path = path.with_extension("date1904.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path).map_err(|e| format!("创建 1904 日期系统临时文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut found_workbook = false;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+        if !is_dir && name == "xl/workbook.xml" {
+            let xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+            data = set_workbook_date1904_xml(&xml)?.into_bytes();
+            found_workbook = true;
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 目录失败: {e}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件内容失败: {e}"))?;
+        }
+    }
+    drop(archive);
+    if !found_workbook {
+        return Err("恢复 1904 日期系统失败：缺少 xl/workbook.xml".to_string());
+    }
+    writer.finish().map_err(|e| format!("完成 1904 日期系统 ZIP 重写失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 fn restore_auto_filter_xml(path: &Path, sheets: &[SheetData]) -> Result<(), String> {
     if !sheets.iter().any(|sheet| sheet.auto_filter_xml.is_some()) {
         return Ok(());
@@ -4495,6 +4601,7 @@ fn saved_cell_matches(
     expected: &CellValue,
     actual: Option<&Data>,
     expected_error: Option<&str>,
+    date1904: bool,
 ) -> bool {
     let Some(actual) = actual else {
         return expected_error.is_none()
@@ -4536,7 +4643,7 @@ fn saved_cell_matches(
                     Data::Int(value) => *value as f64,
                     _ => return false,
                 };
-                (want - got).abs() < 1e-8
+                (output_date_serial(want, date1904) - got).abs() < 1e-8
             } else {
                 matches!(actual, Data::String(value) if value == &expected.text)
                     || matches!(actual, Data::DateTimeIso(value) if value == &expected.text)
@@ -5009,6 +5116,7 @@ fn verify_saved_xlsx(
                     cell,
                     range.get_value((r as u32, c as u32)),
                     expected_error,
+                    expected.risk_info.date1904,
                 ) {
                     return Err(format!(
                         "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的值或类型发生变化",
@@ -6066,7 +6174,7 @@ pub fn save_workbook_xlsx_safe(
                     }
                     CellKind::Date => {
                         if let Some(serial) = cell.date_serial {
-                            if let Ok(dt) = ExcelDateTime::from_serial_datetime(serial) {
+                            if let Ok(dt) = ExcelDateTime::from_serial_datetime(output_date_serial(serial, wb.risk_info.date1904)) {
                                 let has_number_format = sheet
                                     .styles
                                     .get(cell.style_idx as usize)
@@ -6189,7 +6297,7 @@ pub fn save_workbook_xlsx_safe(
                     }
                     CellKind::Date => {
                         if let Some(serial) = anchor.date_serial {
-                            if let Ok(datetime) = ExcelDateTime::from_serial_datetime(serial) {
+                            if let Ok(datetime) = ExcelDateTime::from_serial_datetime(output_date_serial(serial, wb.risk_info.date1904)) {
                                 let has_number_format = sheet
                                     .styles
                                     .get(anchor.style_idx as usize)
@@ -6283,6 +6391,7 @@ pub fn save_workbook_xlsx_safe(
 
     // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
     restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
+    restore_date1904_workbook_property(&tmp_path, wb.risk_info.date1904)?;
     restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
     restore_formula_string_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
@@ -6643,7 +6752,7 @@ mod tests {
         let wb = WorkbookData {
             file_name: "date1904.xlsx".to_string(),
             source_format: SourceFormat::Xlsx,
-            risk_info: WorkbookRiskInfo::default(),
+            risk_info: WorkbookRiskInfo { date1904: true, ..Default::default() },
             sheets: vec![SheetData {
                 rows: vec![vec![date]],
                 col_count: 1,
@@ -6653,6 +6762,15 @@ mod tests {
         let out = temp_test_path("date1904_roundtrip.xlsx");
         let layouts = vec![SheetLayoutState::from_sheet(&wb.sheets[0])];
         save_workbook_xlsx_safe(&wb, &layouts, &out, false).unwrap();
+        let file = File::open(&out).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let workbook_xml = read_zip_string(&mut archive, "xl/workbook.xml").unwrap();
+        assert!(
+            workbook_xml.contains(r#"date1904="1""#),
+            "1904 date system flag was not preserved: {workbook_xml}"
+        );
+        drop(archive);
+
         let reopened = load_spreadsheet(&out).unwrap();
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
