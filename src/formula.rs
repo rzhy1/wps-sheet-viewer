@@ -60,6 +60,54 @@ fn is_subtotal_formula(formula: &str) -> bool {
     function_name.eq_ignore_ascii_case("SUBTOTAL")
 }
 
+fn utf16_slice_lossy(text: &str, start: usize, count: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = start.min(units.len());
+    let end = start.saturating_add(count).min(units.len());
+    String::from_utf16_lossy(&units[start..end])
+}
+
+fn find_utf16_subsequence(source: &str, target: &str, start: usize) -> Option<usize> {
+    let source: Vec<u16> = source.encode_utf16().collect();
+    let target: Vec<u16> = target.encode_utf16().collect();
+    if start > source.len() {
+        return None;
+    }
+    if target.is_empty() {
+        return Some(start);
+    }
+    source[start..]
+        .windows(target.len())
+        .position(|window| window == target)
+        .map(|offset| start + offset)
+}
+
+fn find_case_insensitive_utf16(source: &str, target: &str, start: usize) -> Option<usize> {
+    let source_units: Vec<u16> = source.encode_utf16().collect();
+    if start > source_units.len() {
+        return None;
+    }
+    let suffix = String::from_utf16_lossy(&source_units[start..]);
+    let mut lowered_source = Vec::new();
+    let mut original_positions = Vec::new();
+    let mut source_offset = start;
+    for ch in suffix.chars() {
+        for lowered in ch.to_lowercase() {
+            lowered_source.push(lowered);
+            original_positions.push(source_offset);
+        }
+        source_offset += ch.len_utf16();
+    }
+    let lowered_target: Vec<char> = target.chars().flat_map(char::to_lowercase).collect();
+    if lowered_target.is_empty() {
+        return Some(start);
+    }
+    lowered_source
+        .windows(lowered_target.len())
+        .position(|window| window == lowered_target)
+        .and_then(|index| original_positions.get(index).copied())
+}
+
 fn parse_excel_number(input: &str) -> Option<f64> {
     let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
@@ -3811,7 +3859,8 @@ impl<'a> Evaluator<'a> {
                 let valid = if name == "MID" { args.len() == 3 } else { (1..=2).contains(&args.len()) };
                 if !valid { return Ok(FVal::Err("#VALUE!")); }
                 let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
-                let chars: Vec<char> = value.as_text().chars().collect();
+                let text = value.as_text();
+                let length = text.encode_utf16().count();
                 let (start, count) = if name == "MID" {
                     let (Some(start), Some(count)) = (scalar_arg(&args, 1), scalar_arg(&args, 2)) else { return Ok(FVal::Err("#VALUE!")); };
                     let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
@@ -3823,9 +3872,9 @@ impl<'a> Evaluator<'a> {
                         Some(EvalArg::Range { .. }) | Some(EvalArg::Array { .. }) => return Ok(FVal::Err("#VALUE!")),
                         None => 1,
                     };
-                    if name == "LEFT" { (0, count) } else { (chars.len().saturating_sub(count), count) }
+                    if name == "LEFT" { (0, count) } else { (length.saturating_sub(count), count) }
                 };
-                Ok(FVal::Text(chars.into_iter().skip(start).take(count).collect()))
+                Ok(FVal::Text(utf16_slice_lossy(&text, start, count)))
             }
             "REPT" => {
                 if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
@@ -3881,14 +3930,15 @@ impl<'a> Evaluator<'a> {
                 };
                 let source = haystack.as_text();
                 let target = needle.as_text();
-                let source_chars: Vec<char> = source.chars().collect();
-                if start > source_chars.len() + 1 { return Ok(FVal::Err("#VALUE!")); }
-                let remainder: String = source_chars.iter().skip(start - 1).collect();
-                let (source_cmp, target_cmp) = if name == "SEARCH" {
-                    (remainder.to_lowercase(), target.to_lowercase())
-                } else { (remainder, target) };
-                Ok(match source_cmp.find(&target_cmp) {
-                    Some(byte_index) => FVal::Num(start as f64 + source_cmp[..byte_index].chars().count() as f64),
+                let source_len = source.encode_utf16().count();
+                if start > source_len + 1 { return Ok(FVal::Err("#VALUE!")); }
+                let found = if name == "SEARCH" {
+                    find_case_insensitive_utf16(&source, &target, start - 1)
+                } else {
+                    find_utf16_subsequence(&source, &target, start - 1)
+                };
+                Ok(match found {
+                    Some(position) => FVal::Num(position as f64 + 1.0),
                     None => FVal::Err("#VALUE!"),
                 })
             }
@@ -3925,13 +3975,13 @@ impl<'a> Evaluator<'a> {
                     else { return Ok(FVal::Err("#VALUE!")); };
                 let (Ok(start), Ok(count)) = (start.as_num(), count.as_num()) else { return Ok(FVal::Err("#VALUE!")); };
                 if start < 1.0 || count < 0.0 { return Ok(FVal::Err("#VALUE!")); }
-                let chars: Vec<char> = source.as_text().chars().collect();
-                let start = (start as usize).saturating_sub(1).min(chars.len());
-                let end = start.saturating_add(count as usize).min(chars.len());
-                let mut output: String = chars[..start].iter().collect();
-                output.push_str(&replacement.as_text());
-                output.extend(chars[end..].iter());
-                Ok(FVal::Text(output))
+                let source_units: Vec<u16> = source.as_text().encode_utf16().collect();
+                let start = (start as usize).saturating_sub(1).min(source_units.len());
+                let end = start.saturating_add(count as usize).min(source_units.len());
+                let mut output = source_units[..start].to_vec();
+                output.extend(replacement.as_text().encode_utf16());
+                output.extend_from_slice(&source_units[end..]);
+                Ok(FVal::Text(String::from_utf16_lossy(&output)))
             }
             "SUMIF" | "COUNTIF" | "AVERAGEIF" | "SUMIFS" | "COUNTIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
                 Ok(self.eval_criteria_function(name, &args))
