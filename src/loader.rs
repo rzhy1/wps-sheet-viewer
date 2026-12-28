@@ -3812,6 +3812,134 @@ fn set_workbook_date1904_xml(xml: &str) -> Result<String, String> {
     Ok(output)
 }
 
+fn set_workbook_iterative_calc_xml(
+    xml: &str,
+    iterate_count: u32,
+    iterate_delta: f64,
+) -> Result<String, String> {
+    let count = if iterate_count == 0 { 100 } else { iterate_count.clamp(1, 32_767) };
+    let delta = if iterate_delta.is_finite() && iterate_delta > 0.0 {
+        iterate_delta
+    } else {
+        0.001
+    };
+    let mut output = xml.to_string();
+    let mut reader = XmlReader::from_str(xml);
+    let mut calc_pr = None;
+    let mut root_end = None;
+    loop {
+        let event_start = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                let event_end = reader.buffer_position() as usize;
+                if element.name().as_ref() == b"calcPr" {
+                    calc_pr = Some((event_start, event_end));
+                    break;
+                }
+                if element.name().as_ref() == b"workbook" {
+                    root_end = Some(event_end);
+                }
+            }
+            Ok(Event::Empty(element)) => {
+                let event_end = reader.buffer_position() as usize;
+                if element.name().as_ref() == b"calcPr" {
+                    calc_pr = Some((event_start, event_end));
+                    break;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("解析 workbook.xml 迭代计算属性失败: {error}")),
+            _ => {}
+        }
+    }
+
+    if let Some((start, end)) = calc_pr {
+        let tag_end = output[start..end].find('>')
+            .map(|offset| start + offset)
+            .ok_or_else(|| "calcPr 标签不完整".to_string())?;
+        let mut tag = output[start..=tag_end].to_string();
+        for (name, value) in [
+            ("iterate", "1".to_string()),
+            ("iterateCount", count.to_string()),
+            ("iterateDelta", delta.to_string()),
+        ] {
+            let needle = format!("{name}=");
+            if let Some(attribute_start) = tag.find(&needle) {
+                let value_start = attribute_start + needle.len();
+                let quote = tag.as_bytes().get(value_start).copied()
+                    .filter(|ch| *ch == b'"' || *ch == b'\\'')
+                    .ok_or_else(|| format!("calcPr {name} 属性格式无效"))? as char;
+                let value_end = tag[value_start + 1..].find(quote)
+                    .map(|offset| value_start + 1 + offset)
+                    .ok_or_else(|| format!("calcPr {name} 属性值未闭合"))?;
+                tag.replace_range(value_start + 1..value_end, &value);
+            } else {
+                let insert_at = if tag.ends_with("/>") { tag.len() - 2 } else { tag.len() - 1 };
+                tag.insert_str(insert_at, &format!(" {name}=\"{value}\""));
+            }
+        }
+        output.replace_range(start..=tag_end, &tag);
+        return Ok(output);
+    }
+
+    let root_end = root_end.ok_or_else(|| "workbook.xml 缺少 workbook 根元素".to_string())?;
+    output.insert_str(
+        root_end,
+        &format!(
+            "<calcPr iterate=\"1\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>"
+        ),
+    );
+    Ok(output)
+}
+
+/// 保留源工作簿的循环引用迭代设置，并恢复到导出的 workbook.xml。
+fn restore_iterative_calc_properties(
+    path: &Path,
+    iterate_enabled: bool,
+    iterate_count: u32,
+    iterate_delta: f64,
+) -> Result<(), String> {
+    if !iterate_enabled {
+        return Ok(());
+    }
+    let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
+    let mut archive = ZipArchive::new(source).map_err(|e| format!("读取临时 XLSX ZIP 失败: {e}"))?;
+    let rewrite_path = path.with_extension("iterate.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path).map_err(|e| format!("创建迭代计算临时文件失败: {e}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut found_workbook = false;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|e| format!("读取 XLSX ZIP 条目失败: {e}"))?;
+        let name = entry.name().map_err(|e| format!("读取 XLSX ZIP 条目名称失败: {e}"))?.to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
+        if !is_dir && name == "xl/workbook.xml" {
+            let xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
+            data = set_workbook_iterative_calc_xml(&xml, iterate_count, iterate_delta)?.into_bytes();
+            found_workbook = true;
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 目录失败: {e}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|e| format!("写入 XLSX 部件失败: {e}"))?;
+            writer.write_all(&data).map_err(|e| format!("写入 XLSX 部件内容失败: {e}"))?;
+        }
+    }
+    drop(archive);
+    if !found_workbook {
+        return Err("恢复循环计算设置失败：缺少 xl/workbook.xml".to_string());
+    }
+    writer.finish().map_err(|e| format!("完成循环计算 ZIP 重写失败: {e}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 /// 保留源工作簿的 1904 日期系统标志；单元格日期序列在写入时同步减去 1462。
 fn restore_date1904_workbook_property(path: &Path, date1904: bool) -> Result<(), String> {
     if !date1904 {
@@ -6691,6 +6819,12 @@ pub fn save_workbook_xlsx_safe(
     // 2. 恢复原始行高精度及筛选条件/排序状态，再重读校验临时文件完整性。
     restore_row_height_precision_xml(&tmp_path, layouts, &written_names)?;
     restore_date1904_workbook_property(&tmp_path, wb.risk_info.date1904)?;
+    restore_iterative_calc_properties(
+        &tmp_path,
+        wb.risk_info.iterate_enabled,
+        wb.risk_info.iterate_count,
+        wb.risk_info.iterate_delta,
+    )?;
     restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
     restore_formula_string_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
