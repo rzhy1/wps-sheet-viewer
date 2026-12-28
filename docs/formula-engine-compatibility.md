@@ -14,7 +14,8 @@
 
 - 词法、语法、未知函数和暂不支持的功能通过 `FormulaError` 诊断。
 - 对无法求值的公式，计算器不覆盖文件中原有的缓存显示值。
-- `recalculate_workbook_with_diagnostics` 和增量重算诊断接口可返回公式坐标及原因。
+- `recalculate_workbook_with_diagnostics` 和 `recalculate_workbook_incremental_with_diagnostics` 可返回公式坐标及原因。
+- 解析器对递归下降入口设置独立的 128 层深度保护；tokenizer 还会提前限制括号、一元运算符和幂运算链深度。
 
 ## 文本与数字转换
 
