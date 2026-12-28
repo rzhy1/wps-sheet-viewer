@@ -541,7 +541,7 @@ impl SheetData {
             self.rows.remove(at);
             shift_index_map_on_delete(&mut self.row_heights_hint, at);
             shift_index_set_on_delete(&mut self.hidden_rows_hint, at);
-        shift_index_set_on_delete(&mut self.filtered_rows_hint, at);
+            shift_index_set_on_delete(&mut self.filtered_rows_hint, at);
         }
         let old_formulas = std::mem::take(&mut self.formulas);
         for ((r, c), f) in old_formulas {
