@@ -1052,6 +1052,34 @@ fn parse_r1c1_axis_component(component: &str, current: usize, limit: usize) -> O
     Some(absolute - 1)
 }
 
+#[derive(Clone, Copy)]
+enum R1C1ReferencePart {
+    Cell(usize, usize),
+    Row(usize),
+    Column(usize),
+}
+
+fn parse_r1c1_reference_part(
+    reference: &str,
+    current_row: usize,
+    current_col: usize,
+) -> Option<R1C1ReferencePart> {
+    let bytes = reference.as_bytes();
+    match bytes.first().copied()?.to_ascii_uppercase() {
+        b'R' if bytes.iter().any(|byte| byte.to_ascii_uppercase() == b'C') => {
+            let (row, col) = parse_r1c1_cell(reference, current_row, current_col)?;
+            Some(R1C1ReferencePart::Cell(row, col))
+        }
+        b'R' => Some(R1C1ReferencePart::Row(parse_r1c1_axis_component(
+            &reference[1..], current_row, 1_048_576,
+        )?)),
+        b'C' => Some(R1C1ReferencePart::Column(parse_r1c1_axis_component(
+            &reference[1..], current_col, 16_384,
+        )?)),
+        _ => None,
+    }
+}
+
 fn parse_r1c1_cell(reference: &str, current_row: usize, current_col: usize) -> Option<(usize, usize)> {
     let bytes = reference.as_bytes();
     if bytes.first().copied()?.to_ascii_uppercase() != b'R' {
@@ -2137,21 +2165,32 @@ impl<'a> Evaluator<'a> {
             .map(|(_, row, col)| (row, col))
             .unwrap_or((0, 0));
         let mut parts = address.split(':');
-        let first = parse_r1c1_cell(parts.next()?.trim(), current_row, current_col)?;
+        let first = parse_r1c1_reference_part(parts.next()?.trim(), current_row, current_col)?;
         let last = match parts.next() {
             Some(end) => {
                 if parts.next().is_some() {
                     return None;
                 }
-                parse_r1c1_cell(end.trim(), current_row, current_col)?
+                parse_r1c1_reference_part(end.trim(), current_row, current_col)?
             }
             None => first,
         };
-        Some((
-            sheet_idx,
-            (first.0.min(last.0), first.1.min(last.1)),
-            (first.0.max(last.0), first.1.max(last.1)),
-        ))
+        let (start, end) = match (first, last) {
+            (R1C1ReferencePart::Cell(row1, col1), R1C1ReferencePart::Cell(row2, col2)) => (
+                (row1.min(row2), col1.min(col2)),
+                (row1.max(row2), col1.max(col2)),
+            ),
+            (R1C1ReferencePart::Row(row1), R1C1ReferencePart::Row(row2)) => (
+                (row1.min(row2), 0),
+                (row1.max(row2), 16_383),
+            ),
+            (R1C1ReferencePart::Column(col1), R1C1ReferencePart::Column(col2)) => (
+                (0, col1.min(col2)),
+                (1_048_575, col1.max(col2)),
+            ),
+            _ => return None,
+        };
+        Some((sheet_idx, start, end))
     }
 
     fn parse_dynamic_reference_function_after_open(
@@ -7605,6 +7644,10 @@ mod indirect_r1c1_tests {
         set_formula(&mut workbook.sheets[current], 8, 5, "=INDIRECT(\"'Other Sheet'!R1C1\",FALSE)");
         set_formula(&mut workbook.sheets[current], 9, 5, "=INDIRECT(\"R[-20]C\",FALSE)");
         set_formula(&mut workbook.sheets[current], 10, 5, "=INDIRECT(\"R1C1:R2C2:R3C3\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 11, 5, "=SUM(INDIRECT(\"R1:R2\",FALSE))");
+        set_formula(&mut workbook.sheets[current], 12, 5, "=SUM(INDIRECT(\"C1:C2\",FALSE))");
+        set_formula(&mut workbook.sheets[current], 13, 5, "=SUM(INDIRECT(\"R[-13]:R[-12]\",FALSE))");
+        set_formula(&mut workbook.sheets[current], 14, 5, "=SUM(INDIRECT(\"C[-5]:C[-4]\",FALSE))");
 
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
@@ -7616,6 +7659,10 @@ mod indirect_r1c1_tests {
         assert_eq!(rows[8][5].text, "70");
         assert_eq!(rows[9][5].text, "#REF!");
         assert_eq!(rows[10][5].text, "#REF!");
+        assert_eq!(rows[11][5].text, "80");
+        assert_eq!(rows[12][5].text, "30");
+        assert_eq!(rows[13][5].text, "80");
+        assert_eq!(rows[14][5].text, "30");
 
         workbook.sheets[current].set_cell_text_preserve_style(0, 0, "99".to_string());
         recalculate_workbook_incremental_with_kind(
