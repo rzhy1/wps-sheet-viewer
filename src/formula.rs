@@ -6105,14 +6105,17 @@ mod extended_formula_function_tests {
         val(&mut w.sheets[s], 0, 2, "50");
         formula(&mut w.sheets[s], 1, 3, "=@A1:A3");
         formula(&mut w.sheets[s], 2, 3, "=@A:A");
-        formula(&mut w.sheets[s], 0, 3, "=@A1:C1");
         formula(&mut w.sheets[s], 4, 3, "=@A1:A3");
+        let mut other = SheetData::default();
+        other.name = "Other".into();
+        w.sheets.push(other);
+        formula(&mut w.sheets[1], 0, 1, "=@S!A1:C1");
         recalculate_workbook(&mut w);
         let rows=&w.sheets[s].rows;
         assert_eq!(rows[1][3].text, "20");
         assert_eq!(rows[2][3].text, "30");
-        assert_eq!(rows[0][3].text, "10");
         assert_eq!(rows[4][3].text, "#VALUE!");
+        assert_eq!(w.sheets[1].rows[0][1].text, "40");
     }
 
     #[test]
