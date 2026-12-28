@@ -2290,6 +2290,88 @@ impl<'a> Evaluator<'a> {
         Ok(nums)
     }
 
+    fn collect_numbers_for_subtotal(
+        &mut self,
+        args: &[EvalArg],
+        exclude_hidden_rows: bool,
+    ) -> Result<Vec<f64>, &'static str> {
+        let mut nums = Vec::new();
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => match value {
+                    FVal::Num(number) => nums.push(*number),
+                    FVal::Bool(boolean) => nums.push(if *boolean { 1.0 } else { 0.0 }),
+                    FVal::Text(text) => if let Some(number) = parse_excel_number(text) { nums.push(number); },
+                    FVal::Empty => {},
+                    FVal::Err(error) => return Err(error),
+                },
+                EvalArg::Array { values, .. } => {
+                    for value in values {
+                        match value {
+                            FVal::Num(number) => nums.push(*number),
+                            FVal::Bool(boolean) => nums.push(if *boolean { 1.0 } else { 0.0 }),
+                            FVal::Text(text) => if let Some(number) = parse_excel_number(text) { nums.push(number); },
+                            FVal::Empty => {},
+                            FVal::Err(error) => return Err(error),
+                        }
+                    }
+                }
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
+                    let hidden_rows = if exclude_hidden_rows {
+                        sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
+                    } else {
+                        HashSet::new()
+                    };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
+                    for (row, col) in coords {
+                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        match self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
+                            FVal::Num(number) => nums.push(number),
+                            FVal::Err(error) => return Err(error),
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+        Ok(nums)
+    }
+
+    fn collect_all_values_for_subtotal(
+        &mut self,
+        args: &[EvalArg],
+        exclude_hidden_rows: bool,
+    ) -> Vec<FVal> {
+        let mut values = Vec::new();
+        for arg in args {
+            match arg {
+                EvalArg::Val(value) => values.push(value.clone()),
+                EvalArg::Array { values: array, .. } => values.extend(array.iter().cloned()),
+                EvalArg::Range { sheet_idx, start, end } => {
+                    let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else {
+                        values.push(FVal::Err("#REF!"));
+                        continue;
+                    };
+                    let hidden_rows = if exclude_hidden_rows {
+                        sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
+                    } else {
+                        HashSet::new()
+                    };
+                    let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
+                    for (row, col) in coords {
+                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        let value = self.eval_cell(*sheet_idx, row, col)
+                            .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
+                        if !matches!(value, FVal::Empty) { values.push(value); }
+                    }
+                }
+            }
+        }
+        values
+    }
+
     fn collect_all_values(&mut self, args: &[EvalArg]) -> Vec<FVal> {
         // Borrow the argument slice directly. Cloning args.to_vec() duplicated
         // every array payload before the owned collector moved it into results.
@@ -3368,24 +3450,25 @@ impl<'a> Evaluator<'a> {
                 let Some(codearg)=scalar_arg(&args,0) else{return Ok(FVal::Err("#VALUE!"));};
                 let Ok(raw_code)=codearg.as_num() else{return Ok(FVal::Err("#VALUE!"));};
                 if !raw_code.is_finite() || raw_code.fract()!=0.0 {return Ok(FVal::Err("#VALUE!"));}
-                let code=raw_code as u16;
-                let code=if (101..=111).contains(&code) {code-100} else {code};
+                let raw_code = raw_code as u16;
+                let exclude_hidden_rows = (101..=111).contains(&raw_code);
+                let code = if exclude_hidden_rows { raw_code - 100 } else { raw_code };
                 let data=&args[1..];
                 match code {
-                    1 => { let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))}; if v.is_empty(){Ok(FVal::Err("#DIV/0!"))}else{Ok(number_result(v.iter().sum::<f64>()/v.len() as f64))} }
-                    2 => match self.collect_numbers(data){Ok(v)=>Ok(FVal::Num(v.len() as f64)),Err(e)=>Ok(FVal::Err(e))},
-                    3 => Ok(FVal::Num(self.collect_all_values(data).len() as f64)),
-                    4|5 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(FVal::Num(if code==4 {v.into_iter().reduce(f64::max).unwrap_or(0.0)}else{v.into_iter().reduce(f64::min).unwrap_or(0.0)}))},
-                    6 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().product()))},
+                    1 => { let v=match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))}; if v.is_empty(){Ok(FVal::Err("#DIV/0!"))}else{Ok(number_result(v.iter().sum::<f64>()/v.len() as f64))} }
+                    2 => match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>Ok(FVal::Num(v.len() as f64)),Err(e)=>Ok(FVal::Err(e))},
+                    3 => Ok(FVal::Num(self.collect_all_values_for_subtotal(data, exclude_hidden_rows).len() as f64)),
+                    4|5 => {let v=match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(FVal::Num(if code==4 {v.into_iter().reduce(f64::max).unwrap_or(0.0)}else{v.into_iter().reduce(f64::min).unwrap_or(0.0)}))},
+                    6 => {let v=match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().product()))},
                     7|8|10|11 => {
-                        let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
+                        let v=match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};
                         let sample=code==7||code==10;
                         if v.is_empty() || (sample && v.len()<2) {return Ok(FVal::Err("#DIV/0!"));}
                         let mean=v.iter().sum::<f64>()/v.len() as f64;
                         let variance=v.iter().map(|x|(x-mean).powi(2)).sum::<f64>()/(if sample {(v.len()-1) as f64} else {v.len() as f64});
                         Ok(number_result(if code==7||code==8 {variance.sqrt()} else {variance}))
                     }
-                    9 => {let v=match self.collect_numbers(data){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().sum()))},
+                    9 => {let v=match self.collect_numbers_for_subtotal(data, exclude_hidden_rows){Ok(v)=>v,Err(e)=>return Ok(FVal::Err(e))};Ok(number_result(v.into_iter().sum()))},
                     _=>Ok(FVal::Err("#VALUE!"))
                 }
             }
@@ -5971,6 +6054,26 @@ mod extended_formula_function_tests {
         assert!((row[4].text.parse::<f64>().unwrap()-1.002739726).abs()<1e-8);
         assert_eq!(row[5].text,"1");
     }
+    #[test]
+    fn subtotal_101_series_excludes_manually_hidden_rows() {
+        let mut w=WorkbookData::default();
+        let s=make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        w.sheets[s].hidden_rows_hint.push(1);
+        formula(&mut w.sheets[s], 3, 0, "=SUBTOTAL(9,A1:A3)");
+        formula(&mut w.sheets[s], 4, 0, "=SUBTOTAL(109,A1:A3)");
+        formula(&mut w.sheets[s], 5, 0, "=SUBTOTAL(3,A1:A3)");
+        formula(&mut w.sheets[s], 6, 0, "=SUBTOTAL(103,A1:A3)");
+        recalculate_workbook(&mut w);
+        let rows=&w.sheets[s].rows;
+        assert_eq!(rows[3][0].text, "60");
+        assert_eq!(rows[4][0].text, "40");
+        assert_eq!(rows[5][0].text, "3");
+        assert_eq!(rows[6][0].text, "2");
+    }
+
     #[test]
     fn xlookup_xmatch_and_lookup_handle_exact_and_approximate_matches(){
         let mut w=WorkbookData::default();let s=make_sheet(&mut w);
