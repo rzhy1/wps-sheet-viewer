@@ -3933,7 +3933,7 @@ impl<'a> Evaluator<'a> {
                 let source_len = source.encode_utf16().count();
                 if start > source_len + 1 { return Ok(FVal::Err("#VALUE!")); }
                 let found = if name == "SEARCH" {
-                    find_case_insensitive_utf16(&source, &target, start - 1)
+                    wildcard_find_utf16(&target, &source, start - 1)
                 } else {
                     find_utf16_subsequence(&source, &target, start - 1)
                 };
@@ -4620,6 +4620,86 @@ fn criteria_matches(value: &FVal, criteria: &FVal) -> bool {
         "<=" => actual <= wanted,
         _ => false,
     }
+}
+
+fn wildcard_find_utf16(pattern: &str, text: &str, start: usize) -> Option<usize> {
+    let pattern = pattern.to_lowercase();
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.peek().copied() {
+                Some(next @ ('*' | '?' | '~')) => {
+                    chars.next();
+                    tokens.push((next, false));
+                }
+                _ => tokens.push(('~', false)),
+            }
+        } else {
+            tokens.push((ch, ch == '*' || ch == '?'));
+        }
+    }
+
+    let mut text_units = Vec::new();
+    let mut source_offset = 0usize;
+    for ch in text.chars() {
+        for lowered in ch.to_lowercase() {
+            text_units.push((lowered, source_offset));
+        }
+        source_offset += ch.len_utf16();
+    }
+
+    let mut states = vec![None; tokens.len() + 1];
+    let mut best = None;
+    for (ch, offset) in text_units {
+        if offset >= start {
+            states[0] = Some(states[0].map_or(offset, |old: usize| old.min(offset)));
+        }
+        for index in 0..tokens.len() {
+            if tokens[index].0 == '*' && tokens[index].1 {
+                if let Some(candidate) = states[index] {
+                    states[index + 1] = Some(
+                        states[index + 1].map_or(candidate, |old: usize| old.min(candidate)),
+                    );
+                }
+            }
+        }
+        if let Some(candidate) = states[tokens.len()] {
+            best = Some(best.map_or(candidate, |old: usize| old.min(candidate)));
+        }
+
+        let mut next_states = vec![None; tokens.len() + 1];
+        for (index, (token, is_wildcard)) in tokens.iter().copied().enumerate() {
+            let Some(candidate) = states[index] else { continue; };
+            if is_wildcard && token == '*' {
+                next_states[index] = Some(
+                    next_states[index].map_or(candidate, |old: usize| old.min(candidate)),
+                );
+            } else if (is_wildcard && token == '?') || token == ch {
+                next_states[index + 1] = Some(
+                    next_states[index + 1].map_or(candidate, |old: usize| old.min(candidate)),
+                );
+            }
+        }
+        states = next_states;
+    }
+
+    if start <= source_offset {
+        states[0] = Some(states[0].map_or(start, |old: usize| old.min(start)));
+    }
+    for index in 0..tokens.len() {
+        if tokens[index].0 == '*' && tokens[index].1 {
+            if let Some(candidate) = states[index] {
+                states[index + 1] = Some(
+                    states[index + 1].map_or(candidate, |old: usize| old.min(candidate)),
+                );
+            }
+        }
+    }
+    if let Some(candidate) = states[tokens.len()] {
+        best = Some(best.map_or(candidate, |old: usize| old.min(candidate)));
+    }
+    best
 }
 
 fn wildcard_match(pattern: &str, text: &str) -> bool {
