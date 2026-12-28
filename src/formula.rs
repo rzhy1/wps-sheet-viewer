@@ -4747,7 +4747,28 @@ fn apply_formula_results(
 }
 
 /// 完整重建依赖图并重新计算整个工作簿。
+/// 自动筛选工作簿最多执行三轮：先按当前值刷新筛选行，再计算公式；
+/// 如果筛选列本身包含公式，则在公式缓存更新后再次刷新并重算。
 pub fn recalculate_workbook_with_graph(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+) {
+    for _ in 0..3 {
+        for sheet in &mut workbook.sheets {
+            crate::loader::refresh_autofilter_visibility(sheet);
+        }
+        recalculate_workbook_with_graph_once(workbook, graph);
+        let mut visibility_changed = false;
+        for sheet in &mut workbook.sheets {
+            visibility_changed |= crate::loader::refresh_autofilter_visibility(sheet);
+        }
+        if !visibility_changed {
+            break;
+        }
+    }
+}
+
+fn recalculate_workbook_with_graph_once(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
 ) {
@@ -4832,6 +4853,14 @@ pub fn recalculate_workbook_incremental_with_kind(
     changed_col: usize,
     changed_kind: ChangeKind,
 ) {
+    // 筛选列的变化可能影响其他列上的 SUBTOTAL，即使筛选列不在公式引用范围内。
+    // 对含有可解析 AutoFilter 的工作簿回退完整重算，保证筛选可见性先更新。
+    if workbook.sheets.iter().any(|sheet| {
+        sheet.auto_filter_range.is_some() && sheet.auto_filter_xml.is_some()
+    }) {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
     if changed_kind != ChangeKind::Value {
         recalculate_workbook_with_graph(workbook, graph);
         return;
