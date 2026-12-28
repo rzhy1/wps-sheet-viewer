@@ -3826,7 +3826,6 @@ fn set_workbook_iterative_calc_xml(
     let mut output = xml.to_string();
     let mut reader = XmlReader::from_str(xml);
     let mut calc_pr = None;
-    let mut root_end = None;
     loop {
         let event_start = reader.buffer_position() as usize;
         match reader.read_event() {
@@ -3835,9 +3834,6 @@ fn set_workbook_iterative_calc_xml(
                 if element.name().as_ref() == b"calcPr" {
                     calc_pr = Some((event_start, event_end));
                     break;
-                }
-                if element.name().as_ref() == b"workbook" {
-                    root_end = Some(event_end);
                 }
             }
             Ok(Event::Empty(element)) => {
@@ -3882,9 +3878,11 @@ fn set_workbook_iterative_calc_xml(
         return Ok(output);
     }
 
-    let root_end = root_end.ok_or_else(|| "workbook.xml 缺少 workbook 根元素".to_string())?;
+    let insert_at = xml.find("<extLst")
+        .or_else(|| xml.rfind("</workbook>"))
+        .ok_or_else(|| "workbook.xml 缺少 calcPr 插入位置".to_string())?;
     output.insert_str(
-        root_end,
+        insert_at,
         &format!(
             "<calcPr iterate=\"1\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>"
         ),
@@ -9607,6 +9605,7 @@ mod iterative_calculation_xml_tests {
         assert!(output.contains(r#"iterate="1""#));
         assert!(output.contains(r#"iterateCount="100""#));
         assert!(output.contains(r#"iterateDelta="0.001""#));
+        assert!(output.find("</sheets>").unwrap() < output.find("<calcPr").unwrap());
         assert!(output.find("<calcPr").unwrap() < output.find("</workbook>").unwrap());
     }
 }
