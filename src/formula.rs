@@ -187,6 +187,7 @@ enum Tok {
     Comma,
     Semicolon,
     Colon,
+    At,
     RefError,
 }
 
@@ -216,6 +217,11 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                 tokens.push(Tok::RefError);
                 i += 5;
             }
+            '#' => {
+                return Err(FormulaError::Unsupported {
+                    feature: "动态数组溢出引用运算符 # 尚未实现".to_string(),
+                });
+            }
             '+' => {
                 tokens.push(Tok::Plus);
                 i += 1;
@@ -238,6 +244,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
             }
             '&' => {
                 tokens.push(Tok::Amp);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(Tok::At);
                 i += 1;
             }
             '(' => {
@@ -1242,8 +1252,45 @@ impl<'a> Evaluator<'a> {
                     Err(e) => FVal::Err(e),
                 })
             }
+            Some(Tok::At) => self.parse_implicit_intersection(t, p),
             _ => self.parse_primary(t, p),
         }
+    }
+
+    /// Evaluate Excel's explicit implicit-intersection operator for a direct reference.
+    /// A vertical range intersects the formula row; a horizontal range intersects its column;
+    /// a rectangular range intersects at the formula cell. Non-intersecting references return #VALUE!.
+    fn parse_implicit_intersection(&mut self, tokens: &[Tok], pos: &mut usize) -> Result<FVal, FormulaError> {
+        *pos += 1; // consume @
+        let reference_pos = *pos;
+        if let Some((sheet_idx, start, end, consumed)) =
+            self.parse_reference_range_tokens(tokens, reference_pos, self.current_sheet_idx)
+        {
+            *pos += consumed;
+            let Some((_, formula_row, formula_col)) = self.current_formula else {
+                return Ok(FVal::Err("#VALUE!"));
+            };
+            let row_in_range = (start.0..=end.0).contains(&formula_row);
+            let col_in_range = (start.1..=end.1).contains(&formula_col);
+            let target = if start == end {
+                Some(start)
+            } else if row_in_range && col_in_range {
+                Some((formula_row, formula_col))
+            } else if start.1 == end.1 && row_in_range {
+                Some((formula_row, start.1))
+            } else if start.0 == end.0 && col_in_range {
+                Some((start.0, formula_col))
+            } else {
+                None
+            };
+            self.register_dynamic_range_dependency(sheet_idx, start, end);
+            return Ok(match target {
+                Some((row, col)) => self.eval_cell(sheet_idx, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col)),
+                None => FVal::Err("#VALUE!"),
+            });
+        }
+        self.parse_unary(tokens, pos)
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
@@ -5448,7 +5495,6 @@ mod static_dependency_tests {
         recalculate_workbook, FormulaDependencyGraph,
     };
     use crate::model::{CellKind, SheetData, WorkbookData};
-
     fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
         let mut sheet = SheetData::default();
         sheet.name = name.to_string();
@@ -6055,6 +6101,32 @@ mod extended_formula_function_tests {
         assert_eq!(row[5].text,"1");
     }
     #[test]
+    fn explicit_implicit_intersection_uses_formula_row_and_column() {
+        let mut w=WorkbookData::default();
+        let s=make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        val(&mut w.sheets[s], 0, 1, "40");
+        val(&mut w.sheets[s], 0, 2, "50");
+        formula(&mut w.sheets[s], 1, 3, "=@A1:A3");
+        formula(&mut w.sheets[s], 2, 3, "=@A:A");
+        formula(&mut w.sheets[s], 4, 3, "=@A1:A3");
+        formula(&mut w.sheets[s], 5, 3, "=@A1");
+        let mut other = SheetData::default();
+        other.name = "Other".into();
+        w.sheets.push(other);
+        formula(&mut w.sheets[1], 0, 1, "=@S!A1:C1");
+        recalculate_workbook(&mut w);
+        let rows=&w.sheets[s].rows;
+        assert_eq!(rows[1][3].text, "20");
+        assert_eq!(rows[2][3].text, "30");
+        assert_eq!(rows[4][3].text, "#VALUE!");
+        assert_eq!(rows[5][3].text, "10");
+        assert_eq!(w.sheets[1].rows[0][1].text, "40");
+    }
+
+    #[test]
     fn subtotal_101_series_excludes_manually_hidden_rows() {
         let mut w=WorkbookData::default();
         let s=make_sheet(&mut w);
@@ -6118,11 +6190,9 @@ mod formula_diagnostic_tests {
     }
 
     #[test]
-    fn lexer_reports_the_exact_position_of_an_unsupported_character() {
-        assert_eq!(
-            diagnose("=SUM(1,@2)"),
-            FormulaError::Lex { pos: 6, ch: '@' }
-        );
+    fn explicit_implicit_intersection_operator_is_tokenized() {
+        let tokens = super::tokenize("SUM(1,@2)").expect("@ is a supported operator");
+        assert!(tokens.contains(&super::Tok::At));
     }
 
     #[test]
@@ -7283,6 +7353,12 @@ mod formula_operator_recursion_guard_tests {
     use super::{tokenize, FormulaError};
 
     #[test]
+    fn spill_reference_operator_reports_explicit_unsupported_diagnostic() {
+        let error = tokenize("A1#").expect_err("spill reference is not implemented yet");
+        assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("溢出引用运算符")));
+    }
+
+    #[test]
     fn unary_operator_chain_is_bounded_without_parentheses() {
         let formula = format!("{}1", "-".repeat(129));
         let error = tokenize(&formula).expect_err("129 unary operators must be rejected safely");
@@ -7294,5 +7370,66 @@ mod formula_operator_recursion_guard_tests {
         let formula = format!("1{}", "^1".repeat(129));
         let error = tokenize(&formula).expect_err("129 power operators must be rejected safely");
         assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("幂运算")));
+    }
+}
+
+#[cfg(test)]
+mod formula_engine_benchmark_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, tokenize,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// 手动性能基准：cargo test --release formula_engine_microbench -- --ignored --nocapture
+    /// 该测试不参与 CI，避免不同 runner 的性能差异造成不稳定断言。
+    #[test]
+    #[ignore = "manual performance benchmark; run explicitly in release mode"]
+    fn formula_engine_microbench() {
+        const ROWS: usize = 5_000;
+        const TOKENIZE_ITERS: usize = 20_000;
+        const FULL_RECALC_ITERS: usize = 10;
+        const INCREMENTAL_ITERS: usize = 100;
+
+        let formula_text = "SUM(A1:A5000)+AVERAGE(A1:A5000)";
+        let start = Instant::now();
+        for _ in 0..TOKENIZE_ITERS {
+            black_box(tokenize(black_box(formula_text)).expect("benchmark formula tokenizes"));
+        }
+        let tokenize_elapsed = start.elapsed();
+
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Bench".into();
+        for row in 0..ROWS {
+            sheet.set_cell_text_preserve_style(row, 0, ((row + 1) as i64).to_string());
+        }
+        sheet.set_cell_text_preserve_style(ROWS, 0, format!("={formula_text}"));
+        sheet.formulas.insert((ROWS, 0), format!("={formula_text}"));
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        let start = Instant::now();
+        for _ in 0..FULL_RECALC_ITERS {
+            recalculate_workbook_with_graph(&mut workbook, &mut graph);
+            black_box(&workbook.sheets[0].rows[ROWS][0].text);
+        }
+        let full_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for iteration in 0..INCREMENTAL_ITERS {
+            workbook.sheets[0].set_cell_text_preserve_style(0, 0, (iteration + 1).to_string());
+            recalculate_workbook_incremental_with_kind(
+                &mut workbook, &mut graph, 0, 0, 0, ChangeKind::Value,
+            );
+            black_box(&workbook.sheets[0].rows[ROWS][0].text);
+        }
+        let incremental_elapsed = start.elapsed();
+
+        println!("tokenize: {TOKENIZE_ITERS} iterations in {tokenize_elapsed:?}");
+        println!("full recalc: {FULL_RECALC_ITERS} iterations over {ROWS} values in {full_elapsed:?}");
+        println!("incremental recalc: {INCREMENTAL_ITERS} iterations over {ROWS} values in {incremental_elapsed:?}");
     }
 }
