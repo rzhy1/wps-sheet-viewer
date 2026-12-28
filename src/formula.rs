@@ -6557,6 +6557,29 @@ mod extended_formula_function_tests {
     }
 
     #[test]
+    fn search_supports_excel_wildcards_and_tilde_escapes() {
+        let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
+        for (col, formula) in [
+            (0, "=SEARCH(\"a?c\",\"a😀c\")"),
+            (1, "=SEARCH(\"~*\",\"a*b\")"),
+            (2, "=SEARCH(\"b*\",\"abBc\")"),
+            (3, "=SEARCH(\"*c\",\"abc\")"),
+            (4, "=SEARCH(\"~?\",\"a?b\")"),
+            (5, "=SEARCH(\"x~\",\"ax~\")"),
+        ] {
+            set_formula(&mut wb.sheets[s],0,col,formula);
+        }
+        recalculate_workbook(&mut wb);
+        let row=&wb.sheets[s].rows[0];
+        assert_eq!(row[0].text,"1");
+        assert_eq!(row[1].text,"2");
+        assert_eq!(row[2].text,"2");
+        assert_eq!(row[3].text,"1");
+        assert_eq!(row[4].text,"2");
+        assert_eq!(row[5].text,"2");
+    }
+
+    #[test]
     fn xlookup_xmatch_binary_modes_support_ascending_and_descending_ranges() {
         let mut w = WorkbookData::default();
         let s = make_sheet(&mut w);
