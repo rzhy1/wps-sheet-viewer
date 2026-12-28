@@ -6190,11 +6190,9 @@ mod formula_diagnostic_tests {
     }
 
     #[test]
-    fn lexer_reports_the_exact_position_of_an_unsupported_character() {
-        assert_eq!(
-            diagnose("=SUM(1,@2)"),
-            FormulaError::Lex { pos: 6, ch: '@' }
-        );
+    fn explicit_implicit_intersection_operator_is_tokenized() {
+        let tokens = super::tokenize("SUM(1,@2)").expect("@ is a supported operator");
+        assert!(tokens.contains(&super::Tok::At));
     }
 
     #[test]
