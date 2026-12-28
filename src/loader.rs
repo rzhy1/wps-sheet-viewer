@@ -6763,7 +6763,7 @@ mod tests {
         let mut archive = ZipArchive::new(file).unwrap();
         let workbook_xml = read_zip_string(&mut archive, "xl/workbook.xml").unwrap();
         assert!(
-            workbook_xml.contains("date1904=\\"1\\""),
+            workbook_xml.contains(r#"date1904="1""#),
             "1904 date system flag was not preserved: {workbook_xml}"
         );
         drop(archive);
