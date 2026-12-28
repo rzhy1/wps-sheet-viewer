@@ -3275,8 +3275,8 @@ impl<'a> Evaluator<'a> {
                         }
                         return Ok(not_found.map_or(FVal::Err("#N/A"), |v| v.clone()));
                     }
-                    // Mixed/error values do not define a total order; retain the
-                    // previous linear behavior rather than guessing a binary result.
+                    // Values without a defined comparison (for example NaN) cannot
+                    // be used by binary search; retain the previous linear behavior.
                 }
                 let mut offsets:Vec<usize>=(0..length).collect();if search==-1||search==-2{offsets.reverse();}
                 let mut best:Option<(usize,FVal)>=None;
