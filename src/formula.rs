@@ -4586,6 +4586,36 @@ pub fn recalculate_workbook_incremental_with_kind(
     apply_formula_results(workbook, &coords, &graph.cache);
 }
 
+/// 增量重算并返回当前缓存中所有未计算公式的诊断。
+/// 与完整重算诊断 API 使用相同的 FormulaDiagnostic 结构，便于 UI 统一展示。
+pub fn recalculate_workbook_incremental_with_diagnostics(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+    changed_sheet: usize,
+    changed_row: usize,
+    changed_col: usize,
+    changed_kind: ChangeKind,
+) -> Vec<FormulaDiagnostic> {
+    recalculate_workbook_incremental_with_kind(
+        workbook,
+        graph,
+        changed_sheet,
+        changed_row,
+        changed_col,
+        changed_kind,
+    );
+    let mut diagnostics = graph.cache.iter().filter_map(|(key, result)| {
+        result.as_ref().err().map(|error| FormulaDiagnostic {
+            sheet_idx: key.0,
+            row: key.1,
+            col: key.2,
+            error: error.clone(),
+        })
+    }).collect::<Vec<_>>();
+    diagnostics.sort_by_key(|diagnostic| (diagnostic.sheet_idx, diagnostic.row, diagnostic.col));
+    diagnostics
+}
+
 /// 兼容旧调用方：默认认为只修改了单元格值。
 pub fn recalculate_workbook_incremental(
     workbook: &mut WorkbookData,
@@ -5991,6 +6021,40 @@ mod formula_diagnostic_tests {
     }
 }
 
+
+#[cfg(test)]
+mod incremental_diagnostic_api_tests {
+    use super::{
+        recalculate_workbook_incremental_with_diagnostics, recalculate_workbook_with_graph,
+        ChangeKind, FormulaDependencyGraph, FormulaError,
+    };
+    use crate::model::{SheetData, WorkbookData};
+
+    #[test]
+    fn incremental_diagnostics_report_unsupported_formula_with_cell_location() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "=UNKNOWN_FUNCTION(1)".to_string());
+        sheet.formulas.insert((0, 0), "=UNKNOWN_FUNCTION(1)".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "1".to_string());
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        workbook.sheets[0].set_cell_text_preserve_style(0, 1, "2".to_string());
+
+        let diagnostics = recalculate_workbook_incremental_with_diagnostics(
+            &mut workbook, &mut graph, 0, 0, 1, ChangeKind::Value,
+        );
+        assert!(diagnostics.iter().any(|diagnostic| {
+            diagnostic.sheet_idx == 0
+                && diagnostic.row == 0
+                && diagnostic.col == 0
+                && matches!(&diagnostic.error, FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION")
+        }));
+    }
+}
 
 #[cfg(test)]
 mod clean_float_precision_tests {
