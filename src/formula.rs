@@ -1033,6 +1033,39 @@ struct Evaluator<'a> {
     parse_depth: usize,
 }
 
+fn parse_r1c1_axis_component(component: &str, current: usize, limit: usize) -> Option<usize> {
+    if component.is_empty() {
+        return Some(current);
+    }
+    if component.starts_with('[') && component.ends_with(']') {
+        let offset = component[1..component.len() - 1].parse::<i64>().ok()?;
+        let position = current as i128 + offset as i128;
+        if position < 0 || position >= limit as i128 {
+            return None;
+        }
+        return Some(position as usize);
+    }
+    let absolute = component.parse::<usize>().ok()?;
+    if absolute == 0 || absolute > limit {
+        return None;
+    }
+    Some(absolute - 1)
+}
+
+fn parse_r1c1_cell(reference: &str, current_row: usize, current_col: usize) -> Option<(usize, usize)> {
+    let bytes = reference.as_bytes();
+    if bytes.first().copied()?.to_ascii_uppercase() != b'R' {
+        return None;
+    }
+    let column_marker = bytes.iter().position(|byte| byte.to_ascii_uppercase() == b'C')?;
+    if column_marker == 0 || bytes[column_marker + 1..].iter().any(|byte| byte.to_ascii_uppercase() == b'C') {
+        return None;
+    }
+    let row = parse_r1c1_axis_component(&reference[1..column_marker], current_row, 1_048_576)?;
+    let col = parse_r1c1_axis_component(&reference[column_marker + 1..], current_col, 16_384)?;
+    Some((row, col))
+}
+
 impl<'a> Evaluator<'a> {
     fn with_parse_depth<T>(
         &mut self,
@@ -2056,6 +2089,67 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn parse_r1c1_reference_text(
+        &self,
+        reference_text: &str,
+    ) -> Option<(usize, (usize, usize), (usize, usize))> {
+        let reference_text = reference_text.trim();
+        let mut quoted = false;
+        let mut bang = None;
+        let bytes = reference_text.as_bytes();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\'' => {
+                    if quoted && bytes.get(index + 1) == Some(&b'\'') {
+                        index += 2;
+                        continue;
+                    }
+                    quoted = !quoted;
+                }
+                b'!' if !quoted => bang = Some(index),
+                _ => {}
+            }
+            index += 1;
+        }
+        if quoted {
+            return None;
+        }
+        let (sheet_idx, address) = if let Some(bang) = bang {
+            let raw_sheet = reference_text[..bang].trim();
+            if raw_sheet.starts_with('[') {
+                return None;
+            }
+            let sheet_name = if raw_sheet.starts_with('\'') && raw_sheet.ends_with('\'') && raw_sheet.len() >= 2 {
+                raw_sheet[1..raw_sheet.len() - 1].replace("''", "'")
+            } else {
+                raw_sheet.to_string()
+            };
+            let sheet_idx = self.workbook.sheets.iter().position(|sheet| {
+                sheet.name.eq_ignore_ascii_case(&sheet_name)
+            })?;
+            (sheet_idx, reference_text[bang + 1..].trim())
+        } else {
+            (self.current_sheet_idx, reference_text)
+        };
+
+        let (current_row, current_col) = self.current_formula
+            .map(|(_, row, col)| (row, col))
+            .unwrap_or((0, 0));
+        let mut parts = address.split(':');
+        let first = parse_r1c1_cell(parts.next()?.trim(), current_row, current_col)?;
+        let last = match parts.next() {
+            Some(end) if !end.contains(':') => parse_r1c1_cell(end.trim(), current_row, current_col)?,
+            Some(_) => return None,
+            None => first,
+        };
+        Some((
+            sheet_idx,
+            (first.0.min(last.0), first.1.min(last.1)),
+            (first.0.max(last.0), first.1.max(last.1)),
+        ))
+    }
+
     fn parse_dynamic_reference_function_after_open(
         &mut self,
         name: &str,
@@ -2065,14 +2159,21 @@ impl<'a> Evaluator<'a> {
         if name == "INDIRECT" {
             let reference = self.parse_cmp(tokens, pos)?;
             let reference_text = reference.as_text();
+            let mut a1_mode = true;
             if tokens.get(*pos) == Some(&Tok::Comma) {
                 *pos += 1;
                 let mode = self.parse_cmp(tokens, pos)?;
-                if !mode.as_bool().unwrap_or(false) {
-                    return Err(FormulaError::Unsupported {
-                        feature: "INDIRECT 的 R1C1 引用模式".to_string(),
-                    });
-                }
+                let Ok(mode) = mode.as_bool() else {
+                    return Ok(EvalArg::Val(FVal::Err("#VALUE!")));
+                };
+                a1_mode = mode;
+            }
+            if !a1_mode {
+                let Some((sheet_idx, start, end)) = self.parse_r1c1_reference_text(&reference_text) else {
+                    return Ok(EvalArg::Val(FVal::Err("#REF!")));
+                };
+                self.register_dynamic_range_dependency(sheet_idx, start, end);
+                return Ok(EvalArg::Range { sheet_idx, start, end });
             }
             let parsed_tokens = match tokenize(&reference_text) {
                 Ok(parsed) => parsed,
@@ -6661,14 +6762,6 @@ mod formula_diagnostic_tests {
                 expected: "值、引用或函数调用".to_string(),
             }
         );
-    }
-
-    #[test]
-    fn indirect_r1c1_mode_is_reported_as_unsupported() {
-        assert!(matches!(
-            diagnose("=INDIRECT(\"R1C1\",FALSE)"),
-            FormulaError::Unsupported { feature } if feature.contains("R1C1")
-        ));
     }
 
     #[test]
