@@ -1138,9 +1138,9 @@ impl<'a> Evaluator<'a> {
                     return Ok(match seed {
                         FVal::Err("#CYCLE!") => FVal::Num(0.0),
                         FVal::Text(ref text)
-                            if text.trim_start().starts_with('=')
-                                && self.workbook.sheets.get(sheet_idx)
-                                    .is_some_and(|sheet| sheet.formulas.contains_key(&(r, c))) =>
+                            if self.workbook.sheets.get(sheet_idx)
+                                .and_then(|sheet| sheet.formulas.get(&(r, c)))
+                                .is_some_and(|formula| formula.trim() == text.trim()) =>
                         {
                             FVal::Num(0.0)
                         }
@@ -5251,6 +5251,11 @@ pub fn recalculate_workbook_incremental_with_kind(
     changed_col: usize,
     changed_kind: ChangeKind,
 ) {
+    // 循环公式必须按完整迭代轮次求值，不能使用单次增量缓存传播。
+    if workbook.risk_info.iterate_enabled {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
     // 筛选列的变化可能影响其他列上的 SUBTOTAL，即使筛选列不在公式引用范围内。
     // 对含有可解析 AutoFilter 的工作簿回退完整重算，保证筛选可见性先更新。
     if workbook.sheets.iter().any(|sheet| {
@@ -5325,6 +5330,8 @@ pub fn recalculate_workbook_incremental_with_kind(
             range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+        iterative_enabled: false,
+        iterative_cycle_detected: false,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
@@ -6678,6 +6685,8 @@ mod formula_change_kind_tests {
             range_index: &mut range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+        iterative_enabled: false,
+        iterative_cycle_detected: false,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
         assert!(
