@@ -21,7 +21,7 @@
 ## 已实现的引用与数组能力
 
 - 支持 A1 单元格引用、矩形区域引用、整列引用（如 `A:A`）和整行引用（如 `1:1`），并支持带工作表限定符的引用。
-- 支持数组常量（如 `{1,2;3,4}`）作为已支持函数的参数；目前不支持顶层数组结果、完整逐元素数组运算或动态数组溢出。
+- 支持数组常量（如 `{1,2;3,4}`）作为已支持函数的参数；目前不支持顶层数组结果、完整逐元素数组运算或动态数组溢出。显式 `@` 已支持直接单元格/区域引用的隐式交叉，但函数返回数组、命名公式等上下文尚未覆盖。
 - 支持简单定义名称解析，包括常量及直接单元格/区域引用；不应将其视为完整名称公式求值器。
 - 支持 `ADDRESS`、`OFFSET`、A1 模式的 `INDIRECT`，并在运行时登记动态区域依赖；支持直接动态引用的 `ISREF`、`ISFORMULA`、`ROW`、`COLUMN`、`ROWS` 和 `COLUMNS`。
 - 支持有限范围的 3D 引用，例如 `SUM(Sheet1:Sheet3!A1)`、`SUM('First Sheet:Last Sheet'!A1:B2)`。工作表区间按工作簿顺序包含首尾工作表；聚合函数按跨表区域计算，标量上下文采用首张工作表的左上角单元格。
@@ -29,29 +29,29 @@
 
 ## 函数兼容范围
 
-已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。SUBTOTAL 当前不根据行隐藏状态过滤数据。
+已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。`SUBTOTAL` 支持 1–11 与 101–111 编号；101–111 会排除模型中标记为手动隐藏的行。自动筛选的实际筛选条件尚未转换为统一的行可见性状态，因此筛选隐藏行的完整语义仍未实现。
 
 惰性分支包括 IF、IFERROR、IFNA、IFS、SWITCH 和 CHOOSE；逻辑函数包括 AND、OR、NOT、XOR、TRUE() 和 FALSE()。
 
 信息/文本/日期函数包括 TYPE、ERROR.TYPE、N、T、ISNONTEXT、ISEVEN、ISODD、TEXT（常见数字、百分比、货币、科学计数法及日期/时间格式的有限子集）、TEXTJOIN、NUMBERVALUE、CHAR、CODE、UNICHAR、UNICODE、FIXED、ASC、DBCS、REPT、EXACT、TIME、DAYS、WEEKDAY、WEEKNUM、EDATE、EOMONTH、TODAY、NOW、DATEDIF、DAYS360、YEARFRAC、ISOWEEKNUM、NETWORKDAYS.INTL 和 WORKDAY.INTL。
 
-查找函数包括 XLOOKUP、XMATCH 和 LOOKUP。XLOOKUP/XMATCH 的二分搜索模式目前使用线性扫描实现，保证基本匹配语义但不具备二分搜索性能保证。
+查找函数包括 XLOOKUP、XMATCH 和 LOOKUP。`XLOOKUP` / `XMATCH` 的 `search_mode=2` 和 `search_mode=-2` 已使用升序/降序二分查找；通配符匹配及比较器无法确定顺序的值（例如 NaN）回退到线性扫描。其他搜索模式按各自语义执行线性查找。
 
 ## 尚未完整实现的 Excel 特性
 
 以下项目仍有限制或未实现：
 
 - `INDIRECT` 的 R1C1 模式、外部工作簿引用、结构化表引用及通过文本构造的 3D 引用。
-- 动态数组溢出、`#` 溢出运算符、`@` 隐式交叉和完整数组逐元素计算。
+- 动态数组溢出、`#` 溢出运算符、`@` 的完整隐式交叉规则和完整数组逐元素计算。
 - 完整名称公式求值、完整 3D 引用语义及外部工作簿 3D 引用。
 - 完整 Excel 自定义格式解释（条件/颜色/区域设置/转义和占位符等完整语义）。
-- `SUBTOTAL` 对筛选隐藏行/手动隐藏行的完整处理。
-- XLOOKUP/XMATCH 二分搜索模式的真实二分查找优化。
+- `SUBTOTAL` 对自动筛选隐藏行的完整处理；手动隐藏行已由 101–111 编号排除。
+- `XLOOKUP` / `XMATCH` 的 `search_mode` 为 `2` 或 `-2` 时，已对可比较数据执行升序/降序二分查找；通配符匹配和无法建立全序的错误值组合仍回退到线性路径。
 - 1904 日期系统的完整工作簿级语义。
 - 循环引用的 Excel 迭代计算模式。
 
 ## Unicode、数字与日期边界
 
-- 当前 LEN、LEFT、RIGHT、MID、FIND 等文本操作按 Rust Unicode scalar value（char）处理。Excel 的部分文本函数按 UTF-16 code unit 计数；例如单个补充平面 emoji 在这里 LEN 为 1，而 Excel 通常为 2。
+- `LEN` 已按 Excel UTF-16 code unit 计数，例如单个补充平面 emoji 的长度为 2。`LEFT`、`RIGHT`、`MID`、`FIND` 等其他文本函数仍按 Rust Unicode scalar value（char）边界处理，尚未统一为 Excel 的 UTF-16 计数语义。
 - 数值文本转换支持常见千分位逗号、百分号、科学计数法、常见货币符号及前后空格；不等同于 Excel 对所有区域设置、会计格式和本地化分隔符的完整解析。
 - TODAY/NOW 当前以 UTC 系统时间计算序列值，尚未应用 Windows 本地时区偏移；跨时区工作簿应将其视为兼容性限制。
