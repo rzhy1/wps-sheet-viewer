@@ -7563,6 +7563,64 @@ mod dynamic_reference_metadata_tests {
 
 
 #[cfg(test)]
+mod indirect_r1c1_tests {
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn indirect_supports_absolute_relative_range_and_sheet_r1c1_references() {
+        let mut workbook = WorkbookData::default();
+        let current = add_sheet(&mut workbook, "Current");
+        let other = add_sheet(&mut workbook, "Other Sheet");
+        set_value(&mut workbook.sheets[current], 0, 0, "10");
+        set_value(&mut workbook.sheets[current], 1, 1, "20");
+        set_value(&mut workbook.sheets[current], 3, 3, "40");
+        set_value(&mut workbook.sheets[current], 0, 5, "50");
+        set_value(&mut workbook.sheets[other], 0, 0, "70");
+
+        set_formula(&mut workbook.sheets[current], 4, 5, "=INDIRECT(\"R1C1\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 5, 5, "=INDIRECT(\"R[-2]C[-2]\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 6, 5, "=SUM(INDIRECT(\"R1C1:R2C2\",FALSE))");
+        set_formula(&mut workbook.sheets[current], 7, 5, "=INDIRECT(\"R1C\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 8, 5, "=INDIRECT(\"'Other Sheet'!R1C1\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 9, 5, "=INDIRECT(\"R[-20]C\",FALSE)");
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        let rows = &workbook.sheets[current].rows;
+        assert_eq!(rows[4][5].text, "10");
+        assert_eq!(rows[5][5].text, "40");
+        assert_eq!(rows[6][5].text, "30");
+        assert_eq!(rows[7][5].text, "50");
+        assert_eq!(rows[8][5].text, "70");
+        assert_eq!(rows[9][5].text, "#REF!");
+
+        workbook.sheets[current].set_cell_text_preserve_style(0, 0, "99".to_string());
+        recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, current, 0, 0, ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[current].rows[4][5].text, "99");
+        assert_eq!(workbook.sheets[current].rows[6][5].text, "119");
+    }
+}
+
+#[cfg(test)]
 mod three_dimensional_reference_tests {
     use super::{
         recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph,
