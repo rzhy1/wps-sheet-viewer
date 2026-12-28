@@ -5490,6 +5490,7 @@ mod static_dependency_tests {
         recalculate_workbook, FormulaDependencyGraph,
     };
     use crate::model::{CellKind, SheetData, WorkbookData};
+    use std::sync::Arc;
 
     fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
         let mut sheet = SheetData::default();
