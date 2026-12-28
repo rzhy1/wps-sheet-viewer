@@ -2139,8 +2139,12 @@ impl<'a> Evaluator<'a> {
         let mut parts = address.split(':');
         let first = parse_r1c1_cell(parts.next()?.trim(), current_row, current_col)?;
         let last = match parts.next() {
-            Some(end) if !end.contains(':') => parse_r1c1_cell(end.trim(), current_row, current_col)?,
-            Some(_) => return None,
+            Some(end) => {
+                if parts.next().is_some() {
+                    return None;
+                }
+                parse_r1c1_cell(end.trim(), current_row, current_col)?
+            }
             None => first,
         };
         Some((
@@ -7600,6 +7604,7 @@ mod indirect_r1c1_tests {
         set_formula(&mut workbook.sheets[current], 7, 5, "=INDIRECT(\"R1C\",FALSE)");
         set_formula(&mut workbook.sheets[current], 8, 5, "=INDIRECT(\"'Other Sheet'!R1C1\",FALSE)");
         set_formula(&mut workbook.sheets[current], 9, 5, "=INDIRECT(\"R[-20]C\",FALSE)");
+        set_formula(&mut workbook.sheets[current], 10, 5, "=INDIRECT(\"R1C1:R2C2:R3C3\",FALSE)");
 
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
@@ -7610,6 +7615,7 @@ mod indirect_r1c1_tests {
         assert_eq!(rows[7][5].text, "50");
         assert_eq!(rows[8][5].text, "70");
         assert_eq!(rows[9][5].text, "#REF!");
+        assert_eq!(rows[10][5].text, "#REF!");
 
         workbook.sheets[current].set_cell_text_preserve_style(0, 0, "99".to_string());
         recalculate_workbook_incremental_with_kind(
