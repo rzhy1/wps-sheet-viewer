@@ -574,7 +574,8 @@ impl ViewerApp {
                             .align(egui::Align2::CENTER_CENTER)
                             .hint_text("A1"),
                     );
-                    if name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let name_enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if name_enter_pressed && (name_resp.has_focus() || name_resp.lost_focus()) {
                         if let Some((r, c)) = parse_excel_coord(&self.name_box_text) {
                             self.select_single_cell(Some((r, c)), true);
                         } else {
