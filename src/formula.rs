@@ -1031,6 +1031,8 @@ struct Evaluator<'a> {
     range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
     parse_depth: usize,
+    iterative_enabled: bool,
+    iterative_cycle_detected: bool,
 }
 
 fn parse_r1c1_axis_component(component: &str, current: usize, limit: usize) -> Option<usize> {
@@ -1129,7 +1131,24 @@ impl<'a> Evaluator<'a> {
             return Ok(FVal::Err("#REF!"));
         };
         if let Some(formula) = sheet.formulas.get(&(r, c)).cloned() {
-            if self.visiting.contains(&key) { return Ok(FVal::Err("#CYCLE!")); }
+            if self.visiting.contains(&key) {
+                if self.iterative_enabled {
+                    self.iterative_cycle_detected = true;
+                    let seed = self.raw_cell_to_fval(sheet_idx, r, c);
+                    return Ok(match seed {
+                        FVal::Err("#CYCLE!") => FVal::Num(0.0),
+                        FVal::Text(ref text)
+                            if text.trim_start().starts_with('=')
+                                && self.workbook.sheets.get(sheet_idx)
+                                    .is_some_and(|sheet| sheet.formulas.contains_key(&(r, c))) =>
+                        {
+                            FVal::Num(0.0)
+                        }
+                        value => value,
+                    });
+                }
+                return Ok(FVal::Err("#CYCLE!"));
+            }
             // Windows 测试线程栈较小；保守限制为 64 层，避免深链在保护触发前耗尽栈。
             if self.visiting.len() >= 64 { return Ok(FVal::Err("#NUM!")); }
             self.visiting.insert(key);
