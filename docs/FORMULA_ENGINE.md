@@ -35,7 +35,7 @@
 
 信息/文本/日期函数包括 TYPE、ERROR.TYPE、N、T、ISNONTEXT、ISEVEN、ISODD、TEXT（常见数字、百分比、货币、科学计数法及日期/时间格式的有限子集）、TEXTJOIN、NUMBERVALUE、CHAR、CODE、UNICHAR、UNICODE、FIXED、ASC、DBCS、REPT、EXACT、TIME、DAYS、WEEKDAY、WEEKNUM、EDATE、EOMONTH、TODAY、NOW、DATEDIF、DAYS360、YEARFRAC、ISOWEEKNUM、NETWORKDAYS.INTL 和 WORKDAY.INTL。
 
-查找函数包括 XLOOKUP、XMATCH 和 LOOKUP。XLOOKUP/XMATCH 的二分搜索模式目前使用线性扫描实现，保证基本匹配语义但不具备二分搜索性能保证。
+查找函数包括 XLOOKUP、XMATCH 和 LOOKUP。`XLOOKUP` / `XMATCH` 的 `search_mode=2` 和 `search_mode=-2` 已使用升序/降序二分查找；通配符匹配及比较结果无法建立全序的错误值组合回退到线性扫描。其他搜索模式按各自语义执行线性查找。
 
 ## 尚未完整实现的 Excel 特性
 
