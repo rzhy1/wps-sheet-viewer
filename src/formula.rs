@@ -6404,7 +6404,7 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s], 3, 1, "=SUBTOTAL(9,B2:B3)");
 
         recalculate_workbook(&mut w);
-        assert_eq!(w.sheets[s].filtered_rows_hint, HashSet::from([2]));
+        assert_eq!(w.sheets[s].filtered_rows_hint, std::collections::HashSet::from([2]));
         assert_eq!(w.sheets[s].rows[3][1].text, "10");
 
         w.sheets[s].set_cell_text_preserve_style(2, 0, "A".to_string());
