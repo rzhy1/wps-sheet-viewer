@@ -3254,6 +3254,30 @@ impl<'a> Evaluator<'a> {
                 let mode=args.get(4).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(0.0) as i32;
                 let search=args.get(5).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(1.0) as i32;
                 if ![-1,0,1,2].contains(&mode)||![-2,-1,1,2].contains(&search){return Ok(FVal::Err("#VALUE!"));}
+                if (search == 2 || search == -2) && mode != 2 {
+                    let found = binary_search_lookup_offset(
+                        length,
+                        lookup,
+                        search == 2,
+                        mode,
+                        |offset| {
+                            let row = if vertical { lr0 + offset } else { lr0 };
+                            let col = if vertical { lc0 } else { lc0 + offset };
+                            self.eval_cell(ls, row, col)
+                                .unwrap_or_else(|_| self.raw_cell_to_fval(ls, row, col))
+                        },
+                    );
+                    if let Ok(found) = found {
+                        if let Some(offset) = found {
+                            let (rr, rc) = if vertical { (rr0 + offset, rc0) } else { (rr0, rc0 + offset) };
+                            return Ok(self.eval_cell(rs, rr, rc)
+                                .unwrap_or_else(|_| self.raw_cell_to_fval(rs, rr, rc)));
+                        }
+                        return Ok(not_found.map_or(FVal::Err("#N/A"), |v| v.clone()));
+                    }
+                    // Mixed/error values do not define a total order; retain the
+                    // previous linear behavior rather than guessing a binary result.
+                }
                 let mut offsets:Vec<usize>=(0..length).collect();if search==-1||search==-2{offsets.reverse();}
                 let mut best:Option<(usize,FVal)>=None;
                 for offset in offsets {
@@ -3291,6 +3315,25 @@ impl<'a> Evaluator<'a> {
                 let mode=args.get(2).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(0.0) as i32;
                 let search=args.get(3).and_then(|a|if let EvalArg::Val(v)=a{v.as_num().ok()}else{None}).unwrap_or(1.0) as i32;
                 if ![-1,0,1,2].contains(&mode)||![-1,1,2,-2].contains(&search){return Ok(FVal::Err("#VALUE!"));}
+                if (search == 2 || search == -2) && mode != 2 {
+                    let found = binary_search_lookup_offset(
+                        length,
+                        lookup,
+                        search == 2,
+                        mode,
+                        |offset| {
+                            let row = if vertical { r0 + offset } else { r0 };
+                            let col = if vertical { c0 } else { c0 + offset };
+                            self.eval_cell(sheet, row, col)
+                                .unwrap_or_else(|_| self.raw_cell_to_fval(sheet, row, col))
+                        },
+                    );
+                    if let Ok(found) = found {
+                        return Ok(found.map(|offset| FVal::Num((offset + 1) as f64))
+                            .unwrap_or(FVal::Err("#N/A")));
+                    }
+                    // Preserve the linear path if values are not totally ordered.
+                }
                 let mut offsets:Vec<usize>=(0..length).collect();if search<0{offsets.reverse();}
                 let mut best:Option<(usize,FVal)>=None;
                 for offset in offsets {
@@ -4565,6 +4608,79 @@ fn compare_fvals(a: &FVal, b: &FVal) -> Option<std::cmp::Ordering> {
             else {Some(a.as_text().to_lowercase().cmp(&b.as_text().to_lowercase()))} }
     }
 }
+/// Binary lookup for sorted XLOOKUP/XMATCH modes. Returns Err when values
+/// cannot be ordered consistently, allowing the caller to retain the linear path.
+fn binary_search_lookup_offset<F>(
+    length: usize,
+    lookup: &FVal,
+    ascending: bool,
+    match_mode: i32,
+    mut value_at: F,
+) -> Result<Option<usize>, ()>
+where
+    F: FnMut(usize) -> FVal,
+{
+    if length == 0 || ![-1, 0, 1].contains(&match_mode) {
+        return Ok(None);
+    }
+
+    // First element not preceding the lookup value in the requested sort order.
+    let mut low = 0usize;
+    let mut high = length;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let ord = compare_fvals(&value_at(mid), lookup).ok_or(())?;
+        let precedes = if ascending {
+            ord == std::cmp::Ordering::Less
+        } else {
+            ord == std::cmp::Ordering::Greater
+        };
+        if precedes { low = mid + 1; } else { high = mid; }
+    }
+    let lower_bound = low;
+
+    // For exact match and "next larger" on ascending data, or "next smaller"
+    // on descending data, the lower bound is the nearest eligible candidate.
+    if match_mode == 0 {
+        if lower_bound < length
+            && compare_fvals(&value_at(lower_bound), lookup) == Some(std::cmp::Ordering::Equal)
+        {
+            return Ok(Some(lower_bound));
+        }
+        return Ok(None);
+    }
+
+    let offset = match (ascending, match_mode) {
+        (true, 1) | (false, -1) => lower_bound,
+        (true, -1) | (false, 1) => {
+            // Find the first value strictly after the lookup value in sort order.
+            let mut lo = lower_bound;
+            let mut hi = length;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let ord = compare_fvals(&value_at(mid), lookup).ok_or(())?;
+                let at_or_before = if ascending {
+                    ord != std::cmp::Ordering::Greater
+                } else {
+                    ord != std::cmp::Ordering::Less
+                };
+                if at_or_before { lo = mid + 1; } else { hi = mid; }
+            }
+            lo.checked_sub(1)?
+        }
+        _ => return Ok(None),
+    };
+
+    if offset >= length { return Ok(None); }
+    let ord = compare_fvals(&value_at(offset), lookup).ok_or(())?;
+    let eligible = match match_mode {
+        -1 => ord != std::cmp::Ordering::Greater,
+        1 => ord != std::cmp::Ordering::Less,
+        _ => false,
+    };
+    Ok(eligible.then_some(offset))
+}
+
 fn cmp_vals(a: &FVal, b: &FVal, op_code: u8) -> FVal {
     if let FVal::Err(e)=a {return FVal::Err(e);}
     if let FVal::Err(e)=b {return FVal::Err(e);}
