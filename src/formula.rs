@@ -4603,7 +4603,7 @@ struct WinSystemTime {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn GetLocalTime(system_time: *mut WinSystemTime);
 }
 
