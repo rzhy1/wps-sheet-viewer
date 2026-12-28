@@ -2365,14 +2365,17 @@ impl<'a> Evaluator<'a> {
                 }
                 EvalArg::Range { sheet_idx, start, end } => {
                     let Some(sheet) = self.workbook.sheets.get(*sheet_idx) else { return Err("#REF!"); };
-                    let hidden_rows = if exclude_hidden_rows {
+                    let manually_hidden_rows = if exclude_hidden_rows {
                         sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
                     } else {
                         HashSet::new()
                     };
+                    let filtered_rows = sheet.filtered_rows_hint.iter().copied().collect::<HashSet<_>>();
                     let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
                     for (row, col) in coords {
-                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        // 1–11 始终排除自动筛选隐藏行；101–111 另外排除手动隐藏行。
+                        if filtered_rows.contains(&row)
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
                             FVal::Num(number) => nums.push(number),
@@ -2401,14 +2404,16 @@ impl<'a> Evaluator<'a> {
                         values.push(FVal::Err("#REF!"));
                         continue;
                     };
-                    let hidden_rows = if exclude_hidden_rows {
+                    let manually_hidden_rows = if exclude_hidden_rows {
                         sheet.hidden_rows_hint.iter().copied().collect::<HashSet<_>>()
                     } else {
                         HashSet::new()
                     };
+                    let filtered_rows = sheet.filtered_rows_hint.iter().copied().collect::<HashSet<_>>();
                     let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
                     for (row, col) in coords {
-                        if exclude_hidden_rows && hidden_rows.contains(&row) { continue; }
+                        if filtered_rows.contains(&row)
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
                         let value = self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
                         if !matches!(value, FVal::Empty) { values.push(value); }
@@ -6294,6 +6299,27 @@ mod extended_formula_function_tests {
         assert_eq!(rows[4][0].text, "40");
         assert_eq!(rows[5][0].text, "3");
         assert_eq!(rows[6][0].text, "2");
+    }
+
+    #[test]
+    fn subtotal_always_excludes_autofiltered_rows_and_101_series_also_excludes_manual_hiding() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        w.sheets[s].hidden_rows_hint.insert(1);
+        w.sheets[s].filtered_rows_hint.insert(2);
+        formula(&mut w.sheets[s], 3, 0, "=SUBTOTAL(9,A1:A3)");
+        formula(&mut w.sheets[s], 4, 0, "=SUBTOTAL(109,A1:A3)");
+        formula(&mut w.sheets[s], 5, 0, "=SUBTOTAL(3,A1:A3)");
+        formula(&mut w.sheets[s], 6, 0, "=SUBTOTAL(103,A1:A3)");
+        recalculate_workbook(&mut w);
+        let rows = &w.sheets[s].rows;
+        assert_eq!(rows[3][0].text, "30");
+        assert_eq!(rows[4][0].text, "10");
+        assert_eq!(rows[5][0].text, "2");
+        assert_eq!(rows[6][0].text, "1");
     }
 
     #[test]
