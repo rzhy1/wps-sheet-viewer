@@ -108,6 +108,75 @@ fn find_case_insensitive_utf16(source: &str, target: &str, start: usize) -> Opti
         .and_then(|index| original_positions.get(index).copied())
 }
 
+fn search_wildcard_match_prefix(pattern: &str, source: &[char]) -> bool {
+    let mut tokens: Vec<(u8, char)> = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            match chars.next() {
+                Some(next @ ('*' | '?' | '~')) => {
+                    for lowered in next.to_lowercase() {
+                        tokens.push((0, lowered));
+                    }
+                }
+                Some(_) | None => tokens.push((0, '~')),
+            }
+        } else if ch == '*' {
+            tokens.push((1, '\0'));
+        } else if ch == '?' {
+            tokens.push((2, '\0'));
+        } else {
+            for lowered in ch.to_lowercase() {
+                tokens.push((0, lowered));
+            }
+        }
+    }
+
+    let mut previous = vec![false; source.len() + 1];
+    previous[0] = true;
+    for (kind, literal) in tokens {
+        let mut current = vec![false; source.len() + 1];
+        if kind == 1 {
+            current[0] = previous[0];
+            for index in 1..=source.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=source.len() {
+                current[index] = previous[index - 1]
+                    && (kind == 2 || source[index - 1] == literal);
+            }
+        }
+        previous = current;
+    }
+    previous.into_iter().any(|matched| matched)
+}
+
+fn find_search_wildcard_utf16(source: &str, pattern: &str, start: usize) -> Option<usize> {
+    let source_units: Vec<u16> = source.encode_utf16().collect();
+    if start > source_units.len() {
+        return None;
+    }
+    let suffix = String::from_utf16_lossy(&source_units[start..]);
+    let mut lowered_source = Vec::new();
+    let mut original_positions = Vec::new();
+    let mut source_offset = start;
+    for ch in suffix.chars() {
+        for lowered in ch.to_lowercase() {
+            lowered_source.push(lowered);
+            original_positions.push(source_offset);
+        }
+        source_offset += ch.len_utf16();
+    }
+
+    for index in 0..=lowered_source.len() {
+        if search_wildcard_match_prefix(pattern, &lowered_source[index..]) {
+            return Some(original_positions.get(index).copied().unwrap_or(source_units.len()));
+        }
+    }
+    None
+}
+
 fn parse_excel_number(input: &str) -> Option<f64> {
     let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
@@ -3933,7 +4002,11 @@ impl<'a> Evaluator<'a> {
                 let source_len = source.encode_utf16().count();
                 if start > source_len + 1 { return Ok(FVal::Err("#VALUE!")); }
                 let found = if name == "SEARCH" {
-                    find_case_insensitive_utf16(&source, &target, start - 1)
+                    if target.contains('*') || target.contains('?') {
+                        find_search_wildcard_utf16(&source, &target, start - 1)
+                    } else {
+                        find_case_insensitive_utf16(&source, &target, start - 1)
+                    }
                 } else {
                     find_utf16_subsequence(&source, &target, start - 1)
                 };
