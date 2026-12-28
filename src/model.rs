@@ -74,6 +74,8 @@ pub struct ExternalWorkbookLink {
 
 #[derive(Clone, Default, Debug)]
 pub struct WorkbookRiskInfo {
+    /// 源工作簿是否使用 Excel 1904 日期系统；内部日期序列始终规范化为 1900 系统。
+    pub date1904: bool,
     pub has_macros: bool,
     pub has_charts: bool,
     pub has_drawings_or_images: bool,
