@@ -3189,6 +3189,228 @@ fn excel_column_width_to_pixels(width: f64) -> f64 {
     pixels.clamp(16.0, 480.0)
 }
 
+#[derive(Default)]
+struct AutoFilterColumnRule {
+    col_id: Option<usize>,
+    values: Option<HashSet<String>>,
+    include_blanks: bool,
+    custom_filters: Vec<(String, String)>,
+    custom_and: bool,
+    unsupported: bool,
+}
+
+fn auto_filter_attribute(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    e.attributes().flatten().find_map(|attribute| {
+        if attribute.key.as_ref() == name {
+            attribute.normalized_value(XmlVersion::Implicit1_0)
+                .ok()
+                .map(|value| value.into_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn auto_filter_wildcard_match(pattern: &str, value: &str) -> bool {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            if let Some(next) = chars.next() {
+                tokens.push(if matches!(next, '*' | '?' | '~') {
+                    (0u8, next.to_ascii_lowercase())
+                } else {
+                    (0u8, '~')
+                });
+            } else {
+                tokens.push((0u8, '~'));
+            }
+        } else if ch == '*' {
+            tokens.push((1u8, '\0'));
+        } else if ch == '?' {
+            tokens.push((2u8, '\0'));
+        } else {
+            tokens.push((0u8, ch.to_ascii_lowercase()));
+        }
+    }
+
+    let value: Vec<char> = value.chars().map(char::to_ascii_lowercase).collect();
+    let mut previous = vec![false; value.len() + 1];
+    previous[0] = true;
+    for (kind, literal) in tokens {
+        let mut current = vec![false; value.len() + 1];
+        if kind == 1 {
+            current[0] = previous[0];
+            for index in 1..=value.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=value.len() {
+                current[index] = previous[index - 1]
+                    && (kind == 2 || value[index - 1] == literal);
+            }
+        }
+        previous = current;
+    }
+    previous[value.len()]
+}
+
+fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) -> bool {
+    let actual = if cell.kind == CellKind::Empty { "" } else { cell.text.as_str() };
+    if matches!(operator, "equal" | "notEqual") && (expected.contains('*') || expected.contains('?')) {
+        let matched = auto_filter_wildcard_match(expected, actual);
+        return if operator == "notEqual" { !matched } else { matched };
+    }
+    let ordering = match (actual.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
+        (Ok(left), Ok(right)) => left.partial_cmp(&right),
+        _ => Some(actual.to_lowercase().cmp(&expected.to_lowercase())),
+    };
+    match operator {
+        "equal" => ordering == Some(std::cmp::Ordering::Equal),
+        "notEqual" => ordering != Some(std::cmp::Ordering::Equal),
+        "greaterThan" => ordering == Some(std::cmp::Ordering::Greater),
+        "lessThan" => ordering == Some(std::cmp::Ordering::Less),
+        "greaterThanOrEqual" => matches!(ordering, Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)),
+        "lessThanOrEqual" => matches!(ordering, Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)),
+        _ => false,
+    }
+}
+
+fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnRule) -> bool {
+    let is_blank = cell.is_none_or(|value| value.kind == CellKind::Empty || value.text.is_empty());
+    if let Some(values) = &rule.values {
+        if is_blank {
+            return rule.include_blanks;
+        }
+        let actual = cell.map(|value| value.text.as_str()).unwrap_or_default();
+        return values.iter().any(|value| value.eq_ignore_ascii_case(actual));
+    }
+    if !rule.custom_filters.is_empty() {
+        if is_blank {
+            return rule.custom_filters.iter().any(|(operator, value)| {
+                auto_filter_custom_match(&CellValue::default(), operator, value)
+            }) && !rule.custom_and;
+        }
+        let cell = cell.expect("nonblank cell must exist");
+        let mut matches = rule.custom_filters.iter().map(|(operator, value)| {
+            auto_filter_custom_match(cell, operator, value)
+        });
+        return if rule.custom_and {
+            matches.all(|matched| matched)
+        } else {
+            matches.any(|matched| matched)
+        };
+    }
+    is_blank && rule.include_blanks
+}
+
+fn derive_autofilter_hidden_rows(
+    sheet: &SheetData,
+    range: AutoFilterRange,
+    xml: &str,
+) -> Result<HashSet<usize>, String> {
+    let mut rules: Vec<AutoFilterColumnRule> = Vec::new();
+    let mut current_rule = None;
+    let mut reader = XmlReader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                match e.name().as_ref() {
+                    "filterColumn" => {
+                        let col_id = auto_filter_attribute(&e, b"colId")
+                            .and_then(|value| value.parse::<usize>().ok());
+                        rules.push(AutoFilterColumnRule { col_id, ..Default::default() });
+                        current_rule = Some(rules.len() - 1);
+                    }
+                    "filters" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            rule.values = Some(HashSet::new());
+                            rule.include_blanks = auto_filter_attribute(&e, b"blank")
+                                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+                        }
+                    }
+                    "filter" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            if let Some(value) = auto_filter_attribute(&e, b"val") {
+                                if let Some(values) = rule.values.as_mut() {
+                                    values.insert(value);
+                                } else {
+                                    rule.unsupported = true;
+                                }
+                            } else {
+                                rule.unsupported = true;
+                            }
+                        }
+                    }
+                    "customFilters" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            rule.custom_and = auto_filter_attribute(&e, b"and")
+                                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+                        }
+                    }
+                    "customFilter" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            let operator = auto_filter_attribute(&e, b"operator")
+                                .unwrap_or_else(|| "equal".to_string());
+                            let value = auto_filter_attribute(&e, b"val");
+                            if let Some(value) = value {
+                                if matches!(operator.as_str(), "equal" | "notEqual" | "greaterThan" | "lessThan" | "greaterThanOrEqual" | "lessThanOrEqual") {
+                                    rule.custom_filters.push((operator, value));
+                                } else {
+                                    rule.unsupported = true;
+                                }
+                            } else {
+                                rule.unsupported = true;
+                            }
+                        }
+                    }
+                    "dynamicFilter" | "top10" | "colorFilter" | "iconFilter" | "dateGroupItem" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            rule.unsupported = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == "filterColumn" => current_rule = None,
+            Ok(Event::Eof) => break,
+            Err(error) => return Err(format!("解析自动筛选条件失败: {error}")),
+            _ => {}
+        }
+    }
+
+    if rules.is_empty() {
+        return Ok(HashSet::new());
+    }
+    for rule in &rules {
+        let Some(col_id) = rule.col_id else {
+            return Err("自动筛选列缺少有效 colId".to_string());
+        };
+        if col_id > range.c1 - range.c0 || rule.unsupported
+            || (rule.values.is_some() && !rule.custom_filters.is_empty())
+        {
+            return Err(format!("自动筛选列 {col_id} 使用了当前尚未支持的筛选条件"));
+        }
+    }
+
+    let mut hidden = HashSet::new();
+    for row in range.r0.saturating_add(1)..=range.r1 {
+        let mut visible = true;
+        for rule in &rules {
+            let col = range.c0 + rule.col_id.unwrap_or(0);
+            let cell = sheet.rows.get(row).and_then(|values| values.get(col));
+            if !auto_filter_column_matches(cell, rule) {
+                visible = false;
+                break;
+            }
+        }
+        if !visible {
+            hidden.insert(row);
+        }
+    }
+    Ok(hidden)
+}
+
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
     let (start, end) = reference.split_once(':').unwrap_or((reference, reference));
     let (r0, c0) = parse_excel_coord(start.trim())?;
