@@ -7099,16 +7099,17 @@ mod tests {
     #[test]
     fn test_auto_filter_conditions_and_sort_state_roundtrip() {
         let path = temp_test_path("autofilter_conditions_roundtrip.xlsx");
-        let raw_filter = r#"<autoFilter ref="A1:B3"><filterColumn colId="0"><filters blank="0"><filter val="A"/><filter val="B"/></filters></filterColumn><sortState ref="A2:B3"><sortCondition ref="A2:A3" descending="1"/></sortState></autoFilter>"#;
+        let raw_filter = r#"<autoFilter ref="A1:B4"><filterColumn colId="0"><filters blank="0"><filter val="A"/><filter val="B"/></filters></filterColumn><sortState ref="A2:B3"><sortCondition ref="A2:A3" descending="1"/></sortState></autoFilter>"#;
         let sheet = SheetData {
             name: "筛选条件".to_string(),
             rows: vec![
                 vec![CellValue::infer_from_text("类别".to_string()), CellValue::infer_from_text("数值".to_string())],
                 vec![CellValue::infer_from_text("A".to_string()), CellValue::infer_from_text("1".to_string())],
                 vec![CellValue::infer_from_text("B".to_string()), CellValue::infer_from_text("2".to_string())],
+                vec![CellValue::infer_from_text("C".to_string()), CellValue::infer_from_text("3".to_string())],
             ],
             col_count: 2,
-            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 1 }),
+            auto_filter_range: Some(AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 1 }),
             auto_filter_xml: Some(raw_filter.to_string()),
             ..Default::default()
         };
@@ -7133,6 +7134,7 @@ mod tests {
 
         let loaded = load_spreadsheet(&path).unwrap();
         assert_eq!(loaded.sheets[0].auto_filter_xml.as_deref(), Some(raw_filter));
+        assert_eq!(loaded.sheets[0].filtered_rows_hint, HashSet::from([3]));
         let _ = std::fs::remove_file(&path);
     }
 
