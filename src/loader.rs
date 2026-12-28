@@ -3201,7 +3201,7 @@ struct AutoFilterColumnRule {
 
 fn auto_filter_attribute(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|attribute| {
-        if attribute.key.as_ref() == name {
+        if attribute.key.as_ref().as_bytes() == name {
             attribute.normalized_value(XmlVersion::Implicit1_0)
                 .ok()
                 .map(|value| value.into_owned())
@@ -3234,7 +3234,7 @@ fn auto_filter_wildcard_match(pattern: &str, value: &str) -> bool {
         }
     }
 
-    let value: Vec<char> = value.chars().map(char::to_ascii_lowercase).collect();
+    let value: Vec<char> = value.chars().map(|ch| ch.to_ascii_lowercase()).collect();
     let mut previous = vec![false; value.len() + 1];
     previous[0] = true;
     for (kind, literal) in tokens {
@@ -3384,6 +3384,7 @@ fn derive_autofilter_hidden_rows(
         };
         if col_id > range.c1 - range.c0 || rule.unsupported
             || (rule.values.is_some() && !rule.custom_filters.is_empty())
+            || (rule.values.is_none() && rule.custom_filters.is_empty())
         {
             return Err(format!("自动筛选列 {col_id} 使用了当前尚未支持的筛选条件"));
         }
@@ -7008,6 +7009,54 @@ mod tests {
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn autofilter_value_list_derives_hidden_data_rows() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("类别".to_string())],
+            vec![CellValue::infer_from_text("B".to_string())],
+            vec![CellValue::infer_from_text("A".to_string())],
+            vec![CellValue::default()],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 0 };
+        let xml = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#;
+        let hidden = derive_autofilter_hidden_rows(&sheet, range, xml).unwrap();
+        assert_eq!(hidden, HashSet::from([1, 3]));
+    }
+
+    #[test]
+    fn autofilter_blank_and_custom_numeric_conditions_are_applied() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("值".to_string())],
+            vec![CellValue::infer_from_text("5".to_string())],
+            vec![CellValue::infer_from_text("15".to_string())],
+            vec![CellValue::infer_from_text("35".to_string())],
+            vec![CellValue::default()],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+        let custom = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><customFilters and="1"><customFilter operator="greaterThan" val="10"/><customFilter operator="lessThan" val="30"/></customFilters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, custom).unwrap(),
+            HashSet::from([1, 3, 4])
+        );
+
+        let blanks = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters blank="1"><filter val="15"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, blanks).unwrap(),
+            HashSet::from([1, 3])
+        );
+    }
+
+    #[test]
+    fn unsupported_autofilter_kinds_are_reported_instead_of_guessed() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::infer_from_text("Date".to_string())]];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 0, c1: 0 };
+        let xml = r#"<autoFilter ref="A1:A1"><filterColumn colId="0"><dynamicFilter type="thisMonth"/></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, xml).is_err());
     }
 
     #[test]
