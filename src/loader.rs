@@ -4600,6 +4600,7 @@ fn saved_cell_matches(
     expected: &CellValue,
     actual: Option<&Data>,
     expected_error: Option<&str>,
+    date1904: bool,
 ) -> bool {
     let Some(actual) = actual else {
         return expected_error.is_none()
@@ -4641,7 +4642,7 @@ fn saved_cell_matches(
                     Data::Int(value) => *value as f64,
                     _ => return false,
                 };
-                (want - got).abs() < 1e-8
+                (output_date_serial(want, date1904) - got).abs() < 1e-8
             } else {
                 matches!(actual, Data::String(value) if value == &expected.text)
                     || matches!(actual, Data::DateTimeIso(value) if value == &expected.text)
@@ -5114,6 +5115,7 @@ fn verify_saved_xlsx(
                     cell,
                     range.get_value((r as u32, c as u32)),
                     expected_error,
+                    expected.risk_info.date1904,
                 ) {
                     return Err(format!(
                         "保存校验失败：工作表 [{got_name}] 单元格 {}{} 的值或类型发生变化",
