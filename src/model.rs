@@ -647,6 +647,14 @@ impl SheetData {
                 self.row_heights_hint.insert(old_row, height);
             }
         }
+        let old_hidden_rows = std::mem::take(&mut self.hidden_rows_hint);
+        self.hidden_rows_hint.extend(old_hidden_rows.into_iter().filter_map(|row| {
+            row_map.get(row).copied().or(Some(row))
+        }));
+        let old_filtered_rows = std::mem::take(&mut self.filtered_rows_hint);
+        self.filtered_rows_hint.extend(old_filtered_rows.into_iter().filter_map(|row| {
+            row_map.get(row).copied().or(Some(row))
+        }));
         self.rebuild_merge_map();
         true
     }
