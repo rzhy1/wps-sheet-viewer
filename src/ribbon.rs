@@ -600,11 +600,11 @@ impl ViewerApp {
                             .hint_text("可在此输入内容或 =SUM(B2:B10) 公式后按回车生效")
                             .frame(egui::Frame::NONE),
                     );
-                    if fx_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if let Some((r, c)) = self.focus_cell() {
-                            let input = self.formula_bar_text.clone();
-                            self.apply_cell_input(r, c, input, true);
-                        }
+                    // egui 单行输入框在 Enter 时的失焦行为会随焦点转移路径变化；
+                    // 同时检查“仍持有焦点”和“本帧刚失焦”，避免 Enter 被漏掉。
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter_pressed && (fx_resp.has_focus() || fx_resp.lost_focus()) {
+                        self.commit_formula_bar(true);
                     }
                 });
             });
