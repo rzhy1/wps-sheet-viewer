@@ -4747,7 +4747,28 @@ fn apply_formula_results(
 }
 
 /// 完整重建依赖图并重新计算整个工作簿。
+/// 自动筛选工作簿最多执行三轮：先按当前值刷新筛选行，再计算公式；
+/// 如果筛选列本身包含公式，则在公式缓存更新后再次刷新并重算。
 pub fn recalculate_workbook_with_graph(
+    workbook: &mut WorkbookData,
+    graph: &mut FormulaDependencyGraph,
+) {
+    for _ in 0..3 {
+        for sheet in &mut workbook.sheets {
+            crate::loader::refresh_autofilter_visibility(sheet);
+        }
+        recalculate_workbook_with_graph_once(workbook, graph);
+        let mut visibility_changed = false;
+        for sheet in &mut workbook.sheets {
+            visibility_changed |= crate::loader::refresh_autofilter_visibility(sheet);
+        }
+        if !visibility_changed {
+            break;
+        }
+    }
+}
+
+fn recalculate_workbook_with_graph_once(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
 ) {
@@ -4832,6 +4853,14 @@ pub fn recalculate_workbook_incremental_with_kind(
     changed_col: usize,
     changed_kind: ChangeKind,
 ) {
+    // 筛选列的变化可能影响其他列上的 SUBTOTAL，即使筛选列不在公式引用范围内。
+    // 对含有可解析 AutoFilter 的工作簿回退完整重算，保证筛选可见性先更新。
+    if workbook.sheets.iter().any(|sheet| {
+        sheet.auto_filter_range.is_some() && sheet.auto_filter_xml.is_some()
+    }) {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
     if changed_kind != ChangeKind::Value {
         recalculate_workbook_with_graph(workbook, graph);
         return;
@@ -6352,6 +6381,36 @@ mod extended_formula_function_tests {
         assert_eq!(rows[3][0].text, "60");
         assert_eq!(rows[4][0].text, "60");
         assert_eq!(rows[5][0].text, "3");
+    }
+
+    #[test]
+    fn subtotal_recalculates_autofilter_visibility_after_filter_column_edits() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, group, amount) in [
+            (0, "分组", "金额"),
+            (1, "A", "10"),
+            (2, "B", "20"),
+        ] {
+            val(&mut w.sheets[s], row, 0, group);
+            val(&mut w.sheets[s], row, 1, amount);
+        }
+        w.sheets[s].auto_filter_range = Some(crate::model::AutoFilterRange {
+            r0: 0, c0: 0, r1: 2, c1: 1,
+        });
+        w.sheets[s].auto_filter_xml = Some(
+            r#"<autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#.to_string()
+        );
+        formula(&mut w.sheets[s], 3, 1, "=SUBTOTAL(9,B2:B3)");
+
+        recalculate_workbook(&mut w);
+        assert_eq!(w.sheets[s].filtered_rows_hint, std::collections::HashSet::from([2]));
+        assert_eq!(w.sheets[s].rows[3][1].text, "10");
+
+        w.sheets[s].set_cell_text_preserve_style(2, 0, "A".to_string());
+        recalculate_workbook(&mut w);
+        assert!(w.sheets[s].filtered_rows_hint.is_empty());
+        assert_eq!(w.sheets[s].rows[3][1].text, "30");
     }
 
     #[test]
