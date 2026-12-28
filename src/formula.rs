@@ -991,9 +991,26 @@ struct Evaluator<'a> {
     range_dependents: &'a mut HashSet<RangeDependency>,
     range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
+    parse_depth: usize,
 }
 
 impl<'a> Evaluator<'a> {
+    fn with_parse_depth<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, FormulaError>,
+    ) -> Result<T, FormulaError> {
+        const MAX_PARSE_DEPTH: usize = 128;
+        if self.parse_depth >= MAX_PARSE_DEPTH {
+            return Err(FormulaError::Unsupported {
+                feature: format!("公式解析递归深度超过 {MAX_PARSE_DEPTH} 层"),
+            });
+        }
+        self.parse_depth += 1;
+        let result = parse(self);
+        self.parse_depth -= 1;
+        result
+    }
+
     fn parse_reference_at(&self, tokens: &[Tok], pos: usize, default_sheet: usize) -> RefParse {
         parse_reference_tokens(self.workbook, tokens, pos, default_sheet)
     }
@@ -1106,6 +1123,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_cmp(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_cmp_inner(t, p))
+    }
+
+    fn parse_cmp_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let mut left = self.parse_concat(t, p)?;
         while let Some(op) = t.get(*p) {
             let op_code = match op {
@@ -1181,6 +1202,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_pow(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_pow_inner(t, p))
+    }
+
+    fn parse_pow_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         let left = self.parse_unary(t, p)?;
         if t.get(*p) == Some(&Tok::Caret) {
             *p += 1;
@@ -1194,6 +1219,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_unary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_unary_inner(t, p))
+    }
+
+    fn parse_unary_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         match t.get(*p) {
             Some(Tok::Plus) => {
                 *p += 1;
@@ -1212,6 +1241,10 @@ impl<'a> Evaluator<'a> {
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
+        self.with_parse_depth(|this| this.parse_primary_inner(t, p))
+    }
+
+    fn parse_primary_inner(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
         // Function names such as LOG10 also match Excel A1-style cell references.
         // Prefer a function call when an identifier is immediately followed by '('.
         let is_function_call = is_function_call(t, *p);
@@ -4494,6 +4527,7 @@ pub fn recalculate_workbook_with_graph(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
@@ -4578,6 +4612,7 @@ pub fn recalculate_workbook_incremental_with_kind(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
@@ -5653,6 +5688,22 @@ mod formula_semantics_hardening_tests {
     }
 
     #[test]
+    fn parser_depth_guard_returns_unsupported_before_stack_exhaustion() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        let formula = format!("={}1{}", "(".repeat(128), ")".repeat(128));
+        sheet.set_cell_text_preserve_style(0, 0, formula.clone());
+        sheet.formulas.insert((0, 0), formula);
+        workbook.sheets.push(sheet);
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = super::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert!(diagnostics.iter().any(|diagnostic| {
+            matches!(&diagnostic.error, super::FormulaError::Unsupported { feature } if feature.contains("解析递归深度"))
+        }));
+    }
+
+    #[test]
     fn parser_rejects_extreme_parenthesis_nesting_without_panicking() {
         let expr=format!("{}1{}","(".repeat(10_000),")".repeat(10_000));
         assert!(tokenize(&expr).is_err());
@@ -5851,6 +5902,7 @@ mod formula_change_kind_tests {
             range_dependents: &mut range_dependents,
             range_index: &mut range_index,
             visiting: &mut visiting,
+            parse_depth: 0,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
         assert!(
