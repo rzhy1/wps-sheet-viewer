@@ -6670,18 +6670,19 @@ mod extended_formula_function_tests {
         let formulas = [
             (0, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"0000011\",K1:K1)"),
             (1, "=TEXT(WORKDAY.INTL(DATE(2026,1,2),1,\"0000011\",K2:K2),\"yyyy-mm-dd\")"),
-            (2, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),17)"),
-            (3, "=TEXT(WORKDAY.INTL(DATE(2026,1,6),-1,1),\"yyyy-mm-dd\")"),
-            (4, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"1111111\")"),
-            (5, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),8)"),
-            (6, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"000011\")"),
+            (2, "=NETWORKDAYS.INTL(DATE(2026,1,3),DATE(2026,1,3),17)"),
+            (3, "=NETWORKDAYS.INTL(DATE(2026,1,3),DATE(2026,1,3),11)"),
+            (4, "=TEXT(WORKDAY.INTL(DATE(2026,1,6),-1,1),\"yyyy-mm-dd\")"),
+            (5, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"1111111\")"),
+            (6, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),8)"),
+            (7, "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"000011\")"),
         ];
         for (col, formula_text) in formulas {
             formula(&mut w.sheets[s],0,col,formula_text);
         }
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["1","2026-01-06","3","2026-01-05","#NUM!","#NUM!","#VALUE!"];
+        let expected=["1","2026-01-06","0","1","2026-01-05","#NUM!","#NUM!","#VALUE!"];
         for (col, value) in expected.iter().enumerate() {
             assert_eq!(row[col].text,*value,"international workday column {col}");
         }
