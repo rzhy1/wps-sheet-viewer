@@ -5841,6 +5841,7 @@ mod formula_semantics_hardening_tests {
         let mut wb = WorkbookData::default();
         let s = add_sheet(&mut wb, "S");
         set_value(&mut wb.sheets[s], 0, 0, "123");
+        wb.sheets[s].rows[0][0].kind = CellKind::Text;
         set_value(&mut wb.sheets[s], 1, 0, "123");
         wb.sheets[s].rows[1][0].kind = CellKind::Number;
         set_value(&mut wb.sheets[s], 2, 0, "abc");
