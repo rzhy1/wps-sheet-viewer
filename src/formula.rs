@@ -3826,8 +3826,7 @@ impl<'a> Evaluator<'a> {
             }
             "TODAY" | "NOW" => {
                 if !args.is_empty(){return Ok(FVal::Err("#VALUE!"));}
-                let unix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs_f64()).unwrap_or(0.0);
-                let serial=unix/86400.0+25569.0;
+                let serial = current_local_excel_serial();
                 Ok(FVal::Num(if name=="TODAY" {serial.floor()} else {serial}))
             }
             "ISOWEEKNUM" => {
@@ -4558,6 +4557,78 @@ fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     year += if month <= 2 { 1 } else { 0 };
     (year, month as u32, day as u32)
+}
+
+fn excel_serial_from_local_components(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+) -> Option<f64> {
+    if hour > 23 || minute > 59 || second > 59 || milliseconds > 999 {
+        return None;
+    }
+    let date = excel_serial_from_date(year as i32, month as i32, day as i32)?;
+    let seconds = hour as f64 * 3600.0
+        + minute as f64 * 60.0
+        + second as f64
+        + milliseconds as f64 / 1000.0;
+    Some(date + seconds / 86_400.0)
+}
+
+fn utc_excel_serial_now() -> f64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    unix / 86_400.0 + 25_569.0
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLocalTime(system_time: *mut WinSystemTime);
+}
+
+#[cfg(windows)]
+fn current_local_excel_serial() -> f64 {
+    let mut local = WinSystemTime::default();
+    unsafe {
+        GetLocalTime(&mut local);
+    }
+    excel_serial_from_local_components(
+        local.year,
+        local.month,
+        local.day,
+        local.hour,
+        local.minute,
+        local.second,
+        local.milliseconds,
+    )
+    .unwrap_or_else(utc_excel_serial_now)
+}
+
+#[cfg(not(windows))]
+fn current_local_excel_serial() -> f64 {
+    // 非 Windows 构建暂用 UTC；Windows 桌面版本使用系统本地时间。
+    utc_excel_serial_now()
 }
 
 fn excel_serial_from_date(year: i32, month: i32, day: i32) -> Option<f64> {
@@ -8039,3 +8110,19 @@ mod formula_engine_benchmark_tests {
         println!("incremental recalc: {INCREMENTAL_ITERS} iterations over {ROWS} values in {incremental_elapsed:?}");
     }
 }
+
+#[cfg(test)]
+mod local_datetime_tests {
+    use super::{excel_serial_from_date, excel_serial_from_local_components};
+
+    #[test]
+    fn local_datetime_components_preserve_excel_date_and_fractional_time() {
+        let date = excel_serial_from_date(2026, 12, 29).unwrap();
+        let serial = excel_serial_from_local_components(2026, 12, 29, 6, 30, 0, 500).unwrap();
+        let expected_fraction = 23_400.5 / 86_400.0;
+        assert!((serial - date - expected_fraction).abs() < 1e-12);
+        assert!(excel_serial_from_local_components(2026, 12, 29, 24, 0, 0, 0).is_none());
+        assert!(excel_serial_from_local_components(2026, 12, 29, 0, 60, 0, 0).is_none());
+    }
+}
+
