@@ -6384,6 +6384,36 @@ mod extended_formula_function_tests {
     }
 
     #[test]
+    fn subtotal_recalculates_autofilter_visibility_after_filter_column_edits() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, group, amount) in [
+            (0, "分组", "金额"),
+            (1, "A", "10"),
+            (2, "B", "20"),
+        ] {
+            val(&mut w.sheets[s], row, 0, group);
+            val(&mut w.sheets[s], row, 1, amount);
+        }
+        w.sheets[s].auto_filter_range = Some(crate::model::AutoFilterRange {
+            r0: 0, c0: 0, r1: 2, c1: 1,
+        });
+        w.sheets[s].auto_filter_xml = Some(
+            r#"<autoFilter ref="A1:B3"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#.to_string()
+        );
+        formula(&mut w.sheets[s], 3, 1, "=SUBTOTAL(9,B2:B3)");
+
+        recalculate_workbook(&mut w);
+        assert_eq!(w.sheets[s].filtered_rows_hint, HashSet::from([2]));
+        assert_eq!(w.sheets[s].rows[3][1].text, "10");
+
+        w.sheets[s].set_cell_text_preserve_style(2, 0, "A".to_string());
+        recalculate_workbook(&mut w);
+        assert!(w.sheets[s].filtered_rows_hint.is_empty());
+        assert_eq!(w.sheets[s].rows[3][1].text, "30");
+    }
+
+    #[test]
     fn xlookup_xmatch_binary_modes_support_ascending_and_descending_ranges() {
         let mut w = WorkbookData::default();
         let s = make_sheet(&mut w);
