@@ -3408,6 +3408,23 @@ fn derive_autofilter_hidden_rows(
     Ok(hidden)
 }
 
+/// 根据当前单元格值重新计算自动筛选隐藏行；返回可见性集合是否发生变化。
+pub(crate) fn refresh_autofilter_visibility(sheet: &mut SheetData) -> bool {
+    let (Some(range), Some(filter_xml)) =
+        (sheet.auto_filter_range, sheet.auto_filter_xml.as_deref())
+    else {
+        return false;
+    };
+    match derive_autofilter_hidden_rows(sheet, range, filter_xml) {
+        Ok(rows) if rows != sheet.filtered_rows_hint => {
+            sheet.filtered_rows_hint = rows;
+            true
+        }
+        Ok(_) => false,
+        Err(_) => false,
+    }
+}
+
 fn parse_auto_filter_range(reference: &str) -> Option<AutoFilterRange> {
     let (start, end) = reference.split_once(':').unwrap_or((reference, reference));
     let (r0, c0) = parse_excel_coord(start.trim())?;
