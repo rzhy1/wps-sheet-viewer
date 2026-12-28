@@ -6562,7 +6562,7 @@ mod extended_formula_function_tests {
     fn search_supports_excel_wildcards_and_tilde_escapes() {
         let mut wb=WorkbookData::default(); let s=add_sheet(&mut wb,"S");
         for (col, formula) in [
-            (0, "=SEARCH(\"a?c\",\"a😀c\")"),
+            (0, "=SEARCH(\"a??c\",\"a😀c\")"),
             (1, "=SEARCH(\"~*\",\"a*b\")"),
             (2, "=SEARCH(\"b*\",\"abBc\")"),
             (3, "=SEARCH(\"*c\",\"abc\")"),
