@@ -4666,7 +4666,8 @@ where
                 };
                 if at_or_before { lo = mid + 1; } else { hi = mid; }
             }
-            lo.checked_sub(1)?
+            let Some(offset) = lo.checked_sub(1) else { return Ok(None); };
+            offset
         }
         _ => return Ok(None),
     };
@@ -6293,6 +6294,40 @@ mod extended_formula_function_tests {
         assert_eq!(rows[4][0].text, "40");
         assert_eq!(rows[5][0].text, "3");
         assert_eq!(rows[6][0].text, "2");
+    }
+
+    #[test]
+    fn xlookup_xmatch_binary_modes_support_ascending_and_descending_ranges() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (r, key, label) in [(0, "10", "ten"), (1, "20", "twenty"), (2, "30", "thirty"), (3, "40", "forty")] {
+            val(&mut w.sheets[s], r, 0, key);
+            val(&mut w.sheets[s], r, 1, label);
+        }
+        for (r, key, label) in [(0, "40", "forty"), (1, "30", "thirty"), (2, "20", "twenty"), (3, "10", "ten")] {
+            val(&mut w.sheets[s], r, 3, key);
+            val(&mut w.sheets[s], r, 4, label);
+        }
+        formula(&mut w.sheets[s], 0, 6, "=XLOOKUP(25,A1:A4,B1:B4,\"NF\",-1,2)");
+        formula(&mut w.sheets[s], 1, 6, "=XLOOKUP(25,A1:A4,B1:B4,\"NF\",1,2)");
+        formula(&mut w.sheets[s], 2, 6, "=XLOOKUP(30,A1:A4,B1:B4,\"NF\",0,2)");
+        formula(&mut w.sheets[s], 3, 6, "=XLOOKUP(25,D1:D4,E1:E4,\"NF\",-1,-2)");
+        formula(&mut w.sheets[s], 4, 6, "=XLOOKUP(25,D1:D4,E1:E4,\"NF\",1,-2)");
+        formula(&mut w.sheets[s], 5, 6, "=XMATCH(25,A1:A4,-1,2)");
+        formula(&mut w.sheets[s], 6, 6, "=XMATCH(25,A1:A4,1,2)");
+        formula(&mut w.sheets[s], 7, 6, "=XMATCH(25,D1:D4,-1,-2)");
+        formula(&mut w.sheets[s], 8, 6, "=XMATCH(25,D1:D4,1,-2)");
+        recalculate_workbook(&mut w);
+        let rows = &w.sheets[s].rows;
+        assert_eq!(rows[0][6].text, "twenty");
+        assert_eq!(rows[1][6].text, "thirty");
+        assert_eq!(rows[2][6].text, "thirty");
+        assert_eq!(rows[3][6].text, "twenty");
+        assert_eq!(rows[4][6].text, "thirty");
+        assert_eq!(rows[5][6].text, "2");
+        assert_eq!(rows[6][6].text, "3");
+        assert_eq!(rows[7][6].text, "3");
+        assert_eq!(rows[8][6].text, "2");
     }
 
     #[test]
