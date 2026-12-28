@@ -3527,17 +3527,17 @@ fn set_workbook_date1904_xml(xml: &str) -> Result<String, String> {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let event_end = reader.buffer_position() as usize;
-                if e.name().as_ref() == b"workbookPr" {
+                if e.name().as_ref() == "workbookPr" {
                     workbook_pr = Some((event_start, event_end));
                     break;
                 }
-                if e.name().as_ref() == b"workbook" {
+                if e.name().as_ref() == "workbook" {
                     root_end = Some(event_end);
                 }
             }
             Ok(Event::Empty(e)) => {
                 let event_end = reader.buffer_position() as usize;
-                if e.name().as_ref() == b"workbookPr" {
+                if e.name().as_ref() == "workbookPr" {
                     workbook_pr = Some((event_start, event_end));
                     break;
                 }
