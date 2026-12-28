@@ -187,6 +187,7 @@ enum Tok {
     Comma,
     Semicolon,
     Colon,
+    At,
     RefError,
 }
 
@@ -238,6 +239,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
             }
             '&' => {
                 tokens.push(Tok::Amp);
+                i += 1;
+            }
+            '@' => {
+                tokens.push(Tok::At);
                 i += 1;
             }
             '(' => {
@@ -1242,8 +1247,43 @@ impl<'a> Evaluator<'a> {
                     Err(e) => FVal::Err(e),
                 })
             }
+            Some(Tok::At) => self.parse_implicit_intersection(t, p),
             _ => self.parse_primary(t, p),
         }
+    }
+
+    /// Evaluate Excel's explicit implicit-intersection operator for a direct reference.
+    /// A vertical range intersects the formula row; a horizontal range intersects its column;
+    /// a rectangular range intersects at the formula cell. Non-intersecting references return #VALUE!.
+    fn parse_implicit_intersection(&mut self, tokens: &[Tok], pos: &mut usize) -> Result<FVal, FormulaError> {
+        *pos += 1; // consume @
+        let reference_pos = *pos;
+        if let Some((sheet_idx, start, end, consumed)) =
+            self.parse_reference_range_tokens(tokens, reference_pos, self.current_sheet_idx)
+        {
+            *pos += consumed;
+            let Some((_, formula_row, formula_col)) = self.current_formula else {
+                return Ok(FVal::Err("#VALUE!"));
+            };
+            let row_in_range = (start.0..=end.0).contains(&formula_row);
+            let col_in_range = (start.1..=end.1).contains(&formula_col);
+            let target = if row_in_range && col_in_range {
+                Some((formula_row, formula_col))
+            } else if start.1 == end.1 && row_in_range {
+                Some((formula_row, start.1))
+            } else if start.0 == end.0 && col_in_range {
+                Some((start.0, formula_col))
+            } else {
+                None
+            };
+            self.register_dynamic_range_dependency(sheet_idx, start, end);
+            return Ok(match target {
+                Some((row, col)) => self.eval_cell(sheet_idx, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col)),
+                None => FVal::Err("#VALUE!"),
+            });
+        }
+        self.parse_unary(tokens, pos)
     }
 
     fn parse_primary(&mut self, t: &[Tok], p: &mut usize) -> Result<FVal, FormulaError> {
@@ -6054,6 +6094,27 @@ mod extended_formula_function_tests {
         assert!((row[4].text.parse::<f64>().unwrap()-1.002739726).abs()<1e-8);
         assert_eq!(row[5].text,"1");
     }
+    #[test]
+    fn explicit_implicit_intersection_uses_formula_row_and_column() {
+        let mut w=WorkbookData::default();
+        let s=make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        val(&mut w.sheets[s], 0, 1, "40");
+        val(&mut w.sheets[s], 0, 2, "50");
+        formula(&mut w.sheets[s], 1, 3, "=@A1:A3");
+        formula(&mut w.sheets[s], 2, 3, "=@A:A");
+        formula(&mut w.sheets[s], 0, 3, "=@A1:C1");
+        formula(&mut w.sheets[s], 4, 3, "=@A1:A3");
+        recalculate_workbook(&mut w);
+        let rows=&w.sheets[s].rows;
+        assert_eq!(rows[1][3].text, "20");
+        assert_eq!(rows[2][3].text, "30");
+        assert_eq!(rows[0][3].text, "10");
+        assert_eq!(rows[4][3].text, "#VALUE!");
+    }
+
     #[test]
     fn subtotal_101_series_excludes_manually_hidden_rows() {
         let mut w=WorkbookData::default();
