@@ -1037,7 +1037,13 @@ impl<'a> Evaluator<'a> {
             let previous_formula = self.current_formula;
             self.current_sheet_idx = sheet_idx;
             self.current_formula = Some(key);
+            // Each referenced cell starts a new formula parse. Do not count the
+            // caller's active parser frames as parser nesting in the dependency.
+            // Dependency recursion has its own visiting-set depth guard.
+            let previous_parse_depth = self.parse_depth;
+            self.parse_depth = 0;
             let res = self.eval_formula_str(&formula);
+            self.parse_depth = previous_parse_depth;
             self.current_sheet_idx = previous_sheet;
             self.current_formula = previous_formula;
             self.visiting.remove(&key);
