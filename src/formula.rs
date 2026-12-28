@@ -7360,3 +7360,64 @@ mod formula_operator_recursion_guard_tests {
         assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("幂运算")));
     }
 }
+
+#[cfg(test)]
+mod formula_engine_benchmark_tests {
+    use super::{
+        recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, tokenize,
+        ChangeKind, FormulaDependencyGraph,
+    };
+    use crate::model::{SheetData, WorkbookData};
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    /// 手动性能基准：cargo test --release formula_engine_microbench -- --ignored --nocapture
+    /// 该测试不参与 CI，避免不同 runner 的性能差异造成不稳定断言。
+    #[test]
+    #[ignore = "manual performance benchmark; run explicitly in release mode"]
+    fn formula_engine_microbench() {
+        const ROWS: usize = 5_000;
+        const TOKENIZE_ITERS: usize = 20_000;
+        const FULL_RECALC_ITERS: usize = 10;
+        const INCREMENTAL_ITERS: usize = 100;
+
+        let formula_text = "SUM(A1:A5000)+AVERAGE(A1:A5000)";
+        let start = Instant::now();
+        for _ in 0..TOKENIZE_ITERS {
+            black_box(tokenize(black_box(formula_text)).expect("benchmark formula tokenizes"));
+        }
+        let tokenize_elapsed = start.elapsed();
+
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Bench".into();
+        for row in 0..ROWS {
+            sheet.set_cell_text_preserve_style(row, 0, ((row + 1) as i64).to_string());
+        }
+        sheet.set_cell_text_preserve_style(ROWS, 0, format!("={formula_text}"));
+        sheet.formulas.insert((ROWS, 0), format!("={formula_text}"));
+        workbook.sheets.push(sheet);
+
+        let mut graph = FormulaDependencyGraph::default();
+        let start = Instant::now();
+        for _ in 0..FULL_RECALC_ITERS {
+            recalculate_workbook_with_graph(&mut workbook, &mut graph);
+            black_box(&workbook.sheets[0].rows[ROWS][0].text);
+        }
+        let full_elapsed = start.elapsed();
+
+        let start = Instant::now();
+        for iteration in 0..INCREMENTAL_ITERS {
+            workbook.sheets[0].set_cell_text_preserve_style(0, 0, (iteration + 1).to_string());
+            recalculate_workbook_incremental_with_kind(
+                &mut workbook, &mut graph, 0, 0, 0, ChangeKind::Value,
+            );
+            black_box(&workbook.sheets[0].rows[ROWS][0].text);
+        }
+        let incremental_elapsed = start.elapsed();
+
+        println!("tokenize: {TOKENIZE_ITERS} iterations in {tokenize_elapsed:?}");
+        println!("full recalc: {FULL_RECALC_ITERS} iterations over {ROWS} values in {full_elapsed:?}");
+        println!("incremental recalc: {INCREMENTAL_ITERS} iterations over {ROWS} values in {incremental_elapsed:?}");
+    }
+}
