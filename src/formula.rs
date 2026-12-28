@@ -6566,6 +6566,8 @@ mod extended_formula_function_tests {
             (3, "=SEARCH(\"*c\",\"abc\")"),
             (4, "=SEARCH(\"~?\",\"a?b\")"),
             (5, "=SEARCH(\"x~\",\"ax~\")"),
+            (6, "=SEARCH(\"~a\",\"x~a\")"),
+            (7, "=SEARCH(\"~~\",\"x~y\")"),
         ] {
             set_formula(&mut wb.sheets[s],0,col,formula);
         }
@@ -6577,6 +6579,8 @@ mod extended_formula_function_tests {
         assert_eq!(row[3].text,"1");
         assert_eq!(row[4].text,"2");
         assert_eq!(row[5].text,"2");
+        assert_eq!(row[6].text,"2");
+        assert_eq!(row[7].text,"2");
     }
 
     #[test]
