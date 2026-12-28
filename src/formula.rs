@@ -8272,6 +8272,57 @@ mod formula_engine_benchmark_tests {
 }
 
 #[cfg(test)]
+mod iterative_calculation_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn enabled_iteration_converges_circular_formulas_to_delta() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        set_formula(&mut sheet, 0, 0, "=(B1+1)/2");
+        set_formula(&mut sheet, 0, 1, "=(A1+1)/2");
+        workbook.sheets.push(sheet);
+        workbook.risk_info.iterate_enabled = true;
+        workbook.risk_info.iterate_count = 100;
+        workbook.risk_info.iterate_delta = 0.001;
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+
+        let a = workbook.sheets[0].rows[0][0].text.parse::<f64>().unwrap();
+        let b = workbook.sheets[0].rows[0][1].text.parse::<f64>().unwrap();
+        assert!((a - 1.0).abs() <= 0.001, "A1 did not converge: {a}");
+        assert!((b - 1.0).abs() <= 0.001, "B1 did not converge: {b}");
+    }
+
+    #[test]
+    fn iteration_respects_maximum_iteration_count_for_divergent_cycles() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        set_formula(&mut sheet, 0, 0, "=B1+1");
+        set_formula(&mut sheet, 0, 1, "=A1+1");
+        workbook.sheets.push(sheet);
+        workbook.risk_info.iterate_enabled = true;
+        workbook.risk_info.iterate_count = 3;
+        workbook.risk_info.iterate_delta = 0.001;
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "6");
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+    }
+}
+
+#[cfg(test)]
 mod local_datetime_tests {
     use super::{excel_serial_from_date, excel_serial_from_local_components};
 
