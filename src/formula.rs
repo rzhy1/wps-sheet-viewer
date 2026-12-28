@@ -1267,7 +1267,9 @@ impl<'a> Evaluator<'a> {
             };
             let row_in_range = (start.0..=end.0).contains(&formula_row);
             let col_in_range = (start.1..=end.1).contains(&formula_col);
-            let target = if row_in_range && col_in_range {
+            let target = if start == end {
+                Some(start)
+            } else if row_in_range && col_in_range {
                 Some((formula_row, formula_col))
             } else if start.1 == end.1 && row_in_range {
                 Some((formula_row, start.1))
@@ -6106,6 +6108,7 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s], 1, 3, "=@A1:A3");
         formula(&mut w.sheets[s], 2, 3, "=@A:A");
         formula(&mut w.sheets[s], 4, 3, "=@A1:A3");
+        formula(&mut w.sheets[s], 5, 3, "=@A1");
         let mut other = SheetData::default();
         other.name = "Other".into();
         w.sheets.push(other);
@@ -6115,6 +6118,7 @@ mod extended_formula_function_tests {
         assert_eq!(rows[1][3].text, "20");
         assert_eq!(rows[2][3].text, "30");
         assert_eq!(rows[4][3].text, "#VALUE!");
+        assert_eq!(rows[5][3].text, "10");
         assert_eq!(w.sheets[1].rows[0][1].text, "40");
     }
 
