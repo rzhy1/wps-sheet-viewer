@@ -6302,6 +6302,27 @@ mod extended_formula_function_tests {
     }
 
     #[test]
+    fn subtotal_always_excludes_autofiltered_rows_and_101_series_also_excludes_manual_hiding() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        w.sheets[s].hidden_rows_hint.insert(1);
+        w.sheets[s].filtered_rows_hint.insert(2);
+        formula(&mut w.sheets[s], 3, 0, "=SUBTOTAL(9,A1:A3)");
+        formula(&mut w.sheets[s], 4, 0, "=SUBTOTAL(109,A1:A3)");
+        formula(&mut w.sheets[s], 5, 0, "=SUBTOTAL(3,A1:A3)");
+        formula(&mut w.sheets[s], 6, 0, "=SUBTOTAL(103,A1:A3)");
+        recalculate_workbook(&mut w);
+        let rows = &w.sheets[s].rows;
+        assert_eq!(rows[3][0].text, "30");
+        assert_eq!(rows[4][0].text, "10");
+        assert_eq!(rows[5][0].text, "2");
+        assert_eq!(rows[6][0].text, "1");
+    }
+
+    #[test]
     fn xlookup_xmatch_binary_modes_support_ascending_and_descending_ranges() {
         let mut w = WorkbookData::default();
         let s = make_sheet(&mut w);
