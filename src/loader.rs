@@ -3867,7 +3867,7 @@ fn set_workbook_iterative_calc_xml(
             if let Some(attribute_start) = tag.find(&needle) {
                 let value_start = attribute_start + needle.len();
                 let quote = tag.as_bytes().get(value_start).copied()
-                    .filter(|ch| *ch == b'"' || *ch == b'\\'')
+                    .filter(|ch| *ch == b'"' || *ch == b'\'')
                     .ok_or_else(|| format!("calcPr {name} 属性格式无效"))? as char;
                 let value_end = tag[value_start + 1..].find(quote)
                     .map(|offset| value_start + 1 + offset)
