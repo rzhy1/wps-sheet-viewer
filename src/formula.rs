@@ -217,6 +217,11 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
                 tokens.push(Tok::RefError);
                 i += 5;
             }
+            '#' => {
+                return Err(FormulaError::Unsupported {
+                    feature: "动态数组溢出引用运算符 # 尚未实现".to_string(),
+                });
+            }
             '+' => {
                 tokens.push(Tok::Plus);
                 i += 1;
@@ -7348,6 +7353,12 @@ mod extended_text_format_tests {
 #[cfg(test)]
 mod formula_operator_recursion_guard_tests {
     use super::{tokenize, FormulaError};
+
+    #[test]
+    fn spill_reference_operator_reports_explicit_unsupported_diagnostic() {
+        let error = tokenize("A1#").expect_err("spill reference is not implemented yet");
+        assert!(matches!(error, FormulaError::Unsupported { feature } if feature.contains("溢出引用运算符")));
+    }
 
     #[test]
     fn unary_operator_chain_is_bounded_without_parentheses() {
