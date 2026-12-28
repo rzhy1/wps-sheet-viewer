@@ -4219,6 +4219,46 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
     }
 }
 
+fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
+    let mut reader = XmlReader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) | Ok(Event::Empty(element))
+                if element.name().as_ref() == b"calcPr" =>
+            {
+                let mut iterate_enabled = false;
+                let mut iterate_count = 0u32;
+                let mut iterate_delta = 0.0f64;
+                for attribute in element.attributes().flatten() {
+                    let value = attribute
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .ok()?
+                        .into_owned();
+                    match attribute.key.as_ref() {
+                        b"iterate" => {
+                            iterate_enabled = matches!(
+                                value.trim().to_ascii_lowercase().as_str(),
+                                "1" | "true"
+                            );
+                        }
+                        b"iterateCount" => {
+                            iterate_count = value.trim().parse().unwrap_or(0);
+                        }
+                        b"iterateDelta" => {
+                            iterate_delta = value.trim().parse().unwrap_or(0.0);
+                        }
+                        _ => {}
+                    }
+                }
+                return Some((iterate_enabled, iterate_count, iterate_delta));
+            }
+            Ok(Event::Eof) => return None,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
 fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     let Ok(file) = File::open(path) else {
         workbook.risk_info.metadata_scan_incomplete = true;
@@ -4230,6 +4270,14 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
         workbook.risk_info.notes.push("原始 OOXML 容器无法读取，元数据风险扫描不完整。".to_string());
         return;
     };
+
+    if let Some(workbook_xml) = read_zip_string(&mut archive, "xl/workbook.xml") {
+        if let Some((enabled, count, delta)) = parse_workbook_calc_properties(&workbook_xml) {
+            workbook.risk_info.iterate_enabled = enabled;
+            workbook.risk_info.iterate_count = count;
+            workbook.risk_info.iterate_delta = delta;
+        }
+    }
 
     let mut names = HashSet::new();
     for name in archive.file_names() {
