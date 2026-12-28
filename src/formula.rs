@@ -53,6 +53,13 @@ impl FVal {
     }
 }
 
+fn is_subtotal_formula(formula: &str) -> bool {
+    let formula = formula.trim().trim_start_matches('=').trim();
+    let formula = formula.strip_prefix("_xlfn.").unwrap_or(formula);
+    let function_name = formula.split_once('(').map(|(name, _)| name.trim()).unwrap_or(formula);
+    function_name.eq_ignore_ascii_case("SUBTOTAL")
+}
+
 fn parse_excel_number(input: &str) -> Option<f64> {
     let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
@@ -2375,7 +2382,11 @@ impl<'a> Evaluator<'a> {
                     for (row, col) in coords {
                         // 1–11 始终排除自动筛选隐藏行；101–111 另外排除手动隐藏行。
                         if filtered_rows.contains(&row)
-                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row))
+                            || sheet.formulas.get(&(row, col)).is_some_and(|formula| is_subtotal_formula(formula))
+                        {
+                            continue;
+                        }
                         match self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col)) {
                             FVal::Num(number) => nums.push(number),
@@ -2413,7 +2424,11 @@ impl<'a> Evaluator<'a> {
                     let coords = SparseRangeIter::new(&sheet.rows, &sheet.formulas, *start, *end);
                     for (row, col) in coords {
                         if filtered_rows.contains(&row)
-                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row)) { continue; }
+                            || (exclude_hidden_rows && manually_hidden_rows.contains(&row))
+                            || sheet.formulas.get(&(row, col)).is_some_and(|formula| is_subtotal_formula(formula))
+                        {
+                            continue;
+                        }
                         let value = self.eval_cell(*sheet_idx, row, col)
                             .unwrap_or_else(|_| self.raw_cell_to_fval(*sheet_idx, row, col));
                         if !matches!(value, FVal::Empty) { values.push(value); }
@@ -6320,6 +6335,23 @@ mod extended_formula_function_tests {
         assert_eq!(rows[4][0].text, "10");
         assert_eq!(rows[5][0].text, "2");
         assert_eq!(rows[6][0].text, "1");
+    }
+
+    #[test]
+    fn subtotal_ignores_nested_subtotal_formulas_in_referenced_ranges() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        formula(&mut w.sheets[s], 3, 0, "=SUBTOTAL(9,A1:A3)");
+        formula(&mut w.sheets[s], 4, 0, "=SUBTOTAL(9,A1:A4)");
+        formula(&mut w.sheets[s], 5, 0, "=SUBTOTAL(3,A1:A4)");
+        recalculate_workbook(&mut w);
+        let rows = &w.sheets[s].rows;
+        assert_eq!(rows[3][0].text, "60");
+        assert_eq!(rows[4][0].text, "60");
+        assert_eq!(rows[5][0].text, "3");
     }
 
     #[test]
