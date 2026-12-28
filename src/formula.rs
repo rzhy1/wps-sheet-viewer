@@ -113,7 +113,7 @@ fn search_wildcard_match_prefix(pattern: &str, source: &[char]) -> bool {
     let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '~' {
-            if chars.peek().is_some_and(|next| matches!(next, '*' | '?' | '~')) {
+            if chars.peek().is_some_and(|next| matches!(*next, '*' | '?' | '~')) {
                 let next = chars.next().unwrap_or('~');
                 for lowered in next.to_lowercase() {
                     tokens.push((0, lowered));
