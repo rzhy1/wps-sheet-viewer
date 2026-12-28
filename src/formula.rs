@@ -61,8 +61,7 @@ fn parse_excel_number(input: &str) -> Option<f64> {
         text.remove(0);
         text = text.trim_start().to_string();
     } else if text.chars().last().is_some_and(|ch| currency.contains(&ch)) {
-        text.pop();
-        text = text.trim_end().to_string();
+        return None;
     }
     if text.chars().any(|ch| currency.contains(&ch)) { return None; }
     let percent = text.ends_with('%');
