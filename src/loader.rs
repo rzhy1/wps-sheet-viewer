@@ -6749,7 +6749,7 @@ mod tests {
         let wb = WorkbookData {
             file_name: "date1904.xlsx".to_string(),
             source_format: SourceFormat::Xlsx,
-            risk_info: WorkbookRiskInfo::default(),
+            risk_info: WorkbookRiskInfo { date1904: true, ..Default::default() },
             sheets: vec![SheetData {
                 rows: vec![vec![date]],
                 col_count: 1,
@@ -6759,6 +6759,15 @@ mod tests {
         let out = temp_test_path("date1904_roundtrip.xlsx");
         let layouts = vec![SheetLayoutState::from_sheet(&wb.sheets[0])];
         save_workbook_xlsx_safe(&wb, &layouts, &out, false).unwrap();
+        let file = File::open(&out).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let workbook_xml = read_zip_string(&mut archive, "xl/workbook.xml").unwrap();
+        assert!(
+            workbook_xml.contains("date1904=\\"1\\""),
+            "1904 date system flag was not preserved: {workbook_xml}"
+        );
+        drop(archive);
+
         let reopened = load_spreadsheet(&out).unwrap();
         assert_eq!(reopened.sheets[0].rows[0][0].text, "1905-03-24");
         assert_eq!(reopened.sheets[0].rows[0][0].date_serial, Some(1910.0));
