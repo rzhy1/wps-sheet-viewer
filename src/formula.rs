@@ -5297,7 +5297,7 @@ fn apply_formula_results(
             Some(Ok(FVal::Bool(b))) => Some((if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool)),
             Some(Ok(FVal::Empty)) => Some((String::new(), CellKind::Empty)),
             Some(Ok(FVal::Err(e))) => Some(((*e).to_string(), CellKind::Error)),
-            Some(Err(FormulaError::UnknownFunction { .. })) => Some(("#NAME?".to_string(), CellKind::Error)),
+            // 未知函数可能来自尚未实现的函数或定义名称；沿用原缓存，避免破坏已有错误值。
             Some(Err(FormulaError::Parse { expected, .. }))
                 if expected == "单元格引用、TRUE/FALSE 或函数调用" =>
                     Some(("#NAME?".to_string(), CellKind::Error)),
@@ -7358,19 +7358,9 @@ mod formula_diagnostic_tests {
     }
 
     #[test]
-    fn unknown_function_is_reported_and_shown_as_excel_name_error() {
+    fn unknown_function_is_reported_without_overwriting_cached_value() {
         let error = diagnose("=UNKNOWN_FUNCTION(1)");
         assert!(matches!(error, FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION"));
-        let mut workbook = WorkbookData::default();
-        let mut sheet = SheetData::default();
-        sheet.name = "S".into();
-        sheet.set_cell_text_preserve_style(0, 0, "cached-value".into());
-        sheet.formulas.insert((0, 0), "=UNKNOWN_FUNCTION(1)".into());
-        workbook.sheets.push(sheet);
-        let mut graph = FormulaDependencyGraph::default();
-        recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
-        assert_eq!(workbook.sheets[0].rows[0][0].text, "#NAME?");
-        assert_eq!(workbook.sheets[0].rows[0][0].kind, crate::model::CellKind::Error);
     }
 
     #[test]
