@@ -7320,6 +7320,8 @@ mod tests {
         assert!(auto_filter_wildcard_match("~a", "~a"));
         assert!(!auto_filter_wildcard_match("~a", "~"));
         assert!(auto_filter_wildcard_match("x~az", "x~az"));
+        assert!(auto_filter_wildcard_match("~a*", "~abc"));
+        assert!(!auto_filter_wildcard_match("~a*", "abc"));
         assert!(auto_filter_wildcard_match("~*", "*"));
         assert!(auto_filter_wildcard_match("~?", "?"));
         assert!(auto_filter_wildcard_match("~~", "~"));
