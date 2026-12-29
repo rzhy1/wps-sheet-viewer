@@ -3196,10 +3196,21 @@ struct AutoFilterTop10 {
     percent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct AutoFilterDateGroup {
+    year: Option<i32>,
+    month: Option<u32>,
+    day: Option<u32>,
+    hour: Option<u32>,
+    minute: Option<u32>,
+    second: Option<u32>,
+}
+
 #[derive(Default)]
 struct AutoFilterColumnRule {
     col_id: Option<usize>,
     values: Option<HashSet<String>>,
+    date_groups: Vec<AutoFilterDateGroup>,
     include_blanks: bool,
     custom_filters: Vec<(String, String)>,
     custom_and: bool,
@@ -3287,14 +3298,107 @@ fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) ->
     }
 }
 
+fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    if !serial.is_finite() {
+        return None;
+    }
+    let whole_days = serial.floor();
+    if whole_days < i64::MIN as f64 + 25_569.0 || whole_days > i64::MAX as f64 {
+        return None;
+    }
+    // Convert the normalized 1900-system Excel serial to a Gregorian date.
+    // Excel's fictitious 1900-02-29 maps to 1900-02-28, as in its serial timeline.
+    let unix_days = whole_days as i64 - 25_569;
+    let z = unix_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+
+    let fraction = (serial - whole_days).clamp(0.0, 1.0);
+    let seconds_of_day = (fraction * 86_400.0 + 1e-7).floor().clamp(0.0, 86_399.0) as u32;
+    Some((
+        i32::try_from(year).ok()?,
+        u32::try_from(month).ok()?,
+        u32::try_from(day).ok()?,
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+    ))
+}
+
+fn auto_filter_date_group_matches(cell: &CellValue, group: AutoFilterDateGroup) -> bool {
+    if cell.kind != CellKind::Date {
+        return false;
+    }
+    let Some(serial) = cell.date_serial else {
+        return false;
+    };
+    let Some((year, month, day, hour, minute, second)) = auto_filter_date_parts(serial) else {
+        return false;
+    };
+    group.year.is_none_or(|value| value == year)
+        && group.month.is_none_or(|value| value == month)
+        && group.day.is_none_or(|value| value == day)
+        && group.hour.is_none_or(|value| value == hour)
+        && group.minute.is_none_or(|value| value == minute)
+        && group.second.is_none_or(|value| value == second)
+}
+
+fn parse_auto_filter_date_group(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<AutoFilterDateGroup> {
+    let grouping = auto_filter_attribute(e, b"dateTimeGrouping")?;
+    if !matches!(grouping.as_str(), "year" | "month" | "day" | "hour" | "minute" | "second") {
+        return None;
+    }
+    let parse = |name: &[u8]| -> Option<Option<u32>> {
+        auto_filter_attribute(e, name)
+            .map(|value| value.parse::<u32>().ok())
+            .map(|value| value.filter(|value| *value <= 9_999))
+    };
+    let year = parse(b"year")?.map(i32::try_from).transpose().ok()?;
+    let month = parse(b"month")?;
+    let day = parse(b"day")?;
+    let hour = parse(b"hour")?;
+    let minute = parse(b"minute")?;
+    let second = parse(b"second")?;
+    if month.is_some_and(|value| !(1..=12).contains(&value))
+        || day.is_some_and(|value| !(1..=31).contains(&value))
+        || hour.is_some_and(|value| value > 23)
+        || minute.is_some_and(|value| value > 59)
+        || second.is_some_and(|value| value > 59)
+    {
+        return None;
+    }
+    if year.is_none() && month.is_none() && day.is_none()
+        && hour.is_none() && minute.is_none() && second.is_none()
+    {
+        return None;
+    }
+    Some(AutoFilterDateGroup { year, month, day, hour, minute, second })
+}
+
 fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnRule) -> bool {
     let is_blank = cell.is_none_or(|value| value.kind == CellKind::Empty || value.text.is_empty());
-    if let Some(values) = &rule.values {
+    if rule.values.is_some() || !rule.date_groups.is_empty() {
         if is_blank {
             return rule.include_blanks;
         }
-        let actual = cell.map(|value| value.text.as_str()).unwrap_or_default();
-        return values.iter().any(|value| value.eq_ignore_ascii_case(actual));
+        let Some(cell) = cell else {
+            return rule.include_blanks;
+        };
+        let value_match = rule.values.as_ref().is_some_and(|values| {
+            values.iter().any(|value| value.eq_ignore_ascii_case(&cell.text))
+        });
+        let date_match = rule.date_groups.iter()
+            .any(|group| auto_filter_date_group_matches(cell, *group));
+        return value_match || date_match;
     }
     if !rule.custom_filters.is_empty() {
         let empty_cell = CellValue::default();
@@ -3428,7 +3532,16 @@ fn derive_autofilter_hidden_rows(
                             }
                         }
                     }
-                    "dynamicFilter" | "colorFilter" | "iconFilter" | "dateGroupItem" => {
+                    "dateGroupItem" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            if let Some(group) = parse_auto_filter_date_group(&e) {
+                                rule.date_groups.push(group);
+                            } else {
+                                rule.unsupported = true;
+                            }
+                        }
+                    }
+                    "dynamicFilter" | "colorFilter" | "iconFilter" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             rule.unsupported = true;
                         }
@@ -3450,7 +3563,7 @@ fn derive_autofilter_hidden_rows(
         let Some(col_id) = rule.col_id else {
             return Err("自动筛选列缺少有效 colId".to_string());
         };
-        let condition_count = (if rule.values.is_some() { 1 } else { 0 })
+        let condition_count = (if rule.values.is_some() || !rule.date_groups.is_empty() { 1 } else { 0 })
             + (if !rule.custom_filters.is_empty() { 1 } else { 0 })
             + (if rule.top10.is_some() { 1 } else { 0 });
         if col_id > range.c1 - range.c0 || rule.unsupported || condition_count != 1 {
@@ -7418,6 +7531,45 @@ mod tests {
         assert_eq!(
             derive_autofilter_hidden_rows(&sheet, range, top_one).unwrap(),
             HashSet::from([2])
+        );
+    }
+
+    #[test]
+    fn autofilter_date_group_filters_match_date_and_time_components() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue {
+                text: "2025-12-09 12:30:15".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0 + (12.0 * 3_600.0 + 30.0 * 60.0 + 15.0) / 86_400.0),
+            }],
+            vec![CellValue {
+                text: "2025-12-09 12:30:16".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0 + (12.0 * 3_600.0 + 30.0 * 60.0 + 16.0) / 86_400.0),
+            }],
+            vec![CellValue {
+                text: "2025-01-01".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(45_658.0),
+            }],
+            vec![CellValue::infer_from_text("not a date".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+        let day = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" day="9" dateTimeGrouping="day"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, day).unwrap(),
+            HashSet::from([3, 4])
+        );
+
+        let second = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" day="9" hour="12" minute="30" second="15" dateTimeGrouping="second"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, second).unwrap(),
+            HashSet::from([2, 3, 4])
         );
     }
 
