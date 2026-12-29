@@ -3885,8 +3885,9 @@ fn set_workbook_iterative_calc_xml(
     output.insert_str(
         insert_at,
         &format!(
-            "<calcPr iterate=\"{}\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>"
-        ).replace("{}", if iterate_enabled { "1" } else { "0" }),
+            "<calcPr iterate=\"{}\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>",
+            if iterate_enabled { "1" } else { "0" }
+        ),
     );
     Ok(output)
 }
