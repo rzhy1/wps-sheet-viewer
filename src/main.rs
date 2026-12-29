@@ -2020,7 +2020,11 @@ impl ViewerApp {
         let grid_has_focus = self.grid_focus_id.is_some_and(|id| {
             ui.ctx().memory(|memory| memory.focused() == Some(id))
         });
-        if self.editing_cell.is_some() || !grid_has_focus {
+        // egui 的滚动区域/画布焦点在部分点击路径下可能未能保持为 focused ID，
+        // 但这时只要没有文本输入控件正在接收键盘输入，就应允许表格快捷键工作。
+        // 若公式栏、查找框等文本控件有焦点且网格本身没有焦点，则交还其原生复制粘贴。
+        let text_input_has_focus = ui.ctx().egui_wants_keyboard_input();
+        if self.editing_cell.is_some() || (text_input_has_focus && !grid_has_focus) {
             return;
         }
         if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
