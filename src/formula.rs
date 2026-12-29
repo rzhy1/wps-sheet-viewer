@@ -8307,22 +8307,29 @@ mod iterative_calculation_tests {
     }
 
     #[test]
-    fn iteration_respects_maximum_iteration_count_for_divergent_cycles() {
-        let mut workbook = WorkbookData::default();
-        let mut sheet = SheetData::default();
-        sheet.name = "Sheet1".to_string();
-        set_formula(&mut sheet, 0, 0, "=B1+1");
-        set_formula(&mut sheet, 0, 1, "=A1+1");
-        workbook.sheets.push(sheet);
-        workbook.risk_info.iterate_enabled = true;
-        workbook.risk_info.iterate_count = 3;
-        workbook.risk_info.iterate_delta = 0.001;
+    fn iteration_respects_maximum_count_and_is_independent_of_insertion_order() {
+        for reverse_insertion in [false, true] {
+            let mut workbook = WorkbookData::default();
+            let mut sheet = SheetData::default();
+            sheet.name = "Sheet1".to_string();
+            if reverse_insertion {
+                set_formula(&mut sheet, 0, 1, "=A1+1");
+                set_formula(&mut sheet, 0, 0, "=B1+1");
+            } else {
+                set_formula(&mut sheet, 0, 0, "=B1+1");
+                set_formula(&mut sheet, 0, 1, "=A1+1");
+            }
+            workbook.sheets.push(sheet);
+            workbook.risk_info.iterate_enabled = true;
+            workbook.risk_info.iterate_count = 3;
+            workbook.risk_info.iterate_delta = 0.001;
 
-        let mut graph = FormulaDependencyGraph::default();
-        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+            let mut graph = FormulaDependencyGraph::default();
+            recalculate_workbook_with_graph(&mut workbook, &mut graph);
 
-        assert_eq!(workbook.sheets[0].rows[0][0].text, "6");
-        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+            assert_eq!(workbook.sheets[0].rows[0][0].text, "6");
+            assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+        }
     }
 }
 
