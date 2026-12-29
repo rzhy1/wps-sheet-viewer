@@ -3814,6 +3814,7 @@ fn set_workbook_date1904_xml(xml: &str) -> Result<String, String> {
 
 fn set_workbook_iterative_calc_xml(
     xml: &str,
+    iterate_enabled: bool,
     iterate_count: u32,
     iterate_delta: f64,
 ) -> Result<String, String> {
@@ -3855,7 +3856,7 @@ fn set_workbook_iterative_calc_xml(
             .ok_or_else(|| "calcPr 标签不完整".to_string())?;
         let mut tag = output[start..=tag_end].to_string();
         for (name, value) in [
-            ("iterate", "1".to_string()),
+            ("iterate", if iterate_enabled { "1" } else { "0" }.to_string()),
             ("iterateCount", count.to_string()),
             ("iterateDelta", delta.to_string()),
         ] {
@@ -3884,8 +3885,8 @@ fn set_workbook_iterative_calc_xml(
     output.insert_str(
         insert_at,
         &format!(
-            "<calcPr iterate=\"1\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>"
-        ),
+            "<calcPr iterate=\"{}\" iterateCount=\"{count}\" iterateDelta=\"{delta}\"/>"
+        ).replace("{}", if iterate_enabled { "1" } else { "0" }),
     );
     Ok(output)
 }
@@ -3893,11 +3894,12 @@ fn set_workbook_iterative_calc_xml(
 /// 保留源工作簿的循环引用迭代设置，并恢复到导出的 workbook.xml。
 fn restore_iterative_calc_properties(
     path: &Path,
+    settings_present: bool,
     iterate_enabled: bool,
     iterate_count: u32,
     iterate_delta: f64,
 ) -> Result<(), String> {
-    if !iterate_enabled {
+    if !settings_present {
         return Ok(());
     }
     let source = File::open(path).map_err(|e| format!("重新打开临时 XLSX 失败: {e}"))?;
@@ -3916,7 +3918,7 @@ fn restore_iterative_calc_properties(
         entry.read_to_end(&mut data).map_err(|e| format!("读取 XLSX 部件 [{name}] 失败: {e}"))?;
         if !is_dir && name == "xl/workbook.xml" {
             let xml = String::from_utf8(data).map_err(|e| format!("workbook.xml 不是 UTF-8: {e}"))?;
-            data = set_workbook_iterative_calc_xml(&xml, iterate_count, iterate_delta)?.into_bytes();
+            data = set_workbook_iterative_calc_xml(&xml, iterate_enabled, iterate_count, iterate_delta)?.into_bytes();
             found_workbook = true;
         }
         if is_dir {
@@ -4345,7 +4347,7 @@ fn restore_zero_padded_numeric_cells(sheet: &mut SheetData, xml: &str) {
     }
 }
 
-fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
+fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, bool, u32, f64)> {
     let mut reader = XmlReader::from_str(xml);
     loop {
         match reader.read_event() {
@@ -4353,6 +4355,7 @@ fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
                 if element.name().as_ref() == "calcPr" =>
             {
                 let mut iterate_enabled = false;
+                let mut iterate_settings_present = false;
                 let mut iterate_count = 0u32;
                 let mut iterate_delta = 0.0f64;
                 for attribute in element.attributes().flatten() {
@@ -4362,21 +4365,24 @@ fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
                         .into_owned();
                     match attribute.key.as_ref() {
                         "iterate" => {
+                            iterate_settings_present = true;
                             iterate_enabled = matches!(
                                 value.trim().to_ascii_lowercase().as_str(),
                                 "1" | "true"
                             );
                         }
                         "iterateCount" => {
+                            iterate_settings_present = true;
                             iterate_count = value.trim().parse().unwrap_or(0);
                         }
                         "iterateDelta" => {
+                            iterate_settings_present = true;
                             iterate_delta = value.trim().parse().unwrap_or(0.0);
                         }
                         _ => {}
                     }
                 }
-                return Some((iterate_enabled, iterate_count, iterate_delta));
+                return Some((iterate_settings_present, iterate_enabled, iterate_count, iterate_delta));
             }
             Ok(Event::Eof) => return None,
             Err(_) => return None,
@@ -4398,7 +4404,8 @@ fn enrich_ooxml_styles_and_risks(path: &Path, workbook: &mut WorkbookData) {
     };
 
     if let Some(workbook_xml) = read_zip_string(&mut archive, "xl/workbook.xml") {
-        if let Some((enabled, count, delta)) = parse_workbook_calc_properties(&workbook_xml) {
+        if let Some((present, enabled, count, delta)) = parse_workbook_calc_properties(&workbook_xml) {
+            workbook.risk_info.iterate_settings_present = present;
             workbook.risk_info.iterate_enabled = enabled;
             workbook.risk_info.iterate_count = count;
             workbook.risk_info.iterate_delta = delta;
@@ -6819,6 +6826,7 @@ pub fn save_workbook_xlsx_safe(
     restore_date1904_workbook_property(&tmp_path, wb.risk_info.date1904)?;
     restore_iterative_calc_properties(
         &tmp_path,
+        wb.risk_info.iterate_settings_present,
         wb.risk_info.iterate_enabled,
         wb.risk_info.iterate_count,
         wb.risk_info.iterate_delta,
@@ -9577,20 +9585,20 @@ mod iterative_calculation_xml_tests {
         let xml = r#"<workbook><sheets/><calcPr calcId="191029" iterate="1" iterateCount="75" iterateDelta="0.0005"/></workbook>"#;
         assert_eq!(
             parse_workbook_calc_properties(xml),
-            Some((true, 75, 0.0005))
+            Some((true, true, 75, 0.0005))
         );
 
         let disabled = r#"<workbook><calcPr iterate="0" iterateCount="50" iterateDelta="0.2"/></workbook>"#;
         assert_eq!(
             parse_workbook_calc_properties(disabled),
-            Some((false, 50, 0.2))
+            Some((true, false, 50, 0.2))
         );
     }
 
     #[test]
     fn writes_iterative_settings_without_dropping_other_calcpr_attributes() {
         let xml = r#"<workbook><sheets/><calcPr calcId="191029" fullCalcOnLoad="1" iterate="0"/></workbook>"#;
-        let output = set_workbook_iterative_calc_xml(xml, 80, 0.00025).unwrap();
+        let output = set_workbook_iterative_calc_xml(xml, true, 80, 0.00025).unwrap();
         assert!(output.contains(r#"calcId="191029""#));
         assert!(output.contains(r#"fullCalcOnLoad="1""#));
         assert!(output.contains(r#"iterate="1""#));
@@ -9599,9 +9607,18 @@ mod iterative_calculation_xml_tests {
     }
 
     #[test]
+    fn preserves_explicitly_disabled_iterative_settings() {
+        let xml = r#"<workbook><sheets/><calcPr iterate="0" iterateCount="25" iterateDelta="0.05"/></workbook>"#;
+        let output = set_workbook_iterative_calc_xml(xml, false, 25, 0.05).unwrap();
+        assert!(output.contains(r#"iterate="0""#));
+        assert!(output.contains(r#"iterateCount="25""#));
+        assert!(output.contains(r#"iterateDelta="0.05""#));
+    }
+
+    #[test]
     fn inserts_calcpr_when_writer_omits_it() {
         let xml = r#"<workbook><sheets/></workbook>"#;
-        let output = set_workbook_iterative_calc_xml(xml, 0, 0.0).unwrap();
+        let output = set_workbook_iterative_calc_xml(xml, true, 0, 0.0).unwrap();
         assert!(output.contains(r#"iterate="1""#));
         assert!(output.contains(r#"iterateCount="100""#));
         assert!(output.contains(r#"iterateDelta="0.001""#));
