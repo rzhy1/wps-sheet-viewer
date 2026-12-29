@@ -15,6 +15,7 @@ eframe = { version = "0.37", default-features = false, features = [
     "web_screen_reader",
     "x11",
 ] }
+arboard = "3.7"
 calamine = "0.40"
 cfb = "0.15"
 csv = "1.3"
