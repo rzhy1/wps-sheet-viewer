@@ -3225,11 +3225,14 @@ fn auto_filter_wildcard_match(pattern: &str, value: &str) -> bool {
     while let Some(ch) = chars.next() {
         if ch == '~' {
             if let Some(next) = chars.next() {
-                tokens.push(if matches!(next, '*' | '?' | '~') {
-                    (0u8, next.to_ascii_lowercase())
+                if matches!(next, '*' | '?' | '~') {
+                    tokens.push((0u8, next.to_ascii_lowercase()));
                 } else {
-                    (0u8, '~')
-                });
+                    // Excel 只把 ~*、~?、~~ 视为转义序列；
+                    // ~ 后跟普通字符时，波浪号和该字符都必须保留。
+                    tokens.push((0u8, '~'));
+                    tokens.push((0u8, next.to_ascii_lowercase()));
+                }
             } else {
                 tokens.push((0u8, '~'));
             }
@@ -7310,6 +7313,31 @@ mod tests {
         let xml = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><filters><filter val="A"/></filters></filterColumn></autoFilter>"#;
         let hidden = derive_autofilter_hidden_rows(&sheet, range, xml).unwrap();
         assert_eq!(hidden, HashSet::from([1, 3]));
+    }
+
+    #[test]
+    fn autofilter_wildcard_tilde_only_escapes_wildcard_metacharacters() {
+        assert!(auto_filter_wildcard_match("~a", "~a"));
+        assert!(!auto_filter_wildcard_match("~a", "~"));
+        assert!(auto_filter_wildcard_match("x~az", "x~az"));
+        assert!(auto_filter_wildcard_match("~*", "*"));
+        assert!(auto_filter_wildcard_match("~?", "?"));
+        assert!(auto_filter_wildcard_match("~~", "~"));
+        assert!(auto_filter_wildcard_match("tail~", "tail~"));
+
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("值".to_string())],
+            vec![CellValue::infer_from_text("~a".to_string())],
+            vec![CellValue::infer_from_text("~".to_string())],
+            vec![CellValue::infer_from_text("a".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 0 };
+        let xml = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><customFilters><customFilter operator="equal" val="~a"/></customFilters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, xml).unwrap(),
+            HashSet::from([2, 3])
+        );
     }
 
     #[test]
