@@ -972,7 +972,7 @@ fn is_known_function_name(name: &str) -> bool {
         "DATEDIF"|"DAYS"|"DAYS360"|"YEARFRAC"|"TIME"|"WEEKDAY"|"WEEKNUM"|"EDATE"|"EOMONTH"|"ISOWEEKNUM"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|
         "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"REPT"|"EXACT"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
         "CLEAN"|"CONCAT"|"CONCATENATE"|"TEXT"|"TEXTJOIN"|"VALUE"|"NUMBERVALUE"|"CHAR"|"CODE"|"UNICHAR"|
-        "UNICODE"|"FIXED"|"ASC"|"DBCS"|"ISERROR"|"ISERR"|"ISNA"|"ISBLANK"|"ISNUMBER"|"ISTEXT"|"ISLOGICAL"|
+        "UNICODE"|"FIXED"|"ASC"|"DBCS"|"FORMULATEXT"|"ISERROR"|"ISERR"|"ISNA"|"ISBLANK"|"ISNUMBER"|"ISTEXT"|"ISLOGICAL"|
         "ISNONTEXT"|"ISEVEN"|"ISODD"|"ISREF"|"ISFORMULA"|"ROW"|"COLUMN"|"ROWS"|"COLUMNS"|
         "OFFSET"|"INDIRECT"|"ADDRESS"|"AND"|"OR"|"NOT"|"XOR"|"TYPE"|"ERROR.TYPE"|"N"|"T"|"NA"|"TRUE"|"FALSE")
 }
@@ -1544,7 +1544,7 @@ impl<'a> Evaluator<'a> {
                         }
                         return Ok(FVal::Err("#VALUE!"));
                     }
-                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
+                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "FORMULATEXT" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
                         let value = self.parse_reference_metadata_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) {
                             return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
@@ -1787,6 +1787,22 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn formula_text_value(&self, sheet_idx: usize, cell: (usize, usize)) -> FVal {
+        let Some(formula) = self.workbook.sheets.get(sheet_idx)
+            .and_then(|sheet| sheet.formulas.get(&cell))
+        else {
+            return FVal::Err("#N/A");
+        };
+        if formula.encode_utf16().count() > 8_192 {
+            return FVal::Err("#N/A");
+        }
+        FVal::Text(if formula.starts_with('=') {
+            formula.clone()
+        } else {
+            format!("={formula}")
+        })
+    }
+
     fn parse_reference_metadata_function(
         &mut self,
         name: &str,
@@ -1823,6 +1839,10 @@ impl<'a> Evaluator<'a> {
                             "ISREF" => FVal::Bool(true),
                             "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(sheet_idx)
                                 .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                            "FORMULATEXT" => {
+                                self.register_dynamic_range_dependency(sheet_idx, start, start);
+                                self.formula_text_value(sheet_idx, start)
+                            },
                             "ROW" => FVal::Num((start.0 + 1) as f64),
                             "COLUMN" => FVal::Num((start.1 + 1) as f64),
                             "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
@@ -1856,6 +1876,7 @@ impl<'a> Evaluator<'a> {
                 "ISREF" => FVal::Bool(true),
                 "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(first_sheet)
                     .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                "FORMULATEXT" => self.formula_text_value(first_sheet, start),
                 "ROW" => FVal::Num((start.0 + 1) as f64),
                 "COLUMN" => FVal::Num((start.1 + 1) as f64),
                 "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
@@ -1928,10 +1949,14 @@ impl<'a> Evaluator<'a> {
         let start = (start_ref.0.min(end_ref.0), start_ref.1.min(end_ref.1));
         let end = (start_ref.0.max(end_ref.0), start_ref.1.max(end_ref.1));
 
+        if name == "FORMULATEXT" {
+            self.register_dynamic_range_dependency(sheet_idx, start, start);
+        }
         match name {
             "ISREF" => Ok(FVal::Bool(true)),
             "ISFORMULA" => Ok(FVal::Bool(self.workbook.sheets.get(sheet_idx)
                 .is_some_and(|sheet| sheet.formulas.contains_key(&start)))),
+            "FORMULATEXT" => Ok(self.formula_text_value(sheet_idx, start)),
             "ROW" => Ok(FVal::Num((start.0 + 1) as f64)),
             "COLUMN" => Ok(FVal::Num((start.1 + 1) as f64)),
             "ROWS" => Ok(FVal::Num((end.0 - start.0 + 1) as f64)),
@@ -3896,6 +3921,28 @@ impl<'a> Evaluator<'a> {
                     "ISNONTEXT"=>FVal::Bool(!matches!(v,FVal::Text(_))),
                     _=>match v.as_num(){Ok(n)=>{let integer=n.trunc() as i128;FVal::Bool(if name=="ISEVEN" {integer%2==0}else{integer%2!=0})},Err(_)=>FVal::Bool(false)}
                 })
+            }
+            "FORMULATEXT" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let (sheet_idx, row, col) = match args.first() {
+                    Some(EvalArg::Range { sheet_idx, start: (row, col), .. }) => (*sheet_idx, *row, *col),
+                    _ => return Ok(FVal::Err("#VALUE!")),
+                };
+                self.register_dynamic_range_dependency(sheet_idx, (row, col), (row, col));
+                let Some(formula) = self.workbook.sheets.get(sheet_idx)
+                    .and_then(|sheet| sheet.formulas.get(&(row, col)))
+                    .cloned()
+                else {
+                    return Ok(FVal::Err("#N/A"));
+                };
+                if formula.encode_utf16().count() > 8_192 {
+                    return Ok(FVal::Err("#N/A"));
+                }
+                Ok(FVal::Text(if formula.starts_with('=') {
+                    formula
+                } else {
+                    format!("={formula}")
+                }))
             }
             "TEXT" => {
                 if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
@@ -6881,6 +6928,29 @@ mod extended_formula_function_tests {
         let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE","FALSE","TRUE"];
         for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
     }
+    #[test]
+    fn formulattext_returns_formula_text_for_referenced_cells() {
+        let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
+        formula(&mut w.sheets[s],0,0,"=1+2");
+        formula(&mut w.sheets[s],0,1,"=FORMULATEXT(A1)");
+        formula(&mut w.sheets[s],0,2,"=FORMULATEXT(A2)");
+        formula(&mut w.sheets[s],0,3,"=FORMULATEXT(A1:A2)");
+        formula(&mut w.sheets[s],0,4,"=FORMULATEXT(\"A1\")");
+        formula(&mut w.sheets[s],0,5,"=FORMULATEXT(F1)");
+        let long_formula = format!("=\"{}\"", "x".repeat(8_191));
+        formula(&mut w.sheets[s],2,0,&long_formula);
+        formula(&mut w.sheets[s],2,1,"=FORMULATEXT(A3)");
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        assert_eq!(row[0].text,"3");
+        assert_eq!(row[1].text,"=1+2");
+        assert_eq!(row[2].text,"#N/A");
+        assert_eq!(row[3].text,"=1+2");
+        assert_eq!(row[4].text,"#VALUE!");
+        assert_eq!(row[5].text,"=FORMULATEXT(F1)");
+        assert_eq!(w.sheets[s].rows[2][1].text,"#N/A");
+    }
+
     #[test]
     fn time_rejects_components_outside_excel_argument_range_and_wraps_valid_values() {
         let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
