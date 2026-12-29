@@ -3189,6 +3189,13 @@ fn excel_column_width_to_pixels(width: f64) -> f64 {
     pixels.clamp(16.0, 480.0)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AutoFilterTop10 {
+    value: f64,
+    top: bool,
+    percent: bool,
+}
+
 #[derive(Default)]
 struct AutoFilterColumnRule {
     col_id: Option<usize>,
@@ -3196,6 +3203,7 @@ struct AutoFilterColumnRule {
     include_blanks: bool,
     custom_filters: Vec<(String, String)>,
     custom_and: bool,
+    top10: Option<AutoFilterTop10>,
     unsupported: bool,
 }
 
@@ -3300,6 +3308,47 @@ fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnR
     is_blank && rule.include_blanks
 }
 
+fn derive_autofilter_top10_rows(
+    sheet: &SheetData,
+    range: AutoFilterRange,
+    col: usize,
+    filter: AutoFilterTop10,
+) -> HashSet<usize> {
+    let mut numeric_rows: Vec<(usize, f64)> = (range.r0.saturating_add(1)..=range.r1)
+        .filter_map(|row| {
+            let cell = sheet.rows.get(row)?.get(col)?;
+            let value = match cell.kind {
+                CellKind::Number => cell.text.trim().parse::<f64>().ok(),
+                CellKind::Date => cell.date_serial.or_else(|| cell.text.trim().parse::<f64>().ok()),
+                _ => None,
+            }?;
+            value.is_finite().then_some((row, value))
+        })
+        .collect();
+    if numeric_rows.is_empty() {
+        return HashSet::new();
+    }
+
+    let requested = if filter.percent {
+        ((numeric_rows.len() as f64 * filter.value / 100.0).ceil() as usize).max(1)
+    } else {
+        (filter.value.ceil() as usize).max(1)
+    };
+    let count = requested.min(numeric_rows.len());
+    numeric_rows.sort_by(|left, right| left.1.total_cmp(&right.1));
+    let threshold = if filter.top {
+        numeric_rows[numeric_rows.len() - count].1
+    } else {
+        numeric_rows[count - 1].1
+    };
+    numeric_rows.into_iter()
+        .filter_map(|(row, value)| {
+            let included = if filter.top { value >= threshold } else { value <= threshold };
+            included.then_some(row)
+        })
+        .collect()
+}
+
 fn derive_autofilter_hidden_rows(
     sheet: &SheetData,
     range: AutoFilterRange,
@@ -3360,7 +3409,23 @@ fn derive_autofilter_hidden_rows(
                             }
                         }
                     }
-                    "dynamicFilter" | "top10" | "colorFilter" | "iconFilter" | "dateGroupItem" => {
+                    "top10" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            let value = auto_filter_attribute(&e, b"val")
+                                .map_or(Some(10.0), |value| value.parse::<f64>().ok())
+                                .filter(|value| value.is_finite() && *value > 0.0);
+                            let top = auto_filter_attribute(&e, b"top")
+                                .is_none_or(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+                            let percent = auto_filter_attribute(&e, b"percent")
+                                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+                            if let Some(value) = value.filter(|value| !percent || *value <= 100.0) {
+                                rule.top10 = Some(AutoFilterTop10 { value, top, percent });
+                            } else {
+                                rule.unsupported = true;
+                            }
+                        }
+                    }
+                    "dynamicFilter" | "colorFilter" | "iconFilter" | "dateGroupItem" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             rule.unsupported = true;
                         }
@@ -3382,21 +3447,36 @@ fn derive_autofilter_hidden_rows(
         let Some(col_id) = rule.col_id else {
             return Err("自动筛选列缺少有效 colId".to_string());
         };
-        if col_id > range.c1 - range.c0 || rule.unsupported
-            || (rule.values.is_some() && !rule.custom_filters.is_empty())
-            || (rule.values.is_none() && rule.custom_filters.is_empty())
-        {
+        let condition_count = (if rule.values.is_some() { 1 } else { 0 })
+            + (if !rule.custom_filters.is_empty() { 1 } else { 0 })
+            + (if rule.top10.is_some() { 1 } else { 0 });
+        if col_id > range.c1 - range.c0 || rule.unsupported || condition_count != 1 {
             return Err(format!("自动筛选列 {col_id} 使用了当前尚未支持的筛选条件"));
         }
     }
+
+    let top10_rows: HashMap<usize, HashSet<usize>> = rules.iter()
+        .filter_map(|rule| {
+            let col_id = rule.col_id?;
+            let top10 = rule.top10?;
+            let col = range.c0 + col_id;
+            Some((col_id, derive_autofilter_top10_rows(sheet, range, col, top10)))
+        })
+        .collect();
 
     let mut hidden = HashSet::new();
     for row in range.r0.saturating_add(1)..=range.r1 {
         let mut visible = true;
         for rule in &rules {
-            let col = range.c0 + rule.col_id.unwrap_or(0);
+            let col_id = rule.col_id.unwrap_or(0);
+            let col = range.c0 + col_id;
             let cell = sheet.rows.get(row).and_then(|values| values.get(col));
-            if !auto_filter_column_matches(cell, rule) {
+            let matches = if rule.top10.is_some() {
+                top10_rows.get(&col_id).is_some_and(|rows| rows.contains(&row))
+            } else {
+                auto_filter_column_matches(cell, rule)
+            };
+            if !matches {
                 visible = false;
                 break;
             }
@@ -7253,6 +7333,61 @@ mod tests {
         assert_eq!(
             derive_autofilter_hidden_rows(&sheet, range, blanks).unwrap(),
             HashSet::from([1, 3])
+        );
+    }
+
+    #[test]
+    fn autofilter_top10_supports_top_bottom_and_percent_with_ties() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("值".to_string())],
+            vec![CellValue::infer_from_text("10".to_string())],
+            vec![CellValue::infer_from_text("20".to_string())],
+            vec![CellValue::infer_from_text("20".to_string())],
+            vec![CellValue::infer_from_text("5".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+
+        let top_two = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><top10 val="2" top="1" percent="0"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, top_two).unwrap(),
+            HashSet::from([1, 4])
+        );
+
+        let bottom_two = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><top10 val="2" top="0" percent="0"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, bottom_two).unwrap(),
+            HashSet::from([2, 3])
+        );
+
+        let top_half = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><top10 val="50" top="1" percent="1"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, top_half).unwrap(),
+            HashSet::from([1, 4])
+        );
+
+        let default_top10 = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><top10/></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, default_top10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn autofilter_top10_ranks_date_cells_by_excel_serial() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期/数值".to_string())],
+            vec![CellValue {
+                text: "2026-01-01".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0),
+            }],
+            vec![CellValue::infer_from_text("45000".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 0 };
+        let top_one = r#"<autoFilter ref="A1:A3"><filterColumn colId="0"><top10 val="1" top="1"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, top_one).unwrap(),
+            HashSet::from([2])
         );
     }
 

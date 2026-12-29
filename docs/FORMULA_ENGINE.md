@@ -29,7 +29,7 @@
 
 ## 函数兼容范围
 
-已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。`SUBTOTAL` 支持 1–11 与 101–111 编号，并忽略引用区域内嵌套的 `SUBTOTAL` 公式；1–11 会排除已识别的自动筛选隐藏行，101–111 还会排除手动隐藏行。当前支持自动筛选值列表及常见 `customFilters` 比较条件；动态筛选、Top 10、颜色/图标筛选和日期分组筛选仍未完整实现。筛选可见性会在重算时按当前单元格值刷新；包含 AutoFilter 的工作簿在增量值编辑时回退完整重算，保证筛选列更新与 SUBTOTAL 结果一致。
+已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。`SUBTOTAL` 支持 1–11 与 101–111 编号，并忽略引用区域内嵌套的 `SUBTOTAL` 公式；1–11 会排除已识别的自动筛选隐藏行，101–111 还会排除手动隐藏行。当前支持自动筛选值列表、常见 `customFilters` 比较条件，以及按数值计算的 Top 10/Bottom 10 项或百分比筛选（阈值并列值会一并保留）；动态筛选、颜色/图标筛选和日期分组筛选仍未完整实现。筛选可见性会在重算时按当前单元格值刷新；包含 AutoFilter 的工作簿在增量值编辑时回退完整重算，保证筛选列更新与 SUBTOTAL 结果一致。
 
 惰性分支包括 IF、IFERROR、IFNA、IFS、SWITCH 和 CHOOSE；逻辑函数包括 AND、OR、NOT、XOR、TRUE() 和 FALSE()。
 
@@ -45,7 +45,7 @@
 - 动态数组溢出、`#` 溢出运算符、`@` 的完整隐式交叉规则和完整数组逐元素计算。
 - 定义名称中的外部工作簿引用、结构化表引用和动态数组公式；完整 3D 引用语义及外部工作簿 3D 引用。
 - 完整 Excel 自定义格式解释（条件/颜色/区域设置/转义和占位符等完整语义）。
-- `SUBTOTAL` 对动态筛选、Top 10、颜色/图标筛选和日期分组筛选的完整处理；常见值列表与自定义比较筛选已接入行可见性计算。
+- `SUBTOTAL` 对动态筛选、颜色/图标筛选和日期分组筛选的完整处理；常见值列表、自定义比较筛选和 Top 10/Bottom 10 数值筛选已接入行可见性计算。
 - `XLOOKUP` / `XMATCH` 的 `search_mode` 为 `2` 或 `-2` 时，对比较器能够确定顺序的数据执行升序/降序二分查找；通配符匹配及比较器无法确定顺序的值（例如 NaN）回退到线性路径。
 - 1904 日期系统已保留工作簿标志，并在 XLSX 导出时转换日期序列；公式结果的日期显示仍由单元格数字格式决定。
 - 迭代模式使用上一轮单元格结果作为循环种子；达到最大迭代次数仍未收敛时保留最后一轮结果，不再返回 `#CYCLE!`。
