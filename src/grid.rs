@@ -161,7 +161,7 @@ pub fn draw_spreadsheet_grid(
     editing_just_started: &mut bool,
     visible_rows: &[usize],
     filtering: bool,
-) -> (Option<GridCommand>, Option<bool>) {
+) -> (Option<GridCommand>, Option<bool>, egui::Id) {
     // 返回 (菜单/操作命令, 就地编辑器状态: Some(true)=提交下移, Some(false)=取消)
     let mut cmd: Option<GridCommand> = None;
     let mut edit_action: Option<bool> = None;
@@ -823,7 +823,7 @@ pub fn draw_spreadsheet_grid(
         *dragging_col_selection = false;
     }
 
-    (cmd, edit_action)
+    (cmd, edit_action, body_resp.id)
 }
 
 #[allow(clippy::too_many_arguments)]

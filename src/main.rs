@@ -164,6 +164,8 @@ pub struct ViewerApp {
     pub active_sheet: usize,
     pub sheet_layouts: Vec<SheetLayoutState>,
     pub is_dirty: bool,
+    /// 当前工作表网格的焦点 ID，用于仅在网格获得焦点时接管剪贴板快捷键。
+    grid_focus_id: Option<egui::Id>,
 
     // 异步后台加载状态
     pub loading_file_name: Option<String>,
@@ -242,6 +244,7 @@ impl ViewerApp {
             active_sheet: 0,
             sheet_layouts: Vec::new(),
             is_dirty: false,
+            grid_focus_id: None,
             loading_file_name: None,
             loading_rx: None,
             ribbon_tab: RibbonTab::Home,
@@ -761,7 +764,16 @@ impl ViewerApp {
             return;
         }
         // 多个不连续区域以空行分隔，保持每个区域内部的 TSV 行列结构。
-        ctx.copy_text(blocks.join("\n\n"));
+        let clipboard_text = blocks.join("\n\n");
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(clipboard_text.clone())) {
+            Ok(()) => {}
+            Err(error) => {
+                // 保留 egui 后端作为兜底，避免系统剪贴板接口暂时不可用时完全失效。
+                ctx.copy_text(clipboard_text);
+                self.status_toast = Some(format!("系统剪贴板写入失败，已交由界面后端处理：{error}"));
+                return;
+            }
+        }
         self.status_toast = Some(if copied_cells == 1 {
             "已复制单元格内容".to_string()
         } else {
@@ -2003,15 +2015,29 @@ impl ViewerApp {
             }
         }
 
-        let pasted_text = ui.input(|i| {
-            i.events.iter().find_map(|event| match event {
-                egui::Event::Paste(text) => Some(text.clone()),
-                _ => None,
-            })
+        // 只有网格本身拥有焦点时才接管 Ctrl+C / Ctrl+V；公式栏、查找框等
+        // 文本输入控件仍由 egui/系统处理自己的复制粘贴。
+        let grid_has_focus = self.grid_focus_id.is_some_and(|id| {
+            ui.ctx().memory(|memory| memory.focused() == Some(id))
         });
-        if ui.ctx().egui_wants_keyboard_input() || self.editing_cell.is_some() {
+        if self.editing_cell.is_some() || !grid_has_focus {
             return;
         }
+        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => self.paste_clipboard_text(&text),
+                Err(error) => self.status_toast = Some(format!("读取系统剪贴板失败：{error}")),
+            }
+            return;
+        }
+        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
+            self.copy_selection_to_clipboard(ui.ctx());
+            return;
+        }
+        // 兼容 egui 后端主动投递的粘贴事件（如非 Windows 平台）。
+        let pasted_text = ui.input(|i| i.events.iter().find_map(|event| {
+            if let egui::Event::Paste(text) = event { Some(text.clone()) } else { None }
+        }));
         if let Some(text) = pasted_text {
             self.paste_clipboard_text(&text);
             return;
@@ -2303,7 +2329,7 @@ impl eframe::App for ViewerApp {
                                 self.filter_only_matching,
                             );
 
-                            let (c, e) = draw_spreadsheet_grid(
+                            let (c, e, grid_focus_id) = draw_spreadsheet_grid(
                                 ui,
                                 sheet,
                                 layout,
@@ -2333,6 +2359,7 @@ impl eframe::App for ViewerApp {
                                 &visible_rows,
                                 filtering,
                             );
+                            self.grid_focus_id = Some(grid_focus_id);
                             grid_cmd = c;
                             edit_action = e;
                         }
