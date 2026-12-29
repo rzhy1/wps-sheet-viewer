@@ -192,7 +192,7 @@ pub struct ViewerApp {
     pub name_box_text: String,
     pub formula_bar_text: String,
     /// 公式栏获得焦点时锁定的目标单元格，防止失焦后选区已改变而写错目标。 
-    pub formula_bar_edit_cell: Option<(usize, usize)>,
+    pub formula_bar_edit_cell: Option<(usize, usize, usize)>,
 
     // 查找、替换与防抖
     pub show_find_bar: bool,
@@ -1302,7 +1302,17 @@ impl ViewerApp {
     }
 
     pub fn apply_cell_input(&mut self, r: usize, c: usize, input: String, move_down: bool) {
-        let sheet_idx = self.active_sheet;
+        self.apply_cell_input_on_sheet(self.active_sheet, r, c, input, move_down);
+    }
+
+    fn apply_cell_input_on_sheet(
+        &mut self,
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        input: String,
+        move_down: bool,
+    ) {
         let mut undo_item: Option<UndoAction> = None;
         if let Some(wb) = &mut self.workbook {
             let mut edit_info: Option<(usize, usize, CellValue, Option<String>)> = None;
@@ -1358,12 +1368,12 @@ impl ViewerApp {
     /// 提交公式栏中的内容到当前单元格。
     /// 独立封装提交路径，确保公式栏与网格内编辑使用同一套重算、撤销和脏状态逻辑。
     pub fn commit_formula_bar(&mut self, move_down: bool) {
-        let target = self.formula_bar_edit_cell.take().or_else(|| self.focus_cell());
-        let Some((r, c)) = target else {
-            return;
-        };
         let input = self.formula_bar_text.clone();
-        self.apply_cell_input(r, c, input, move_down);
+        if let Some((sheet_idx, r, c)) = self.formula_bar_edit_cell.take() {
+            self.apply_cell_input_on_sheet(sheet_idx, r, c, input, move_down);
+        } else if let Some((r, c)) = self.focus_cell() {
+            self.apply_cell_input(r, c, input, move_down);
+        }
     }
 
     pub fn clear_selection_content(&mut self) {
@@ -3105,7 +3115,7 @@ mod inline_formula_edit_regression_tests {
         )];
 
         app.select_single_cell(Some((0, 0)), false);
-        app.formula_bar_edit_cell = app.focus_cell();
+        app.formula_bar_edit_cell = app.focus_cell().map(|(r, c)| (app.active_sheet, r, c));
         app.formula_bar_text = "=20+22".to_string();
 
         // 模拟公式栏失焦前，网格点击已经把选区切换到了 B1。
