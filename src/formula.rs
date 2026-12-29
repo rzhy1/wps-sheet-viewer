@@ -7488,7 +7488,7 @@ mod array_constant_function_tests {
 
 #[cfg(test)]
 mod defined_name_formula_tests {
-    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph};
+    use super::{recalculate_workbook_incremental_with_kind, recalculate_workbook_with_diagnostics, recalculate_workbook_with_graph, ChangeKind, FormulaDependencyGraph, FormulaError};
     use crate::model::{DefinedName, SheetData, WorkbookData};
 
     #[test]
@@ -7593,6 +7593,30 @@ mod defined_name_formula_tests {
             &mut workbook, &mut graph, 0, 1, 0, super::ChangeKind::Value,
         );
         assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+    }
+
+    #[test]
+    fn unsupported_defined_name_expression_preserves_cached_formula_result_and_diagnostic() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "42".to_string());
+        sheet.formulas.insert((0, 0), "=BrokenName".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "BrokenName".to_string(),
+            formula: "=NOT_A_REAL_FUNCTION(A1)".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "42");
+        assert!(diagnostics.iter().any(|item| matches!(
+            &item.error,
+            FormulaError::UnknownFunction { name } if name == "NOT_A_REAL_FUNCTION"
+        )));
     }
 
     #[test]
