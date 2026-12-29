@@ -1400,6 +1400,48 @@ impl<'a> Evaluator<'a> {
                 None => FVal::Err("#VALUE!"),
             });
         }
+
+        // A defined name may itself refer to a range. Apply the same implicit
+        // intersection rules as a direct A1 reference instead of scalarizing
+        // the name to its top-left cell.
+        if let Some(Tok::Ident(name)) = tokens.get(reference_pos) {
+            if !name.eq_ignore_ascii_case("TRUE")
+                && !name.eq_ignore_ascii_case("FALSE")
+                && !is_function_call(tokens, reference_pos)
+            {
+                if let Some(argument) = self.resolve_defined_name_argument(name)? {
+                    *pos += 1;
+                    return match argument {
+                        EvalArg::Val(value) => Ok(value),
+                        EvalArg::Range { sheet_idx, start, end } => {
+                            let Some((_, formula_row, formula_col)) = self.current_formula else {
+                                return Ok(FVal::Err("#VALUE!"));
+                            };
+                            let row_in_range = (start.0..=end.0).contains(&formula_row);
+                            let col_in_range = (start.1..=end.1).contains(&formula_col);
+                            let target = if start == end {
+                                Some(start)
+                            } else if row_in_range && col_in_range {
+                                Some((formula_row, formula_col))
+                            } else if start.1 == end.1 && row_in_range {
+                                Some((formula_row, start.1))
+                            } else if start.0 == end.0 && col_in_range {
+                                Some((start.0, formula_col))
+                            } else {
+                                None
+                            };
+                            Ok(match target {
+                                Some((row, col)) => self.eval_cell(sheet_idx, row, col)
+                                    .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, row, col)),
+                                None => FVal::Err("#VALUE!"),
+                            })
+                        }
+                        EvalArg::Array { values, .. } =>
+                            Ok(values.into_iter().next().unwrap_or(FVal::Empty)),
+                    };
+                }
+            }
+        }
         self.parse_unary(tokens, pos)
     }
 
@@ -6652,7 +6694,7 @@ mod formula_semantics_hardening_tests {
 #[cfg(test)]
 mod formula_change_kind_tests {
     use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph,RangeIndex};
-    use crate::model::{SheetData,WorkbookData};
+    use crate::model::{DefinedName,SheetData,WorkbookData};
     use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
@@ -6848,6 +6890,54 @@ mod extended_formula_function_tests {
         assert_eq!(rows[4][3].text, "#VALUE!");
         assert_eq!(rows[5][3].text, "10");
         assert_eq!(w.sheets[1].rows[0][1].text, "40");
+    }
+
+    #[test]
+    fn explicit_implicit_intersection_resolves_named_ranges() {
+        let mut w = WorkbookData::default();
+        let s = make_sheet(&mut w);
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            val(&mut w.sheets[s], row, 0, value);
+        }
+        val(&mut w.sheets[s], 0, 1, "40");
+        val(&mut w.sheets[s], 0, 2, "50");
+        val(&mut w.sheets[s], 0, 3, "60");
+        val(&mut w.sheets[s], 1, 1, "70");
+
+        let mut other = SheetData::default();
+        other.name = "Other".into();
+        w.sheets.push(other);
+        w.risk_info.defined_names.extend([
+            DefinedName {
+                name: "VerticalValues".into(),
+                formula: "S!$A$1:$A$3".into(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "HorizontalValues".into(),
+                formula: "S!$B$1:$D$1".into(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "MatrixValues".into(),
+                formula: "S!$A$1:$B$2".into(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
+
+        formula(&mut w.sheets[s], 1, 4, "=@VerticalValues");
+        formula(&mut w.sheets[s], 1, 2, "=@HorizontalValues");
+        formula(&mut w.sheets[s], 4, 4, "=@VerticalValues");
+        formula(&mut w.sheets[1], 1, 1, "=@MatrixValues");
+        recalculate_workbook(&mut w);
+
+        assert_eq!(w.sheets[s].rows[1][4].text, "20");
+        assert_eq!(w.sheets[s].rows[1][2].text, "50");
+        assert_eq!(w.sheets[s].rows[4][4].text, "#VALUE!");
+        assert_eq!(w.sheets[1].rows[1][1].text, "70");
     }
 
     #[test]
