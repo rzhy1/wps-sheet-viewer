@@ -9626,7 +9626,7 @@ mod iterative_calculation_xml_tests {
         let sheets_end = output.find("<sheets/>").unwrap() + "<sheets/>".len();
         let calc_pr_start = output.find("<calcPr").unwrap();
         let workbook_end = output.find("</workbook>").unwrap();
-        assert!(sheets_end < calc_pr_start);
+        assert!(sheets_end <= calc_pr_start);
         assert!(calc_pr_start < workbook_end);
     }
 }
