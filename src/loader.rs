@@ -3508,7 +3508,9 @@ fn autofilter_dynamic_date_range(
         "tomorrow" => (today + 1, today + 2),
         "thisWeek" | "lastWeek" | "nextWeek" => {
             // Excel's week starts on Monday for these dynamic date filters.
-            let monday = today - (today - 1).rem_euclid(7);
+            // Excel serials from 1900-03-01 onward include the fictitious
+            // 1900-02-29; serial 2 is therefore Tuesday, not Sunday.
+            let monday = today - (today - 2).rem_euclid(7);
             match filter_type {
                 "thisWeek" => (monday, monday + 7),
                 "lastWeek" => (monday - 7, monday),
