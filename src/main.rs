@@ -191,6 +191,8 @@ pub struct ViewerApp {
     pub dragging_col_selection: bool,
     pub name_box_text: String,
     pub formula_bar_text: String,
+    /// 公式栏获得焦点时锁定的目标单元格，防止失焦后选区已改变而写错目标。 
+    pub formula_bar_edit_cell: Option<(usize, usize)>,
 
     // 查找、替换与防抖
     pub show_find_bar: bool,
@@ -261,6 +263,7 @@ impl ViewerApp {
             dragging_col_selection: false,
             name_box_text: "A1".to_string(),
             formula_bar_text: String::new(),
+            formula_bar_edit_cell: None,
             show_find_bar: false,
             focus_find_input: false,
             search_query: String::new(),
@@ -1351,7 +1354,8 @@ impl ViewerApp {
     /// 提交公式栏中的内容到当前单元格。
     /// 独立封装提交路径，确保公式栏与网格内编辑使用同一套重算、撤销和脏状态逻辑。
     pub fn commit_formula_bar(&mut self, move_down: bool) {
-        let Some((r, c)) = self.focus_cell() else {
+        let target = self.formula_bar_edit_cell.take().or_else(|| self.focus_cell());
+        let Some((r, c)) = target else {
             return;
         };
         let input = self.formula_bar_text.clone();
@@ -3077,6 +3081,39 @@ mod inline_formula_edit_regression_tests {
         assert_eq!(app.focus_cell(), Some((0, 1)));
         assert_eq!(app.formula_bar_text, "");
         assert!(app.is_dirty);
+    }
+
+    #[test]
+    fn formula_bar_commits_to_cell_that_was_selected_when_editing_started() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default(); 2]];
+        sheet.col_count = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "formula-bar-target-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.select_single_cell(Some((0, 0)), false);
+        app.formula_bar_edit_cell = app.focus_cell();
+        app.formula_bar_text = "=20+22".to_string();
+
+        // 模拟公式栏失焦前，网格点击已经把选区切换到了 B1。
+        app.select_single_cell(Some((0, 1)), false);
+        app.formula_bar_text = "=20+22".to_string();
+        app.commit_formula_bar(false);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=20+22"));
+        assert_eq!(sheet.rows[0][0].text, "42");
+        assert!(!sheet.formulas.contains_key(&(0, 1)));
+        assert_eq!(app.focus_cell(), Some((0, 1)));
     }
 
     #[test]
