@@ -1956,6 +1956,12 @@ impl<'a> Evaluator<'a> {
         };
         let tokens = tokenized.ok()?;
 
+        // Function names such as SUM are also valid A1 column labels; prefer
+        // evaluating a function expression before attempting range parsing.
+        if is_function_call(&tokens, 0) {
+            return self.eval_defined_name_expression(&defined.name, &formula);
+        }
+
         if tokens.len() == 1 {
             let literal = match tokens.first()? {
                 Tok::Num(value) => Some(FVal::Num(*value)),
