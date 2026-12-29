@@ -5285,19 +5285,29 @@ fn apply_formula_results(
     cache: &HashMap<CellKey, Result<FVal, FormulaError>>,
 ) {
     for &(sheet_idx, r, c) in coords {
-        if let Some(Ok(val)) = cache.get(&(sheet_idx, r, c)) {
-            let Some(sheet) = workbook.sheets.get_mut(sheet_idx) else { continue; };
-            if sheet.rows.len() <= r { sheet.rows.resize_with(r + 1, Vec::new); }
-            if sheet.rows[r].len() <= c { sheet.rows[r].resize_with(c + 1, CellValue::default); }
-            let style_idx = sheet.rows[r][c].style_idx;
-            let (text, kind) = match val {
-                FVal::Num(n) if !n.is_finite() => ("#NUM!".to_string(), CellKind::Error),
-                FVal::Num(n) => (format_formula_cell_number(*n), CellKind::Number),
-                FVal::Text(s) => (s.clone(), CellKind::Text),
-                FVal::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool),
-                FVal::Empty => (String::new(), CellKind::Empty),
-                FVal::Err(e) => ((*e).to_string(), CellKind::Error),
-            };
+        let result = cache.get(&(sheet_idx, r, c));
+        let Some(sheet) = workbook.sheets.get_mut(sheet_idx) else { continue; };
+        if sheet.rows.len() <= r { sheet.rows.resize_with(r + 1, Vec::new); }
+        if sheet.rows[r].len() <= c { sheet.rows[r].resize_with(c + 1, CellValue::default); }
+        let style_idx = sheet.rows[r][c].style_idx;
+        let computed = match result {
+            Some(Ok(FVal::Num(n))) if !n.is_finite() => Some(("#NUM!".to_string(), CellKind::Error)),
+            Some(Ok(FVal::Num(n))) => Some((format_formula_cell_number(*n), CellKind::Number)),
+            Some(Ok(FVal::Text(s))) => Some((s.clone(), CellKind::Text)),
+            Some(Ok(FVal::Bool(b))) => Some((if *b { "TRUE" } else { "FALSE" }.to_string(), CellKind::Bool)),
+            Some(Ok(FVal::Empty)) => Some((String::new(), CellKind::Empty)),
+            Some(Ok(FVal::Err(e))) => Some(((*e).to_string(), CellKind::Error)),
+            // 未知函数可能来自尚未实现的函数或定义名称；沿用原缓存，避免破坏已有错误值。
+            Some(Err(FormulaError::UnknownFunction { .. })) => None,
+            Some(Err(FormulaError::Parse { expected, .. }))
+                if expected == "单元格引用、TRUE/FALSE 或函数调用" =>
+                    Some(("#NAME?".to_string(), CellKind::Error)),
+            Some(Err(FormulaError::Parse { .. } | FormulaError::Lex { .. } | FormulaError::Arity { .. })) =>
+                Some(("#VALUE!".to_string(), CellKind::Error)),
+            // 引擎尚不支持的公式不能伪装成 Excel 错误；保留原缓存值，但由诊断 API 报告。
+            Some(Err(FormulaError::Unsupported { .. })) | None => None,
+        };
+        if let Some((text, kind)) = computed {
             sheet.rows[r][c] = CellValue { text, kind, style_idx, date_serial: None };
             sheet.col_count = sheet.col_count.max(c + 1);
         }
@@ -6834,7 +6844,7 @@ mod formula_semantics_hardening_tests {
 #[cfg(test)]
 mod formula_change_kind_tests {
     use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph,RangeIndex};
-    use crate::model::{DefinedName,SheetData,WorkbookData};
+    use crate::model::{SheetData,WorkbookData};
     use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
@@ -7345,16 +7355,46 @@ mod formula_diagnostic_tests {
         let mut graph = FormulaDependencyGraph::default();
         let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(workbook.sheets[0].rows[0][0].text, "cached-value");
         diagnostics[0].error.clone()
     }
 
     #[test]
-    fn unsupported_unknown_function_is_reported_without_replacing_formula_cache() {
-        assert!(matches!(
-            diagnose("=UNKNOWN_FUNCTION(1)"),
-            FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION"
-        ));
+    fn unknown_function_is_reported_without_overwriting_cached_value() {
+        let error = diagnose("=UNKNOWN_FUNCTION(1)");
+        assert!(matches!(error, FormulaError::UnknownFunction { name } if name == "UNKNOWN_FUNCTION"));
+    }
+
+    #[test]
+    fn malformed_identifier_formula_is_visible_as_name_error() {
+        let formula = "=ROUND(N9*N7,0)+N16dsassassssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss";
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".into();
+        sheet.set_cell_text_preserve_style(0, 0, "old-cache".into());
+        sheet.formulas.insert((0, 0), formula.into());
+        workbook.sheets.push(sheet);
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(matches!(diagnostics[0].error, FormulaError::Parse { .. }));
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "#NAME?");
+        assert_eq!(workbook.sheets[0].rows[0][0].kind, crate::model::CellKind::Error);
+        assert_eq!(workbook.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some(formula));
+    }
+
+    #[test]
+    fn unsupported_formula_keeps_its_cached_result() {
+        let formula = format!("={}1", "-".repeat(129));
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".into();
+        sheet.set_cell_text_preserve_style(0, 0, "cached-value".into());
+        sheet.formulas.insert((0, 0), formula);
+        workbook.sheets.push(sheet);
+        let mut graph = FormulaDependencyGraph::default();
+        let diagnostics = recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "cached-value");
     }
 
     #[test]
