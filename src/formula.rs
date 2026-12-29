@@ -1030,6 +1030,7 @@ struct Evaluator<'a> {
     range_dependents: &'a mut HashSet<RangeDependency>,
     range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
+    resolving_names: &'a mut HashSet<String>,
     parse_depth: usize,
     iterative_enabled: bool,
     iterative_cycle_detected: bool,
@@ -1943,8 +1944,26 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn eval_defined_name_expression(&mut self, name: &str, formula: &str) -> Option<EvalArg> {
+        let scope = find_defined_name(self.workbook, self.current_sheet_idx, name)?
+            .local_sheet_id
+            .map(|sheet| sheet.to_string())
+            .unwrap_or_else(|| "workbook".to_string());
+        let key = format!("{scope}:{}", name.to_ascii_lowercase());
+        if !self.resolving_names.insert(key.clone()) {
+            return Some(EvalArg::Val(FVal::Err("#REF!")));
+        }
+        let outcome = self.eval_formula_str(formula);
+        self.resolving_names.remove(&key);
+        match outcome {
+            EvalOutcome::Value(value) => Some(EvalArg::Val(value)),
+            EvalOutcome::Unsupported(_) => None,
+        }
+    }
+
     fn resolve_defined_name_argument(&mut self, name: &str) -> Option<EvalArg> {
-        let formula = find_defined_name(self.workbook, self.current_sheet_idx, name)?.formula.clone();
+        let defined = find_defined_name(self.workbook, self.current_sheet_idx, name)?.clone();
+        let formula = defined.formula.clone();
         let expr = formula.trim().trim_start_matches('=').to_string();
         let tokenized = match self.token_cache.get(&expr) {
             Some(cached) => cached.clone(),
@@ -1955,6 +1974,12 @@ impl<'a> Evaluator<'a> {
             }
         };
         let tokens = tokenized.ok()?;
+
+        // Function names such as SUM are also valid A1 column labels; prefer
+        // evaluating a function expression before attempting range parsing.
+        if is_function_call(&tokens, 0) {
+            return self.eval_defined_name_expression(&defined.name, &formula);
+        }
 
         if tokens.len() == 1 {
             let literal = match tokens.first()? {
@@ -2003,9 +2028,11 @@ impl<'a> Evaluator<'a> {
                 }
             }
             RefParse::MissingSheet { .. } => return Some(EvalArg::Val(FVal::Err("#REF!"))),
-            RefParse::NotRef => return None,
+            RefParse::NotRef => return self.eval_defined_name_expression(&defined.name, &formula),
         };
-        if consumed != tokens.len() { return None; }
+        if consumed != tokens.len() {
+            return self.eval_defined_name_expression(&defined.name, &formula);
+        }
         if start == end {
             let value = self.eval_cell(sheet_idx, start.0, start.1)
                 .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, start.0, start.1));
@@ -5218,6 +5245,8 @@ fn recalculate_workbook_with_graph_once(
     }
 
     let mut visiting = HashSet::new();
+
+    let mut resolving_names = HashSet::new();
     let iterative_cycle_detected;
     {
         let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
@@ -5231,6 +5260,7 @@ fn recalculate_workbook_with_graph_once(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            resolving_names: &mut resolving_names,
             parse_depth: 0,
             iterative_enabled,
             iterative_cycle_detected: false,
@@ -5321,6 +5351,8 @@ pub fn recalculate_workbook_incremental_with_kind(
     }
 
     let mut visiting = HashSet::new();
+
+    let mut resolving_names = HashSet::new();
     {
         let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
@@ -5333,6 +5365,7 @@ pub fn recalculate_workbook_incremental_with_kind(
             range_dependents,
             range_index,
             visiting: &mut visiting,
+            resolving_names: &mut resolving_names,
             parse_depth: 0,
         iterative_enabled: false,
         iterative_cycle_detected: false,
@@ -6678,6 +6711,7 @@ mod formula_change_kind_tests {
         let mut range_dependents = HashSet::new();
         let mut range_index = RangeIndex::new();
         let mut visiting = HashSet::new();
+        let mut resolving_names = HashSet::new();
         let mut evaluator = Evaluator {
             workbook: &w,
             current_sheet_idx: 0,
@@ -6688,6 +6722,7 @@ mod formula_change_kind_tests {
             range_dependents: &mut range_dependents,
             range_index: &mut range_index,
             visiting: &mut visiting,
+            resolving_names: &mut resolving_names,
             parse_depth: 0,
         iterative_enabled: false,
         iterative_cycle_detected: false,
@@ -7490,6 +7525,92 @@ mod defined_name_formula_tests {
         let mut graph = FormulaDependencyGraph::default();
         recalculate_workbook_with_graph(&mut workbook, &mut graph);
         assert_eq!(workbook.sheets[0].rows[0][2].text, "20");
+    }
+
+    #[test]
+    fn formula_defined_names_evaluate_arithmetic_and_functions() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=NetRevenue+1".to_string());
+        sheet.formulas.insert((0, 1), "=NetRevenue+1".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.extend([
+            DefinedName {
+                name: "TaxRate".to_string(),
+                formula: "0.15".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "NetRevenue".to_string(),
+                formula: "=SUM(S!$A$1:$A$2)*TaxRate".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "1.75");
+    }
+
+    #[test]
+    fn arithmetic_defined_name_dependencies_update_incrementally() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=TotalValue".to_string());
+        sheet.formulas.insert((0, 1), "=TotalValue".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "TotalValue".to_string(),
+            formula: "=A1+A2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        super::recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, super::ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+    }
+
+    #[test]
+    fn circular_defined_name_expressions_return_ref_without_recursing_forever() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "=FirstName".to_string());
+        sheet.formulas.insert((0, 0), "=FirstName".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.extend([
+            DefinedName {
+                name: "FirstName".to_string(),
+                formula: "=SecondName+1".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+            DefinedName {
+                name: "SecondName".to_string(),
+                formula: "=FirstName+1".to_string(),
+                local_sheet_id: None,
+                hidden: false,
+            },
+        ]);
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "#REF!");
     }
 
     #[test]
