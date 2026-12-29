@@ -9605,8 +9605,11 @@ mod iterative_calculation_xml_tests {
         assert!(output.contains(r#"iterate="1""#));
         assert!(output.contains(r#"iterateCount="100""#));
         assert!(output.contains(r#"iterateDelta="0.001""#));
-        assert!(output.find("</sheets>").unwrap() < output.find("<calcPr").unwrap());
-        assert!(output.find("<calcPr").unwrap() < output.find("</workbook>").unwrap());
+        let sheets_end = output.find("<sheets/>").unwrap() + "<sheets/>".len();
+        let calc_pr_start = output.find("<calcPr").unwrap();
+        let workbook_end = output.find("</workbook>").unwrap();
+        assert!(sheets_end < calc_pr_start);
+        assert!(calc_pr_start < workbook_end);
     }
 }
 
