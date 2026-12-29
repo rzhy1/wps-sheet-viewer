@@ -1401,6 +1401,40 @@ impl<'a> Evaluator<'a> {
             });
         }
 
+        // A 3-D reference is a range on every sheet between its endpoints.
+        // Scalar implicit intersection follows this engine's 3-D scalar rule:
+        // intersect on the first sheet, while registering dependencies on all
+        // sheets so edits anywhere in the 3-D span invalidate the formula.
+        if let Some((first_sheet, last_sheet, start, end, consumed)) =
+            self.parse_3d_reference_range_tokens(tokens, reference_pos)
+        {
+            *pos += consumed;
+            let Some((_, formula_row, formula_col)) = self.current_formula else {
+                return Ok(FVal::Err("#VALUE!"));
+            };
+            let row_in_range = (start.0..=end.0).contains(&formula_row);
+            let col_in_range = (start.1..=end.1).contains(&formula_col);
+            let target = if start == end {
+                Some(start)
+            } else if row_in_range && col_in_range {
+                Some((formula_row, formula_col))
+            } else if start.1 == end.1 && row_in_range {
+                Some((formula_row, start.1))
+            } else if start.0 == end.0 && col_in_range {
+                Some((start.0, formula_col))
+            } else {
+                None
+            };
+            for sheet_idx in first_sheet..=last_sheet {
+                self.register_dynamic_range_dependency(sheet_idx, start, end);
+            }
+            return Ok(match target {
+                Some((row, col)) => self.eval_cell(first_sheet, row, col)
+                    .unwrap_or_else(|_| self.raw_cell_to_fval(first_sheet, row, col)),
+                None => FVal::Err("#VALUE!"),
+            });
+        }
+
         // A defined name may itself refer to a range. Apply the same implicit
         // intersection rules as a direct A1 reference instead of scalarizing
         // the name to its top-left cell.
@@ -8811,3 +8845,56 @@ mod local_datetime_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod implicit_intersection_3d_tests {
+    use super::recalculate_workbook;
+    use crate::model::{SheetData, WorkbookData};
+
+    fn add_sheet(workbook: &mut WorkbookData, name: &str) -> usize {
+        let mut sheet = SheetData::default();
+        sheet.name = name.to_string();
+        workbook.sheets.push(sheet);
+        workbook.sheets.len() - 1
+    }
+
+    fn set_value(sheet: &mut SheetData, row: usize, col: usize, value: &str) {
+        sheet.set_cell_text_preserve_style(row, col, value.to_string());
+    }
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        set_value(sheet, row, col, formula);
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn explicit_implicit_intersection_handles_3d_vertical_and_horizontal_ranges() {
+        let mut workbook = WorkbookData::default();
+        let first = add_sheet(&mut workbook, "S");
+        let middle = add_sheet(&mut workbook, "Middle");
+        let last = add_sheet(&mut workbook, "T");
+        let calc = add_sheet(&mut workbook, "Calc");
+
+        for (row, value) in [(0, "10"), (1, "20"), (2, "30")] {
+            set_value(&mut workbook.sheets[first], row, 0, value);
+            set_value(&mut workbook.sheets[middle], row, 0, "200");
+            set_value(&mut workbook.sheets[last], row, 0, "300");
+        }
+        for (col, value) in [(0, "11"), (1, "12"), (2, "13")] {
+            set_value(&mut workbook.sheets[first], 0, col, value);
+        }
+
+        set_formula(&mut workbook.sheets[calc], 1, 3, "=@S:T!A1:A3");
+        set_formula(&mut workbook.sheets[calc], 0, 2, "=@S:T!A1:C1");
+        set_formula(&mut workbook.sheets[calc], 4, 3, "=@S:T!A1:A3");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[calc].rows[1][3].text, "20");
+        assert_eq!(workbook.sheets[calc].rows[0][2].text, "13");
+        assert_eq!(workbook.sheets[calc].rows[4][3].text, "#VALUE!");
+        assert_eq!(workbook.sheets[middle].rows[1][0].text, "200");
+        assert_eq!(workbook.sheets[last].rows[1][0].text, "300");
+    }
+}
