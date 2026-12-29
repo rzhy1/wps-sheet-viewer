@@ -3301,7 +3301,7 @@ fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) ->
 fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)> {
     // Excel's supported Gregorian date range is bounded; reject invalid serials
     // before converting to integer day counts.
-    if !serial.is_finite() || !(0.0..=2_958_466.0).contains(&serial) {
+    if !serial.is_finite() || !(0.0..2_958_466.0).contains(&serial) {
         return None;
     }
     let whole_days = serial.floor();
