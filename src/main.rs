@@ -621,6 +621,10 @@ impl ViewerApp {
     }
 
     pub fn sync_formula_bar_from_focus(&mut self) {
+        // 公式栏正在编辑时，网格选区变化不能覆盖尚未提交的输入文本。
+        if self.formula_bar_edit_cell.is_some() {
+            return;
+        }
         let Some((r, c)) = self.focus_cell() else {
             self.formula_bar_text.clear();
             return;
@@ -3106,7 +3110,7 @@ mod inline_formula_edit_regression_tests {
 
         // 模拟公式栏失焦前，网格点击已经把选区切换到了 B1。
         app.select_single_cell(Some((0, 1)), false);
-        app.formula_bar_text = "=20+22".to_string();
+        assert_eq!(app.formula_bar_text, "=20+22");
         app.commit_formula_bar(false);
 
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
