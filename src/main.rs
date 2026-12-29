@@ -2023,10 +2023,6 @@ impl ViewerApp {
             self.perform_redo();
             return;
         }
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C)) {
-            self.copy_selection_to_clipboard(ui.ctx());
-            return;
-        }
         if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
             self.clear_selection_content();
             return;
