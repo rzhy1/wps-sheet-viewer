@@ -606,6 +606,10 @@ impl ViewerApp {
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if enter_pressed && (fx_resp.has_focus() || fx_resp.lost_focus()) {
                         self.commit_formula_bar(true);
+                    } else if fx_resp.lost_focus() {
+                        // 公式栏编辑后切换到网格或其他控件，也应提交当前单元格，
+                        // 避免输入内容被下一次选区同步直接覆盖。
+                        self.commit_formula_bar(false);
                     }
                 });
             });
