@@ -5167,10 +5167,13 @@ fn recalculate_workbook_with_graph_once(
     graph: &mut FormulaDependencyGraph,
     iterative_enabled: bool,
 ) -> bool {
-    let coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
+    let mut coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
         .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
             .map(move |&(r, c)| (sheet_idx, r, c)))
         .collect();
+    // HashMap 的遍历顺序不稳定；循环引用迭代必须固定单元格求值顺序，
+    // 否则同一工作簿可能在不同进程得到不同的最后一轮结果。
+    coords.sort_unstable();
 
     graph.cache.clear();
     graph.static_dependents.clear();
