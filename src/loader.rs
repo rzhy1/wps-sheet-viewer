@@ -3196,10 +3196,21 @@ struct AutoFilterTop10 {
     percent: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct AutoFilterDateGroup {
+    year: Option<i32>,
+    month: Option<u32>,
+    day: Option<u32>,
+    hour: Option<u32>,
+    minute: Option<u32>,
+    second: Option<u32>,
+}
+
 #[derive(Default)]
 struct AutoFilterColumnRule {
     col_id: Option<usize>,
     values: Option<HashSet<String>>,
+    date_groups: Vec<AutoFilterDateGroup>,
     include_blanks: bool,
     custom_filters: Vec<(String, String)>,
     custom_and: bool,
@@ -3287,14 +3298,126 @@ fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) ->
     }
 }
 
+fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)> {
+    // Excel's supported Gregorian date range is bounded; reject invalid serials
+    // before converting to integer day counts.
+    if !serial.is_finite() || !(0.0..2_958_466.0).contains(&serial) {
+        return None;
+    }
+    let whole_days = serial.floor();
+    let excel_day = whole_days as i64;
+    let fraction = (serial - whole_days).clamp(0.0, 1.0);
+    let seconds_of_day = (fraction * 86_400.0 + 1e-7).floor().clamp(0.0, 86_399.0) as u32;
+    // Excel preserves the fictitious 1900-02-29 as serial 60. Keep it
+    // distinct so date-group filters do not collapse it into February 28.
+    if excel_day == 60 {
+        return Some((
+            1900,
+            2,
+            29,
+            seconds_of_day / 3_600,
+            (seconds_of_day % 3_600) / 60,
+            seconds_of_day % 60,
+        ));
+    }
+    // Before serial 60, Excel's epoch has no leap-day offset yet; from
+    // serial 61 onward, subtract the fictitious leap day as part of conversion.
+    let unix_days = excel_day - if excel_day < 60 { 25_568 } else { 25_569 };
+    let z = unix_days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    Some((
+        i32::try_from(year).ok()?,
+        u32::try_from(month).ok()?,
+        u32::try_from(day).ok()?,
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+    ))
+}
+
+fn auto_filter_date_group_matches(cell: &CellValue, group: AutoFilterDateGroup) -> bool {
+    if cell.kind != CellKind::Date {
+        return false;
+    }
+    let Some(serial) = cell.date_serial else {
+        return false;
+    };
+    let Some((year, month, day, hour, minute, second)) = auto_filter_date_parts(serial) else {
+        return false;
+    };
+    group.year.is_none_or(|value| value == year)
+        && group.month.is_none_or(|value| value == month)
+        && group.day.is_none_or(|value| value == day)
+        && group.hour.is_none_or(|value| value == hour)
+        && group.minute.is_none_or(|value| value == minute)
+        && group.second.is_none_or(|value| value == second)
+}
+
+fn parse_auto_filter_date_group(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<AutoFilterDateGroup> {
+    let grouping = auto_filter_attribute(e, b"dateTimeGrouping")?;
+    if !matches!(grouping.as_str(), "year" | "month" | "day" | "hour" | "minute" | "second") {
+        return None;
+    }
+    let parse = |name: &[u8]| -> Option<Option<u32>> {
+        match auto_filter_attribute(e, name) {
+            None => Some(None),
+            Some(value) => {
+                let parsed = value.parse::<u32>().ok()?;
+                (parsed <= 9_999).then_some(Some(parsed))
+            }
+        }
+    };
+    let year = parse(b"year")?.map(i32::try_from).transpose().ok()?;
+    let month = parse(b"month")?;
+    let day = parse(b"day")?;
+    let hour = parse(b"hour")?;
+    let minute = parse(b"minute")?;
+    let second = parse(b"second")?;
+    if year.is_some_and(|value| !(1900..=9999).contains(&value))
+        || month.is_some_and(|value| !(1..=12).contains(&value))
+        || day.is_some_and(|value| !(1..=31).contains(&value))
+        || hour.is_some_and(|value| value > 23)
+        || minute.is_some_and(|value| value > 59)
+        || second.is_some_and(|value| value > 59)
+    {
+        return None;
+    }
+    if year.is_none() && month.is_none() && day.is_none()
+        && hour.is_none() && minute.is_none() && second.is_none()
+    {
+        return None;
+    }
+    Some(AutoFilterDateGroup { year, month, day, hour, minute, second })
+}
+
 fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnRule) -> bool {
     let is_blank = cell.is_none_or(|value| value.kind == CellKind::Empty || value.text.is_empty());
-    if let Some(values) = &rule.values {
+    if rule.values.is_some() || !rule.date_groups.is_empty() {
         if is_blank {
             return rule.include_blanks;
         }
-        let actual = cell.map(|value| value.text.as_str()).unwrap_or_default();
-        return values.iter().any(|value| value.eq_ignore_ascii_case(actual));
+        let Some(cell) = cell else {
+            return rule.include_blanks;
+        };
+        let value_match = rule.values.as_ref().is_some_and(|values| {
+            values.iter().any(|value| value.eq_ignore_ascii_case(&cell.text))
+        });
+        let date_match = rule.date_groups.iter()
+            .any(|group| auto_filter_date_group_matches(cell, *group));
+        return value_match || date_match;
     }
     if !rule.custom_filters.is_empty() {
         let empty_cell = CellValue::default();
@@ -3428,7 +3551,16 @@ fn derive_autofilter_hidden_rows(
                             }
                         }
                     }
-                    "dynamicFilter" | "colorFilter" | "iconFilter" | "dateGroupItem" => {
+                    "dateGroupItem" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            if let Some(group) = parse_auto_filter_date_group(&e) {
+                                rule.date_groups.push(group);
+                            } else {
+                                rule.unsupported = true;
+                            }
+                        }
+                    }
+                    "dynamicFilter" | "colorFilter" | "iconFilter" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             rule.unsupported = true;
                         }
@@ -3450,7 +3582,7 @@ fn derive_autofilter_hidden_rows(
         let Some(col_id) = rule.col_id else {
             return Err("自动筛选列缺少有效 colId".to_string());
         };
-        let condition_count = (if rule.values.is_some() { 1 } else { 0 })
+        let condition_count = (if rule.values.is_some() || !rule.date_groups.is_empty() { 1 } else { 0 })
             + (if !rule.custom_filters.is_empty() { 1 } else { 0 })
             + (if rule.top10.is_some() { 1 } else { 0 });
         if col_id > range.c1 - range.c0 || rule.unsupported || condition_count != 1 {
@@ -7419,6 +7551,78 @@ mod tests {
             derive_autofilter_hidden_rows(&sheet, range, top_one).unwrap(),
             HashSet::from([2])
         );
+    }
+
+    #[test]
+    fn autofilter_date_group_preserves_excel_1900_leap_day_compatibility() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue { text: "1900-01-01".to_string(), kind: CellKind::Date, date_serial: Some(1.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-02-28".to_string(), kind: CellKind::Date, date_serial: Some(59.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-02-29".to_string(), kind: CellKind::Date, date_serial: Some(60.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-03-01".to_string(), kind: CellKind::Date, date_serial: Some(61.0), ..CellValue::default() }],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+        let february = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="1900" month="2" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, february).unwrap(),
+            HashSet::from([1, 4])
+        );
+
+        let leap_day = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="1900" month="2" day="29" dateTimeGrouping="day"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, leap_day).unwrap(),
+            HashSet::from([1, 2, 4])
+        );
+    }
+
+    #[test]
+    fn autofilter_date_group_filters_match_date_and_time_components() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue {
+                text: "2025-12-09 12:30:15".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0 + (12.0 * 3_600.0 + 30.0 * 60.0 + 15.0) / 86_400.0),
+            }],
+            vec![CellValue {
+                text: "2025-12-09 12:30:16".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0 + (12.0 * 3_600.0 + 30.0 * 60.0 + 16.0) / 86_400.0),
+            }],
+            vec![CellValue {
+                text: "2025-01-01".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(45_658.0),
+            }],
+            vec![CellValue::infer_from_text("not a date".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+        let day = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" day="9" dateTimeGrouping="day"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, day).unwrap(),
+            HashSet::from([3, 4])
+        );
+
+        let second = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" day="9" hour="12" minute="30" second="15" dateTimeGrouping="second"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, second).unwrap(),
+            HashSet::from([2, 3, 4])
+        );
+
+        let multiple_groups = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" dateTimeGrouping="month"/><dateGroupItem year="2025" month="1" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, multiple_groups).unwrap(),
+            HashSet::from([4])
+        );
+
+        let malformed = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="13" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, malformed).is_err());
     }
 
     #[test]
