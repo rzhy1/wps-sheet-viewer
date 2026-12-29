@@ -3901,7 +3901,7 @@ impl<'a> Evaluator<'a> {
                 if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
                 let (sheet_idx, row, col) = match args.first() {
                     Some(EvalArg::Range { sheet_idx, start: (row, col), .. }) => (*sheet_idx, *row, *col),
-                    _ => return Ok(FVal::Err("#N/A")),
+                    _ => return Ok(FVal::Err("#VALUE!")),
                 };
                 self.register_dynamic_range_dependency(sheet_idx, (row, col), (row, col));
                 let Some(formula) = self.workbook.sheets.get(sheet_idx)
@@ -3910,6 +3910,9 @@ impl<'a> Evaluator<'a> {
                 else {
                     return Ok(FVal::Err("#N/A"));
                 };
+                if formula.encode_utf16().count() > 8_192 {
+                    return Ok(FVal::Err("#N/A"));
+                }
                 Ok(FVal::Text(if formula.starts_with('=') {
                     formula
                 } else {
@@ -6908,13 +6911,15 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s],0,2,"=FORMULATEXT(A2)");
         formula(&mut w.sheets[s],0,3,"=FORMULATEXT(A1:A2)");
         formula(&mut w.sheets[s],0,4,"=FORMULATEXT(\"A1\")");
+        formula(&mut w.sheets[s],0,5,"=FORMULATEXT(F1)");
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
         assert_eq!(row[0].text,"3");
         assert_eq!(row[1].text,"=1+2");
         assert_eq!(row[2].text,"#N/A");
         assert_eq!(row[3].text,"=1+2");
-        assert_eq!(row[4].text,"#N/A");
+        assert_eq!(row[4].text,"#VALUE!");
+        assert_eq!(row[5].text,"=FORMULATEXT(F1)");
     }
 
     #[test]
