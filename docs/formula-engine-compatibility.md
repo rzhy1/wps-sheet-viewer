@@ -17,6 +17,10 @@
 - `recalculate_workbook_with_diagnostics` 和 `recalculate_workbook_incremental_with_diagnostics` 可返回公式坐标及原因。
 - 解析器对递归下降入口设置独立的 128 层深度保护；tokenizer 还会提前限制括号、一元运算符和幂运算链深度。
 
+## 日期与时间
+
+- `TIMEVALUE` 支持常见 24 小时制、AM/PM 时间文本，以及包含时间部分的常见日期时间文本；无效时间返回 `#VALUE!`。它不替代 Excel 对所有区域设置和本地化日期/时间格式的完整解析。
+
 ## 文本与数字转换
 
 - 数字文本支持正确分组的千分位、百分比、科学计数法和常见货币符号前缀。
