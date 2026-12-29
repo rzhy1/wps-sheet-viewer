@@ -4745,7 +4745,7 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-fn current_local_excel_serial() -> f64 {
+pub(crate) fn current_local_excel_serial() -> f64 {
     let mut local = WinSystemTime::default();
     unsafe {
         GetLocalTime(&mut local);
@@ -4763,7 +4763,7 @@ fn current_local_excel_serial() -> f64 {
 }
 
 #[cfg(not(windows))]
-fn current_local_excel_serial() -> f64 {
+pub(crate) fn current_local_excel_serial() -> f64 {
     // 非 Windows 构建暂用 UTC；Windows 桌面版本使用系统本地时间。
     utc_excel_serial_now()
 }
