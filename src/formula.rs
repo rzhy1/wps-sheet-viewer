@@ -3496,10 +3496,15 @@ impl<'a> Evaluator<'a> {
                     count -= holiday_weekdays;
                     Ok(FVal::Num(count as f64 * direction))
                 } else {
-                    let mut day = first.floor() as i64;
                     if !second.is_finite() || second.trunc().abs() > 1_000_000.0 {
                         return Ok(FVal::Err("#NUM!"));
                     }
+                    // A zero offset returns the truncated start date unchanged,
+                    // even when it is a weekend or listed holiday.
+                    if second.trunc() == 0.0 {
+                        return Ok(FVal::Num(first.floor()));
+                    }
+                    let mut day = first.floor() as i64;
                     let mut remaining = second.trunc() as i64;
                     let direction = if remaining < 0 { -1 } else { 1 };
                     while remaining != 0 {
@@ -3507,16 +3512,6 @@ impl<'a> Evaluator<'a> {
                         let weekday = excel_weekday_sunday_zero(day);
                         if (1..=5).contains(&weekday) && !holidays.contains(&day) {
                             remaining -= direction;
-                        }
-                    }
-                    if second == 0.0 {
-                        let weekday = excel_weekday_sunday_zero(day);
-                        if weekday == 0 || weekday == 6 || holidays.contains(&day) {
-                            loop {
-                                day += 1;
-                                let weekday = excel_weekday_sunday_zero(day);
-                                if (1..=5).contains(&weekday) && !holidays.contains(&day) { break; }
-                            }
                         }
                     }
                     if !(0..=2_958_465).contains(&day) {
@@ -6875,13 +6870,15 @@ mod extended_formula_function_tests {
             "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"1111111\")",
             "=NETWORKDAYS.INTL(-1,1,1)",
             "=NETWORKDAYS.INTL(1,2958466,1)",
+            "=TEXT(WORKDAY(DATE(2026,1,3),0),\"yyyy-mm-dd\")",
+            "=TEXT(WORKDAY(DATE(2026,1,3),0,DATE(2026,1,3)),\"yyyy-mm-dd\")",
         ];
         for (col, formula_text) in formulas.iter().enumerate() {
             formula(&mut w.sheets[s],0,col,formula_text);
         }
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["2026-01-03","0","#NUM!","#NUM!"];
+        let expected=["2026-01-03","0","#NUM!","#NUM!","2026-01-03","2026-01-03"];
         for (col, value) in expected.iter().enumerate() {
             assert_eq!(row[col].text,*value,"date function column {col}");
         }
