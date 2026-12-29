@@ -7501,6 +7501,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_formula_does_not_block_save_as_xlsx() {
+        let path = temp_test_path("malformed_formula_save.xlsx");
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        sheet.rows = vec![vec![CellValue {
+            text: "original-cache".to_string(),
+            kind: CellKind::Text,
+            ..CellValue::default()
+        }, CellValue::infer_from_text("preserve-me".to_string())]];
+        sheet.col_count = 2;
+        let formula = "=ROUND(N9*N7,0)+N16dsassassssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss";
+        sheet.formulas.insert((0, 0), formula.to_string());
+        let mut workbook = WorkbookData {
+            file_name: "malformed_formula.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        };
+        let mut graph = crate::formula::FormulaDependencyGraph::default();
+        crate::formula::recalculate_workbook_with_diagnostics(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][0].text, "#NAME?");
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+        save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
+            .expect("a formula evaluation error must not prevent saving the workbook");
+        let reopened = load_spreadsheet(&path).expect("saved workbook must reopen");
+        assert_eq!(reopened.sheets[0].rows[0][1].text, "preserve-me");
+        assert_eq!(reopened.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some(formula));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn formula_text_cached_result_is_written_as_ooxml_string() {
         let path = temp_test_path("formula_text_cached_result.xlsx");
         let mut sheet = SheetData::default();
