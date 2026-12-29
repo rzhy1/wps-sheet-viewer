@@ -750,7 +750,14 @@ impl ViewerApp {
                         block.push('\t');
                     }
                     if let Some(cell) = row.and_then(|values| values.get(c)) {
-                        block.push_str(&encode_tsv_field(&cell.text));
+                        // 公式单元格在 cell.text 中保存的是计算结果；复制时必须优先
+                        // 读取公式表，才能让粘贴路径重新写入公式而不是只写入数值。
+                        let clipboard_value = sheet
+                            .formulas
+                            .get(&(r, c))
+                            .map(String::as_str)
+                            .unwrap_or(&cell.text);
+                        block.push_str(&encode_tsv_field(clipboard_value));
                     }
                 }
             }
@@ -2111,14 +2118,30 @@ impl ViewerApp {
             return;
         }
 
-        let (copy_pressed, paste_pressed) = ui.input(|i| {
+        // 不同平台/窗口后端对 Ctrl+C 的表示并不完全一致：
+        // 有的发送 Key(C)，有的直接发送 Event::Copy。两种都处理，
+        // 否则只监听 key_pressed 会漏掉系统剪贴板复制命令。
+        let (copy_pressed, paste_pressed, pasted_text) = ui.input(|i| {
             let command = i.modifiers.ctrl || i.modifiers.command;
+            let copy_event = i.events.iter().any(|event| matches!(event, egui::Event::Copy));
+            let paste_text = i.events.iter().find_map(|event| {
+                if let egui::Event::Paste(text) = event {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            });
             (
-                command && i.key_pressed(egui::Key::C),
+                copy_event || (command && i.key_pressed(egui::Key::C)),
                 command && i.key_pressed(egui::Key::V),
+                paste_text,
             )
         });
 
+        if let Some(text) = pasted_text {
+            self.paste_clipboard_text(&text);
+            return;
+        }
         if paste_pressed {
             match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                 Ok(text) => self.paste_clipboard_text(&text),
@@ -2128,15 +2151,6 @@ impl ViewerApp {
         }
         if copy_pressed {
             self.copy_selection_to_clipboard(ui.ctx());
-            return;
-        }
-
-        // 兼容 egui 后端主动投递的粘贴事件（如非 Windows 平台）。
-        let pasted_text = ui.input(|i| i.events.iter().find_map(|event| {
-            if let egui::Event::Paste(text) = event { Some(text.clone()) } else { None }
-        }));
-        if let Some(text) = pasted_text {
-            self.paste_clipboard_text(&text);
         }
     }
 
