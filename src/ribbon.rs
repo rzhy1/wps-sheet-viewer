@@ -609,7 +609,12 @@ impl ViewerApp {
                     // egui 单行输入框在 Enter 时的失焦行为会随焦点转移路径变化；
                     // 同时检查“仍持有焦点”和“本帧刚失焦”，避免 Enter 被漏掉。
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter_pressed && (fx_resp.has_focus() || fx_resp.lost_focus()) {
+                    let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    if escape_pressed && (fx_resp.has_focus() || fx_resp.lost_focus()) {
+                        self.formula_bar_edit_cell = None;
+                        self.sync_formula_bar_from_focus();
+                        fx_resp.surrender_focus();
+                    } else if enter_pressed && (fx_resp.has_focus() || fx_resp.lost_focus()) {
                         self.commit_formula_bar(true);
                     } else if fx_resp.lost_focus() {
                         // 公式栏编辑后切换到网格或其他控件，也应提交当前单元格，
