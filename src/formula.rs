@@ -1031,6 +1031,8 @@ struct Evaluator<'a> {
     range_index: &'a mut RangeIndex,
     visiting: &'a mut HashSet<CellKey>,
     parse_depth: usize,
+    iterative_enabled: bool,
+    iterative_cycle_detected: bool,
 }
 
 fn parse_r1c1_axis_component(component: &str, current: usize, limit: usize) -> Option<usize> {
@@ -1129,7 +1131,24 @@ impl<'a> Evaluator<'a> {
             return Ok(FVal::Err("#REF!"));
         };
         if let Some(formula) = sheet.formulas.get(&(r, c)).cloned() {
-            if self.visiting.contains(&key) { return Ok(FVal::Err("#CYCLE!")); }
+            if self.visiting.contains(&key) {
+                if self.iterative_enabled {
+                    self.iterative_cycle_detected = true;
+                    let seed = self.raw_cell_to_fval(sheet_idx, r, c);
+                    return Ok(match seed {
+                        FVal::Err("#CYCLE!") => FVal::Num(0.0),
+                        FVal::Text(ref text)
+                            if self.workbook.sheets.get(sheet_idx)
+                                .and_then(|sheet| sheet.formulas.get(&(r, c)))
+                                .is_some_and(|formula| formula.trim() == text.trim()) =>
+                        {
+                            FVal::Num(0.0)
+                        }
+                        value => value,
+                    });
+                }
+                return Ok(FVal::Err("#CYCLE!"));
+            }
             // Windows 测试线程栈较小；保守限制为 64 层，避免深链在保护触发前耗尽栈。
             if self.visiting.len() >= 64 { return Ok(FVal::Err("#NUM!")); }
             self.visiting.insert(key);
@@ -5066,23 +5085,78 @@ fn apply_formula_results(
     }
 }
 
+fn snapshot_formula_texts(workbook: &WorkbookData) -> HashMap<CellKey, String> {
+    workbook.sheets.iter().enumerate().flat_map(|(sheet_idx, sheet)| {
+        sheet.formulas.keys().map(move |&(row, col)| {
+            let text = sheet.rows.get(row).and_then(|cells| cells.get(col))
+                .map(|cell| cell.text.clone()).unwrap_or_default();
+            ((sheet_idx, row, col), text)
+        })
+    }).collect()
+}
+
+fn iterative_results_converged(
+    previous: &HashMap<CellKey, String>,
+    workbook: &WorkbookData,
+    delta: f64,
+) -> bool {
+    let mut max_change = 0.0f64;
+    for (sheet_idx, sheet) in workbook.sheets.iter().enumerate() {
+        for &(row, col) in sheet.formulas.keys() {
+            let key = (sheet_idx, row, col);
+            let before = previous.get(&key).map(String::as_str).unwrap_or("");
+            let after = sheet.rows.get(row).and_then(|cells| cells.get(col))
+                .map(|cell| cell.text.as_str()).unwrap_or("");
+            if before == after {
+                continue;
+            }
+            match (before.trim().parse::<f64>(), after.trim().parse::<f64>()) {
+                (Ok(old), Ok(new)) if old.is_finite() && new.is_finite() => {
+                    max_change = max_change.max((new - old).abs());
+                }
+                _ => return false,
+            }
+        }
+    }
+    max_change <= delta
+}
+
 /// 完整重建依赖图并重新计算整个工作簿。
-/// 自动筛选工作簿最多执行三轮：先按当前值刷新筛选行，再计算公式；
-/// 如果筛选列本身包含公式，则在公式缓存更新后再次刷新并重算。
+/// AutoFilter 最多刷新三轮；启用 Excel 迭代计算时，循环公式按 iterateCount / iterateDelta 收敛。
 pub fn recalculate_workbook_with_graph(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
 ) {
-    for _ in 0..3 {
+    let iterative_enabled = workbook.risk_info.iterate_enabled;
+    let max_iterations = if iterative_enabled {
+        let configured = workbook.risk_info.iterate_count;
+        if configured == 0 { 100 } else { configured.clamp(1, 32_767) as usize }
+    } else {
+        3
+    };
+    let configured_delta = workbook.risk_info.iterate_delta;
+    let delta = if configured_delta.is_finite() && configured_delta > 0.0 {
+        configured_delta
+    } else {
+        0.001
+    };
+    // 公式文本在迭代轮次之间不变，token cache 只需在整次重算开始时清空。
+    graph.token_cache.clear();
+
+    for _ in 0..max_iterations {
+        let previous = snapshot_formula_texts(workbook);
         for sheet in &mut workbook.sheets {
             crate::loader::refresh_autofilter_visibility(sheet);
         }
-        recalculate_workbook_with_graph_once(workbook, graph);
+        let cycle_detected = recalculate_workbook_with_graph_once(workbook, graph, iterative_enabled);
         let mut visibility_changed = false;
         for sheet in &mut workbook.sheets {
             visibility_changed |= crate::loader::refresh_autofilter_visibility(sheet);
         }
-        if !visibility_changed {
+        let iterative_converged = !iterative_enabled
+            || !cycle_detected
+            || iterative_results_converged(&previous, workbook, delta);
+        if iterative_converged && !visibility_changed {
             break;
         }
     }
@@ -5091,14 +5165,17 @@ pub fn recalculate_workbook_with_graph(
 fn recalculate_workbook_with_graph_once(
     workbook: &mut WorkbookData,
     graph: &mut FormulaDependencyGraph,
-) {
-    let coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
+    iterative_enabled: bool,
+) -> bool {
+    let mut coords: Vec<CellKey> = workbook.sheets.iter().enumerate()
         .flat_map(|(sheet_idx, sheet)| sheet.formulas.keys()
             .map(move |&(r, c)| (sheet_idx, r, c)))
         .collect();
+    // HashMap 的遍历顺序不稳定；循环引用迭代必须固定单元格求值顺序，
+    // 否则同一工作簿可能在不同进程得到不同的最后一轮结果。
+    coords.sort_unstable();
 
     graph.cache.clear();
-    graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
     graph.static_range_index.clear();
@@ -5137,10 +5214,11 @@ fn recalculate_workbook_with_graph_once(
     graph.last_recalculated_count = coords.len();
     if coords.is_empty() {
         graph.valid = true;
-        return;
+        return false;
     }
 
     let mut visiting = HashSet::new();
+    let iterative_cycle_detected;
     {
         let FormulaDependencyGraph { cache, token_cache, dependents, range_dependents, range_index, .. } = graph;
         let mut eval = Evaluator {
@@ -5154,13 +5232,17 @@ fn recalculate_workbook_with_graph_once(
             range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+            iterative_enabled,
+            iterative_cycle_detected: false,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
         }
+        iterative_cycle_detected = eval.iterative_cycle_detected;
     }
     graph.valid = true;
     apply_formula_results(workbook, &coords, &graph.cache);
+    iterative_cycle_detected
 }
 
 /// 仅重算发生变化的输入单元格所影响的公式及其下游依赖。
@@ -5173,6 +5255,11 @@ pub fn recalculate_workbook_incremental_with_kind(
     changed_col: usize,
     changed_kind: ChangeKind,
 ) {
+    // 循环公式必须按完整迭代轮次求值，不能使用单次增量缓存传播。
+    if workbook.risk_info.iterate_enabled {
+        recalculate_workbook_with_graph(workbook, graph);
+        return;
+    }
     // 筛选列的变化可能影响其他列上的 SUBTOTAL，即使筛选列不在公式引用范围内。
     // 对含有可解析 AutoFilter 的工作簿回退完整重算，保证筛选可见性先更新。
     if workbook.sheets.iter().any(|sheet| {
@@ -5247,6 +5334,8 @@ pub fn recalculate_workbook_incremental_with_kind(
             range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+        iterative_enabled: false,
+        iterative_cycle_detected: false,
         };
         for &(sheet_idx, r, c) in &coords {
             let _ = eval.eval_cell(sheet_idx, r, c);
@@ -6600,6 +6689,8 @@ mod formula_change_kind_tests {
             range_index: &mut range_index,
             visiting: &mut visiting,
             parse_depth: 0,
+        iterative_enabled: false,
+        iterative_cycle_detected: false,
         };
         let result = evaluator.eval_cell(0, 0, 0).expect("depth limit returns a safe formula value");
         assert!(
@@ -8181,6 +8272,64 @@ mod formula_engine_benchmark_tests {
         println!("tokenize: {TOKENIZE_ITERS} iterations in {tokenize_elapsed:?}");
         println!("full recalc: {FULL_RECALC_ITERS} iterations over {ROWS} values in {full_elapsed:?}");
         println!("incremental recalc: {INCREMENTAL_ITERS} iterations over {ROWS} values in {incremental_elapsed:?}");
+    }
+}
+
+#[cfg(test)]
+mod iterative_calculation_tests {
+    use super::{recalculate_workbook_with_graph, FormulaDependencyGraph};
+    use crate::model::{SheetData, WorkbookData};
+
+    fn set_formula(sheet: &mut SheetData, row: usize, col: usize, formula: &str) {
+        sheet.set_cell_text_preserve_style(row, col, formula.to_string());
+        sheet.formulas.insert((row, col), formula.to_string());
+    }
+
+    #[test]
+    fn enabled_iteration_converges_circular_formulas_to_delta() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "Sheet1".to_string();
+        set_formula(&mut sheet, 0, 0, "=(B1+1)/2");
+        set_formula(&mut sheet, 0, 1, "=(A1+1)/2");
+        workbook.sheets.push(sheet);
+        workbook.risk_info.iterate_enabled = true;
+        workbook.risk_info.iterate_count = 100;
+        workbook.risk_info.iterate_delta = 0.001;
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+
+        let a = workbook.sheets[0].rows[0][0].text.parse::<f64>().unwrap();
+        let b = workbook.sheets[0].rows[0][1].text.parse::<f64>().unwrap();
+        assert!((a - 1.0).abs() <= 0.001, "A1 did not converge: {a}");
+        assert!((b - 1.0).abs() <= 0.001, "B1 did not converge: {b}");
+    }
+
+    #[test]
+    fn iteration_respects_maximum_count_and_is_independent_of_insertion_order() {
+        for reverse_insertion in [false, true] {
+            let mut workbook = WorkbookData::default();
+            let mut sheet = SheetData::default();
+            sheet.name = "Sheet1".to_string();
+            if reverse_insertion {
+                set_formula(&mut sheet, 0, 1, "=A1+1");
+                set_formula(&mut sheet, 0, 0, "=B1+1");
+            } else {
+                set_formula(&mut sheet, 0, 0, "=B1+1");
+                set_formula(&mut sheet, 0, 1, "=A1+1");
+            }
+            workbook.sheets.push(sheet);
+            workbook.risk_info.iterate_enabled = true;
+            workbook.risk_info.iterate_count = 3;
+            workbook.risk_info.iterate_delta = 0.001;
+
+            let mut graph = FormulaDependencyGraph::default();
+            recalculate_workbook_with_graph(&mut workbook, &mut graph);
+
+            assert_eq!(workbook.sheets[0].rows[0][0].text, "6");
+            assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+        }
     }
 }
 
