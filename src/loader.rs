@@ -7577,6 +7577,15 @@ mod tests {
             derive_autofilter_hidden_rows(&sheet, range, second).unwrap(),
             HashSet::from([2, 3, 4])
         );
+
+        let multiple_groups = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="12" dateTimeGrouping="month"/><dateGroupItem year="2025" month="1" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, multiple_groups).unwrap(),
+            HashSet::from([4])
+        );
+
+        let malformed = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="13" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, malformed).is_err());
     }
 
     #[test]
