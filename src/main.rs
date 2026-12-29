@@ -70,8 +70,8 @@ fn validate_xlsx_save_path(
 }
 
 fn encode_tsv_field(value: &str) -> String {
-    if value.chars().any(|ch| matches!(ch, '\\t' | '\\r' | '\\n' | '"')) {
-        format!("\\\"{}\\\"", value.replace('"', "\"\""))
+    if value.chars().any(|ch| matches!(ch, '\t' | '\r' | '\n' | '"')) {
+        format!("\"{}\"", value.replace('"', "\"\""))
     } else {
         value.to_string()
     }
@@ -79,7 +79,7 @@ fn encode_tsv_field(value: &str) -> String {
 
 fn parse_clipboard_tsv(text: &str) -> Result<Vec<Vec<String>>, String> {
     let mut reader = csv::ReaderBuilder::new()
-        .delimiter(b'\\t')
+        .delimiter(b'\t')
         .has_headers(false)
         .flexible(true)
         .from_reader(text.as_bytes());
@@ -3016,21 +3016,21 @@ mod inline_formula_edit_regression_tests {
 mod clipboard_tsv_regression_tests {
     use super::{encode_tsv_field, parse_clipboard_tsv, ViewerApp};
     use crate::model::{
-        CellKind, CellValue, SheetData, SheetLayoutState, SelectionKind, SelectionRange,
+        CellKind, CellValue, SelectionKind, SelectionRange, SheetData, SheetLayoutState,
         SourceFormat, WorkbookData, WorkbookRiskInfo,
     };
 
     #[test]
     fn tsv_encoding_and_parsing_preserve_tabs_quotes_and_newlines() {
         let source = vec![
-            vec!["plain".to_string(), "tab\\tinside".to_string()],
-            vec!["quote \\"inside\\"".to_string(), "line1\\nline2".to_string()],
+            vec!["plain".to_string(), "tab\tinside".to_string()],
+            vec!["quote \"inside\"".to_string(), "line1\nline2".to_string()],
         ];
         let encoded = source
             .iter()
-            .map(|row| row.iter().map(|value| encode_tsv_field(value)).collect::<Vec<_>>().join("\\t"))
+            .map(|row| row.iter().map(|value| encode_tsv_field(value)).collect::<Vec<_>>().join("\t"))
             .collect::<Vec<_>>()
-            .join("\\r\\n");
+            .join("\r\n");
         assert_eq!(parse_clipboard_tsv(&encoded).unwrap(), source);
     }
 
@@ -3057,7 +3057,7 @@ mod clipboard_tsv_regression_tests {
         app.sel_focus = Some((0, 0));
         app.selection_ranges = vec![SelectionRange::new(0, 0, 0, 0, SelectionKind::Cells)];
 
-        app.paste_clipboard_text("alpha\\t=1+1\\r\\n#NAME?\\t4");
+        app.paste_clipboard_text("alpha\t=1+1\r\n#NAME?\t4");
 
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
         assert_eq!(sheet.rows[0][0].text, "alpha");
@@ -3077,4 +3077,3 @@ mod clipboard_tsv_regression_tests {
         assert!(sheet.formulas.is_empty());
     }
 }
-
