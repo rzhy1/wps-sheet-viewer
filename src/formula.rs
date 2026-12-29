@@ -3344,7 +3344,11 @@ impl<'a> Evaluator<'a> {
                 let (Ok(hour), Ok(minute), Ok(second)) = (hour.as_num(), minute.as_num(), second.as_num()) else {
                     return Ok(FVal::Err("#VALUE!"));
                 };
-                if hour < 0.0 || minute < 0.0 || second < 0.0 { return Ok(FVal::Err("#NUM!")); }
+                if [hour, minute, second].iter().any(|value| {
+                    !value.is_finite() || *value < 0.0 || *value > 32_767.0
+                }) {
+                    return Ok(FVal::Err("#NUM!"));
+                }
                 let seconds = (hour.trunc() * 3600.0 + minute.trunc() * 60.0 + second.trunc()).rem_euclid(86_400.0);
                 Ok(FVal::Num(seconds / 86_400.0))
             }
@@ -6877,6 +6881,33 @@ mod extended_formula_function_tests {
         let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE","FALSE","TRUE"];
         for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
     }
+    #[test]
+    fn time_rejects_components_outside_excel_argument_range_and_wraps_valid_values() {
+        let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
+        let formulas = [
+            "=TIME(27,0,0)",
+            "=TIME(0,750,0)",
+            "=TIME(0,0,2000)",
+            "=TIME(32768,0,0)",
+            "=TIME(0,32768,0)",
+            "=TIME(0,0,32768)",
+            "=TIME(-1,0,0)",
+        ];
+        for (col, formula_text) in formulas.iter().enumerate() {
+            formula(&mut w.sheets[s],0,col,formula_text);
+        }
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        let expected=[0.125,750.0/1440.0,2000.0/86_400.0];
+        for (col, value) in expected.iter().enumerate() {
+            let actual=row[col].text.parse::<f64>().unwrap();
+            assert!((actual-value).abs()<1e-12,"TIME column {col}: {actual}");
+        }
+        for col in 3..7 {
+            assert_eq!(row[col].text,"#NUM!","TIME column {col}");
+        }
+    }
+
     #[test]
     fn timevalue_parses_excel_time_strings_and_rejects_invalid_times() {
         let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
