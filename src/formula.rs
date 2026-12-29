@@ -6791,7 +6791,7 @@ mod formula_change_kind_tests {
 #[cfg(test)]
 mod extended_formula_function_tests {
     use super::recalculate_workbook;
-    use crate::model::{SheetData,WorkbookData};
+    use crate::model::{DefinedName,SheetData,WorkbookData};
     fn make_sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
     fn formula(s:&mut SheetData,r:usize,c:usize,v:&str){val(s,r,c,v);s.formulas.insert((r,c),v.into());}
