@@ -3411,7 +3411,7 @@ fn derive_autofilter_hidden_rows(
                     "top10" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             let value = auto_filter_attribute(&e, b"val")
-                                .and_then(|value| value.parse::<f64>().ok())
+                                .map_or(Some(10.0), |value| value.parse::<f64>().ok())
                                 .filter(|value| value.is_finite() && *value > 0.0);
                             let top = auto_filter_attribute(&e, b"top")
                                 .is_none_or(|value| value == "1" || value.eq_ignore_ascii_case("true"));
