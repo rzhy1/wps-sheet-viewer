@@ -3305,9 +3305,24 @@ fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)>
         return None;
     }
     let whole_days = serial.floor();
-    // Convert the normalized 1900-system Excel serial to a Gregorian date.
-    // Excel's fictitious 1900-02-29 maps to 1900-02-28, as in its serial timeline.
-    let unix_days = whole_days as i64 - 25_569;
+    let excel_day = whole_days as i64;
+    let fraction = (serial - whole_days).clamp(0.0, 1.0);
+    let seconds_of_day = (fraction * 86_400.0 + 1e-7).floor().clamp(0.0, 86_399.0) as u32;
+    // Excel preserves the fictitious 1900-02-29 as serial 60. Keep it
+    // distinct so date-group filters do not collapse it into February 28.
+    if excel_day == 60 {
+        return Some((
+            1900,
+            2,
+            29,
+            seconds_of_day / 3_600,
+            (seconds_of_day % 3_600) / 60,
+            seconds_of_day % 60,
+        ));
+    }
+    // Before serial 60, Excel's epoch has no leap-day offset yet; from
+    // serial 61 onward, subtract the fictitious leap day as part of conversion.
+    let unix_days = excel_day - if excel_day < 60 { 25_568 } else { 25_569 };
     let z = unix_days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let day_of_era = z - era * 146_097;
@@ -3321,8 +3336,6 @@ fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)>
         year += 1;
     }
 
-    let fraction = (serial - whole_days).clamp(0.0, 1.0);
-    let seconds_of_day = (fraction * 86_400.0 + 1e-7).floor().clamp(0.0, 86_399.0) as u32;
     Some((
         i32::try_from(year).ok()?,
         u32::try_from(month).ok()?,
@@ -7537,6 +7550,30 @@ mod tests {
         assert_eq!(
             derive_autofilter_hidden_rows(&sheet, range, top_one).unwrap(),
             HashSet::from([2])
+        );
+    }
+
+    #[test]
+    fn autofilter_date_group_preserves_excel_1900_leap_day_compatibility() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue { text: "1900-01-01".to_string(), kind: CellKind::Date, date_serial: Some(1.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-02-28".to_string(), kind: CellKind::Date, date_serial: Some(59.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-02-29".to_string(), kind: CellKind::Date, date_serial: Some(60.0), ..CellValue::default() }],
+            vec![CellValue { text: "1900-03-01".to_string(), kind: CellKind::Date, date_serial: Some(61.0), ..CellValue::default() }],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 4, c1: 0 };
+        let february = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="1900" month="2" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, february).unwrap(),
+            HashSet::from([1, 4])
+        );
+
+        let leap_day = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="1900" month="2" day="29" dateTimeGrouping="day"/></filters></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, leap_day).unwrap(),
+            HashSet::from([1, 2, 4])
         );
     }
 
