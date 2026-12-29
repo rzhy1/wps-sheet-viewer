@@ -3206,11 +3206,18 @@ struct AutoFilterDateGroup {
     second: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AutoFilterDynamic {
+    AboveAverage,
+    BelowAverage,
+}
+
 #[derive(Default)]
 struct AutoFilterColumnRule {
     col_id: Option<usize>,
     values: Option<HashSet<String>>,
     date_groups: Vec<AutoFilterDateGroup>,
+    dynamic_filter: Option<AutoFilterDynamic>,
     include_blanks: bool,
     custom_filters: Vec<(String, String)>,
     custom_and: bool,
@@ -3434,6 +3441,42 @@ fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnR
     is_blank && rule.include_blanks
 }
 
+fn derive_autofilter_average_rows(
+    sheet: &SheetData,
+    range: AutoFilterRange,
+    col: usize,
+    above: bool,
+) -> HashSet<usize> {
+    let numeric_rows: Vec<(usize, f64)> = (range.r0.saturating_add(1)..=range.r1)
+        .filter_map(|row| {
+            let cell = sheet.rows.get(row)?.get(col)?;
+            let value = match cell.kind {
+                CellKind::Number => cell.text.trim().parse::<f64>().ok(),
+                CellKind::Date => cell.date_serial.or_else(|| cell.text.trim().parse::<f64>().ok()),
+                _ => None,
+            }?;
+            value.is_finite().then_some((row, value))
+        })
+        .collect();
+    if numeric_rows.is_empty() {
+        return HashSet::new();
+    }
+
+    // Divide before summing so a large but finite data set is less likely to
+    // overflow while calculating its arithmetic mean.
+    let divisor = numeric_rows.len() as f64;
+    let average = numeric_rows.iter().map(|(_, value)| value / divisor).sum::<f64>();
+    if !average.is_finite() {
+        return HashSet::new();
+    }
+    numeric_rows.into_iter()
+        .filter_map(|(row, value)| {
+            let included = if above { value > average } else { value < average };
+            included.then_some(row)
+        })
+        .collect()
+}
+
 fn derive_autofilter_top10_rows(
     sheet: &SheetData,
     range: AutoFilterRange,
@@ -3560,7 +3603,16 @@ fn derive_autofilter_hidden_rows(
                             }
                         }
                     }
-                    "dynamicFilter" | "colorFilter" | "iconFilter" => {
+                    "dynamicFilter" => {
+                        if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
+                            match auto_filter_attribute(&e, b"type").as_deref() {
+                                Some("aboveAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::AboveAverage),
+                                Some("belowAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::BelowAverage),
+                                _ => rule.unsupported = true,
+                            }
+                        }
+                    }
+                    "colorFilter" | "iconFilter" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             rule.unsupported = true;
                         }
@@ -3584,7 +3636,8 @@ fn derive_autofilter_hidden_rows(
         };
         let condition_count = (if rule.values.is_some() || !rule.date_groups.is_empty() { 1 } else { 0 })
             + (if !rule.custom_filters.is_empty() { 1 } else { 0 })
-            + (if rule.top10.is_some() { 1 } else { 0 });
+            + (if rule.top10.is_some() { 1 } else { 0 })
+            + (if rule.dynamic_filter.is_some() { 1 } else { 0 });
         if col_id > range.c1 - range.c0 || rule.unsupported || condition_count != 1 {
             return Err(format!("自动筛选列 {col_id} 使用了当前尚未支持的筛选条件"));
         }
@@ -3598,6 +3651,15 @@ fn derive_autofilter_hidden_rows(
             Some((col_id, derive_autofilter_top10_rows(sheet, range, col, top10)))
         })
         .collect();
+    let dynamic_rows: HashMap<usize, HashSet<usize>> = rules.iter()
+        .filter_map(|rule| {
+            let col_id = rule.col_id?;
+            let dynamic = rule.dynamic_filter?;
+            let col = range.c0 + col_id;
+            let above = matches!(dynamic, AutoFilterDynamic::AboveAverage);
+            Some((col_id, derive_autofilter_average_rows(sheet, range, col, above)))
+        })
+        .collect();
 
     let mut hidden = HashSet::new();
     for row in range.r0.saturating_add(1)..=range.r1 {
@@ -3608,6 +3670,8 @@ fn derive_autofilter_hidden_rows(
             let cell = sheet.rows.get(row).and_then(|values| values.get(col));
             let matches = if rule.top10.is_some() {
                 top10_rows.get(&col_id).is_some_and(|rows| rows.contains(&row))
+            } else if rule.dynamic_filter.is_some() {
+                dynamic_rows.get(&col_id).is_some_and(|rows| rows.contains(&row))
             } else {
                 auto_filter_column_matches(cell, rule)
             };
@@ -7623,6 +7687,31 @@ mod tests {
 
         let malformed = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><filters><dateGroupItem year="2025" month="13" dateTimeGrouping="month"/></filters></filterColumn></autoFilter>"#;
         assert!(derive_autofilter_hidden_rows(&sheet, range, malformed).is_err());
+    }
+
+    #[test]
+    fn autofilter_dynamic_above_and_below_average_filters_apply_strict_thresholds() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("值".to_string())],
+            vec![CellValue::infer_from_text("10".to_string())],
+            vec![CellValue::infer_from_text("20".to_string())],
+            vec![CellValue::infer_from_text("30".to_string())],
+            vec![CellValue::infer_from_text("not numeric".to_string())],
+            vec![CellValue::default()],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 5, c1: 0 };
+        let above = r#"<autoFilter ref="A1:A6"><filterColumn colId="0"><dynamicFilter type="aboveAverage"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, above).unwrap(),
+            HashSet::from([1, 2, 4, 5])
+        );
+
+        let below = r#"<autoFilter ref="A1:A6"><filterColumn colId="0"><dynamicFilter type="belowAverage"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, below).unwrap(),
+            HashSet::from([2, 3, 4, 5])
+        );
     }
 
     #[test]
