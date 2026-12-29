@@ -7955,7 +7955,7 @@ mod tests {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![CellValue::infer_from_text("Date".to_string())]];
         let range = AutoFilterRange { r0: 0, c0: 0, r1: 0, c1: 0 };
-        let xml = r#"<autoFilter ref="A1:A1"><filterColumn colId="0"><dynamicFilter type="thisMonth"/></filterColumn></autoFilter>"#;
+        let xml = r#"<autoFilter ref="A1:A1"><filterColumn colId="0"><dynamicFilter type="unknownDynamicFilter"/></filterColumn></autoFilter>"#;
         assert!(derive_autofilter_hidden_rows(&sheet, range, xml).is_err());
     }
 
