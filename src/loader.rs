@@ -7371,6 +7371,27 @@ mod tests {
     }
 
     #[test]
+    fn autofilter_top10_ranks_date_cells_by_excel_serial() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期/数值".to_string())],
+            vec![CellValue {
+                text: "2026-01-01".to_string(),
+                kind: CellKind::Date,
+                style_idx: 0,
+                date_serial: Some(46_000.0),
+            }],
+            vec![CellValue::infer_from_text("45000".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 2, c1: 0 };
+        let top_one = r#"<autoFilter ref="A1:A3"><filterColumn colId="0"><top10 val="1" top="1"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, top_one).unwrap(),
+            HashSet::from([2])
+        );
+    }
+
+    #[test]
     fn unsupported_autofilter_kinds_are_reported_instead_of_guessed() {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![CellValue::infer_from_text("Date".to_string())]];
