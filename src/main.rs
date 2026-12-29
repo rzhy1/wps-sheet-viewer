@@ -3108,11 +3108,11 @@ mod inline_formula_edit_regression_tests {
             file_name: "formula-bar-target-regression.xlsx".into(),
             source_format: SourceFormat::Xlsx,
             risk_info: WorkbookRiskInfo::default(),
-            sheets: vec![sheet],
+            sheets: vec![sheet, SheetData::default()],
         });
-        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
-            &app.workbook.as_ref().unwrap().sheets[0],
-        )];
+        app.sheet_layouts = app.workbook.as_ref().unwrap().sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect();
 
         app.select_single_cell(Some((0, 0)), false);
         app.formula_bar_edit_cell = app.focus_cell().map(|(r, c)| (app.active_sheet, r, c));
@@ -3121,13 +3121,16 @@ mod inline_formula_edit_regression_tests {
         // 模拟公式栏失焦前，网格点击已经把选区切换到了 B1。
         app.select_single_cell(Some((0, 1)), false);
         assert_eq!(app.formula_bar_text, "=20+22");
+        // 模拟切换工作表后才触发公式栏失焦提交，仍应写回原工作表。
+        app.active_sheet = 1;
         app.commit_formula_bar(false);
 
-        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        let workbook = app.workbook.as_ref().unwrap();
+        let sheet = &workbook.sheets[0];
         assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=20+22"));
         assert_eq!(sheet.rows[0][0].text, "42");
         assert!(!sheet.formulas.contains_key(&(0, 1)));
-        assert_eq!(app.focus_cell(), Some((0, 1)));
+        assert!(!workbook.sheets[1].formulas.contains_key(&(0, 0)));
     }
 
     #[test]
