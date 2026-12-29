@@ -3425,9 +3425,15 @@ impl<'a> Evaluator<'a> {
                 let Ok(weekend)=weekend else{return Ok(FVal::Err(weekend.err().unwrap_or("#VALUE!")));};
                 let all_days_weekend = weekend.iter().all(|day| *day);
                 let holiday_arg=args.get(3);
-                let holidays:HashSet<i64>=if let Some(arg)=holiday_arg {
-                    self.collect_all_values(std::slice::from_ref(arg)).into_iter().filter_map(|v|v.as_num().ok().filter(|n|valid(*n)).map(|n|n.floor() as i64)).collect()
-                }else{HashSet::new()};
+                let mut holidays = HashSet::new();
+                if let Some(arg) = holiday_arg {
+                    for value in self.collect_all_values(std::slice::from_ref(arg)) {
+                        if let Ok(number) = value.as_num() {
+                            if !valid(number) { return Ok(FVal::Err("#NUM!")); }
+                            holidays.insert(number.floor() as i64);
+                        }
+                    }
+                }
                 let is_workday=|day:i64|!weekend[excel_weekday_sunday_zero(day) as usize]&&!holidays.contains(&day);
                 if workday {
                     if all_days_weekend { return Ok(FVal::Err("#NUM!")); }
@@ -3469,13 +3475,15 @@ impl<'a> Evaluator<'a> {
                 if !valid_date(first) || !valid_date(second) {
                     return Ok(FVal::Err("#NUM!"));
                 }
-                let holidays: HashSet<i64> = if let Some(arg) = args.get(2) {
-                    self.collect_all_values(std::slice::from_ref(arg)).into_iter()
-                        .filter_map(|value| value.as_num().ok()
-                            .filter(|number| valid_date(*number))
-                            .map(|number| number.floor() as i64))
-                        .collect()
-                } else { HashSet::new() };
+                let mut holidays = HashSet::new();
+                if let Some(arg) = args.get(2) {
+                    for value in self.collect_all_values(std::slice::from_ref(arg)) {
+                        if let Ok(number) = value.as_num() {
+                            if !valid_date(number) { return Ok(FVal::Err("#NUM!")); }
+                            holidays.insert(number.floor() as i64);
+                        }
+                    }
+                }
                 if name == "NETWORKDAYS" {
                     let start = first.floor() as i64;
                     let end = second.floor() as i64;
@@ -6872,13 +6880,15 @@ mod extended_formula_function_tests {
             "=NETWORKDAYS.INTL(1,2958466,1)",
             "=TEXT(WORKDAY(DATE(2026,1,3),0),\"yyyy-mm-dd\")",
             "=TEXT(WORKDAY(DATE(2026,1,3),0,DATE(2026,1,3)),\"yyyy-mm-dd\")",
+            "=WORKDAY.INTL(DATE(2026,1,5),1,1,2958466)",
+            "=WORKDAY(DATE(2026,1,5),1,2958466)",
         ];
         for (col, formula_text) in formulas.iter().enumerate() {
             formula(&mut w.sheets[s],0,col,formula_text);
         }
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["2026-01-03","0","#NUM!","#NUM!","2026-01-03","2026-01-03"];
+        let expected=["2026-01-03","0","#NUM!","#NUM!","2026-01-03","2026-01-03","#NUM!","#NUM!"];
         for (col, value) in expected.iter().enumerate() {
             assert_eq!(row[col].text,*value,"date function column {col}");
         }
