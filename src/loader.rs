@@ -7364,6 +7364,9 @@ mod tests {
             derive_autofilter_hidden_rows(&sheet, range, top_half).unwrap(),
             HashSet::from([1, 4])
         );
+
+        let default_top10 = r#"<autoFilter ref="A1:A5"><filterColumn colId="0"><top10/></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, default_top10).unwrap().is_empty());
     }
 
     #[test]
