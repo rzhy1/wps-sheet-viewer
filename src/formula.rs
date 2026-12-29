@@ -7461,6 +7461,34 @@ mod defined_name_formula_tests {
     }
 
     #[test]
+    fn arithmetic_defined_name_dependencies_update_incrementally() {
+        let mut workbook = WorkbookData::default();
+        let mut sheet = SheetData::default();
+        sheet.name = "S".to_string();
+        sheet.set_cell_text_preserve_style(0, 0, "2".to_string());
+        sheet.set_cell_text_preserve_style(1, 0, "3".to_string());
+        sheet.set_cell_text_preserve_style(0, 1, "=TotalValue".to_string());
+        sheet.formulas.insert((0, 1), "=TotalValue".to_string());
+        workbook.sheets.push(sheet);
+        workbook.risk_info.defined_names.push(DefinedName {
+            name: "TotalValue".to_string(),
+            formula: "=A1+A2".to_string(),
+            local_sheet_id: None,
+            hidden: false,
+        });
+
+        let mut graph = FormulaDependencyGraph::default();
+        recalculate_workbook_with_graph(&mut workbook, &mut graph);
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "5");
+
+        workbook.sheets[0].set_cell_text_preserve_style(1, 0, "10".to_string());
+        super::recalculate_workbook_incremental_with_kind(
+            &mut workbook, &mut graph, 0, 1, 0, super::ChangeKind::Value,
+        );
+        assert_eq!(workbook.sheets[0].rows[0][1].text, "12");
+    }
+
+    #[test]
     fn circular_defined_name_expressions_return_ref_without_recursing_forever() {
         let mut workbook = WorkbookData::default();
         let mut sheet = SheetData::default();
