@@ -293,7 +293,8 @@ pub fn draw_spreadsheet_grid(
             .show_viewport(ui, |ui, _viewport| {
                 let (canvas_rect, resp) = ui.allocate_exact_size(
                     egui::vec2(scroll_w, scroll_h),
-                    egui::Sense::click_and_drag(),
+                    egui::Sense::click_and_drag()
+                        .union(egui::Sense::focusable_noninteractive()),
                 );
                 unfrozen_ox = canvas_rect.min.x - frozen_w;
                 unfrozen_oy = canvas_rect.min.y - frozen_h;
@@ -481,7 +482,8 @@ pub fn draw_spreadsheet_grid(
                 egui::pos2(grid_rect.right(), grid_rect.top() + frozen_h),
             ),
             ui.scope_id().with("wps_frozen_top_hit"),
-            egui::Sense::click_and_drag(),
+            egui::Sense::click_and_drag()
+                .union(egui::Sense::focusable_noninteractive()),
         ))
     } else {
         None
@@ -511,6 +513,12 @@ pub fn draw_spreadsheet_grid(
     let clicked = body_resp.clicked_by(egui::PointerButton::Primary)
         || frozen_top_resp.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
         || frozen_left_resp.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+
+    if clicked {
+        // 单击网格后将键盘焦点从工具栏/公式栏输入框切回工作表，
+        // 这样 Ctrl+C / Ctrl+V 等表格快捷键不会被上一个文本框截获。
+        body_resp.request_focus();
+    }
 
     if double_clicked {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
