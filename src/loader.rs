@@ -7776,6 +7776,19 @@ mod tests {
         };
         assert!(!auto_filter_custom_match(&boolean, "equal", "T*"));
         assert!(auto_filter_custom_match(&boolean, "notEqual", "T*"));
+
+        let date = CellValue {
+            text: "2025-12-29".to_string(),
+            kind: CellKind::Date,
+            date_serial: Some(46_020.0),
+            ..CellValue::default()
+        };
+        assert!(auto_filter_custom_match(&date, "equal", "46020"));
+        assert!(auto_filter_custom_match(&date, "greaterThan", "46019"));
+
+        let blank = CellValue::default();
+        assert!(!auto_filter_custom_match(&blank, "equal", "*"));
+        assert!(auto_filter_custom_match(&blank, "notEqual", "*"));
     }
 
     #[test]
