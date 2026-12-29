@@ -3423,30 +3423,31 @@ impl<'a> Evaluator<'a> {
                 if !valid(first) {return Ok(FVal::Err("#NUM!"));}
                 let weekend=parse_weekend_mask(args.get(2).and_then(|a|if let EvalArg::Val(v)=a{Some(v)}else{None}));
                 let Ok(weekend)=weekend else{return Ok(FVal::Err(weekend.err().unwrap_or("#VALUE!")));};
-                if weekend.iter().all(|day| *day) { return Ok(FVal::Err("#NUM!")); }
+                let all_days_weekend = weekend.iter().all(|day| *day);
                 let holiday_arg=args.get(3);
                 let holidays:HashSet<i64>=if let Some(arg)=holiday_arg {
                     self.collect_all_values(std::slice::from_ref(arg)).into_iter().filter_map(|v|v.as_num().ok().filter(|n|valid(*n)).map(|n|n.floor() as i64)).collect()
                 }else{HashSet::new()};
                 let is_workday=|day:i64|!weekend[excel_weekday_sunday_zero(day) as usize]&&!holidays.contains(&day);
                 if workday {
+                    if all_days_weekend { return Ok(FVal::Err("#NUM!")); }
                     if !second.is_finite()||second.trunc().abs()>1_000_000.0{return Ok(FVal::Err("#NUM!"));}
+                    // Excel specifies that a zero day offset returns start_date itself,
+                    // even when that date falls on a weekend or holiday.
+                    if second.trunc() == 0.0 { return Ok(FVal::Num(first.floor())); }
                     let mut day=first.floor() as i64;
                     let mut remaining=second.trunc() as i64;
                     let direction=if remaining<0 {-1} else {1};
-                    if remaining==0 && !is_workday(day) {
-                        for _ in 0..1_000_000 {day+=1;if is_workday(day){break;}}
-                    } else {
-                        let mut steps=0usize;
-                        while remaining!=0 {
-                            day+=direction;steps+=1;
-                            if steps>1_000_000{return Ok(FVal::Err("#NUM!"));}
-                            if is_workday(day){remaining-=direction;}
-                        }
+                    let mut steps=0usize;
+                    while remaining!=0 {
+                        day+=direction;steps+=1;
+                        if steps>1_000_000{return Ok(FVal::Err("#NUM!"));}
+                        if is_workday(day){remaining-=direction;}
                     }
                     if !(0..=2_958_465).contains(&day){Ok(FVal::Err("#NUM!"))}else{Ok(FVal::Num(day as f64))}
                 } else {
                     if !valid(second){return Ok(FVal::Err("#NUM!"));}
+                    if all_days_weekend { return Ok(FVal::Num(0.0)); }
                     let start=first.floor() as i64;let end=second.floor() as i64;
                     let direction=if end<start {-1.0}else{1.0};
                     let (low,high)=if end<start {(end,start)}else{(start,end)};
@@ -6863,6 +6864,26 @@ mod extended_formula_function_tests {
         let expected=["1","2026-01-06","0","1","2026-01-05","#NUM!","#NUM!","#VALUE!"];
         for (col, value) in expected.iter().enumerate() {
             assert_eq!(row[col].text,*value,"international workday column {col}");
+        }
+    }
+
+    #[test]
+    fn workday_intl_zero_offset_and_networkdays_intl_date_bounds_match_excel() {
+        let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
+        let formulas = [
+            "=TEXT(WORKDAY.INTL(DATE(2026,1,3),0,1),\"yyyy-mm-dd\")",
+            "=NETWORKDAYS.INTL(DATE(2026,1,1),DATE(2026,1,4),\"1111111\")",
+            "=NETWORKDAYS.INTL(-1,1,1)",
+            "=NETWORKDAYS.INTL(1,2958466,1)",
+        ];
+        for (col, formula_text) in formulas.iter().enumerate() {
+            formula(&mut w.sheets[s],0,col,formula_text);
+        }
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        let expected=["2026-01-03","0","#NUM!","#NUM!"];
+        for (col, value) in expected.iter().enumerate() {
+            assert_eq!(row[col].text,*value,"date function column {col}");
         }
     }
 
