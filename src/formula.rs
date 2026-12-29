@@ -5298,6 +5298,7 @@ fn apply_formula_results(
             Some(Ok(FVal::Empty)) => Some((String::new(), CellKind::Empty)),
             Some(Ok(FVal::Err(e))) => Some(((*e).to_string(), CellKind::Error)),
             // 未知函数可能来自尚未实现的函数或定义名称；沿用原缓存，避免破坏已有错误值。
+            Some(Err(FormulaError::UnknownFunction { .. })) => None,
             Some(Err(FormulaError::Parse { expected, .. }))
                 if expected == "单元格引用、TRUE/FALSE 或函数调用" =>
                     Some(("#NAME?".to_string(), CellKind::Error)),
@@ -6843,7 +6844,7 @@ mod formula_semantics_hardening_tests {
 #[cfg(test)]
 mod formula_change_kind_tests {
     use super::{recalculate_workbook_incremental_with_kind,recalculate_workbook_with_graph,ChangeKind,Evaluator,FVal,FormulaDependencyGraph,RangeIndex};
-    use crate::model::{DefinedName,SheetData,WorkbookData};
+    use crate::model::{SheetData,WorkbookData};
     use std::collections::{HashMap, HashSet};
     fn sheet(w:&mut WorkbookData)->usize{let mut s=SheetData::default();s.name="S".into();w.sheets.push(s);0}
     fn val(s:&mut SheetData,r:usize,c:usize,v:&str){s.set_cell_text_preserve_style(r,c,v.into());}
