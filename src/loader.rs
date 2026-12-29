@@ -3210,6 +3210,8 @@ struct AutoFilterDateGroup {
 enum AutoFilterDynamic {
     AboveAverage,
     BelowAverage,
+    DateRelative(&'static str),
+    Blanks,
 }
 
 #[derive(Default)]
@@ -3223,6 +3225,44 @@ struct AutoFilterColumnRule {
     custom_and: bool,
     top10: Option<AutoFilterTop10>,
     unsupported: bool,
+}
+
+fn auto_filter_dynamic_date_kind(value: &str) -> Option<&'static str> {
+    match value {
+        "today" => Some("today"),
+        "yesterday" => Some("yesterday"),
+        "tomorrow" => Some("tomorrow"),
+        "thisWeek" => Some("thisWeek"),
+        "lastWeek" => Some("lastWeek"),
+        "nextWeek" => Some("nextWeek"),
+        "thisMonth" => Some("thisMonth"),
+        "lastMonth" => Some("lastMonth"),
+        "nextMonth" => Some("nextMonth"),
+        "thisQuarter" => Some("thisQuarter"),
+        "lastQuarter" => Some("lastQuarter"),
+        "nextQuarter" => Some("nextQuarter"),
+        "thisYear" => Some("thisYear"),
+        "lastYear" => Some("lastYear"),
+        "nextYear" => Some("nextYear"),
+        "yearToDate" => Some("yearToDate"),
+        "Q1" => Some("Q1"),
+        "Q2" => Some("Q2"),
+        "Q3" => Some("Q3"),
+        "Q4" => Some("Q4"),
+        "M1" => Some("M1"),
+        "M2" => Some("M2"),
+        "M3" => Some("M3"),
+        "M4" => Some("M4"),
+        "M5" => Some("M5"),
+        "M6" => Some("M6"),
+        "M7" => Some("M7"),
+        "M8" => Some("M8"),
+        "M9" => Some("M9"),
+        "M10" => Some("M10"),
+        "M11" => Some("M11"),
+        "M12" => Some("M12"),
+        _ => None,
+    }
 }
 
 fn auto_filter_attribute(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
@@ -3441,6 +3481,144 @@ fn auto_filter_column_matches(cell: Option<&CellValue>, rule: &AutoFilterColumnR
     is_blank && rule.include_blanks
 }
 
+fn autofilter_days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn autofilter_dynamic_date_range(
+    filter_type: &str,
+    today_serial: f64,
+) -> Option<(i64, i64)> {
+    let today = today_serial.floor() as i64;
+    let (year, month, day, _, _, _) = auto_filter_date_parts(today_serial)?;
+    let month_start = today - i64::from(day - 1);
+    let month_days = i64::from(autofilter_days_in_month(year, month));
+    let year_start = month_start - (1..month).map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>();
+    let year_days = if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) { 366 } else { 365 };
+
+    let range = match filter_type {
+        "today" => (today, today + 1),
+        "yesterday" => (today - 1, today),
+        "tomorrow" => (today + 1, today + 2),
+        "thisWeek" | "lastWeek" | "nextWeek" => {
+            // Excel's week starts on Monday for these dynamic date filters.
+            // Excel serials from 1900-03-01 onward include the fictitious
+            // 1900-02-29; serial 2 is therefore Tuesday, not Sunday.
+            let monday = today - (today - 2).rem_euclid(7);
+            match filter_type {
+                "thisWeek" => (monday, monday + 7),
+                "lastWeek" => (monday - 7, monday),
+                _ => (monday + 7, monday + 14),
+            }
+        }
+        "thisMonth" => (month_start, month_start + month_days),
+        "lastMonth" => {
+            let previous_month = if month == 1 { 12 } else { month - 1 };
+            let previous_year = if month == 1 { year - 1 } else { year };
+            let start = month_start - i64::from(autofilter_days_in_month(previous_year, previous_month));
+            (start, month_start)
+        }
+        "nextMonth" => (month_start + month_days, month_start + month_days + i64::from(
+            autofilter_days_in_month(if month == 12 { year + 1 } else { year }, if month == 12 { 1 } else { month + 1 })
+        )),
+        "thisQuarter" | "lastQuarter" | "nextQuarter" => {
+            let quarter_start_month = ((month - 1) / 3) * 3 + 1;
+            let quarter_start = month_start - (quarter_start_month..month)
+                .map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>();
+            let quarter_days = (quarter_start_month..quarter_start_month + 3)
+                .map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>();
+            match filter_type {
+                "thisQuarter" => (quarter_start, quarter_start + quarter_days),
+                "lastQuarter" => {
+                    let previous_start_month = if quarter_start_month == 1 { 10 } else { quarter_start_month - 3 };
+                    let previous_year = if quarter_start_month == 1 { year - 1 } else { year };
+                    let previous_days = (previous_start_month..previous_start_month + 3)
+                        .map(|m| i64::from(autofilter_days_in_month(previous_year, m))).sum::<i64>();
+                    (quarter_start - previous_days, quarter_start)
+                }
+                _ => {
+                    let next_start = quarter_start + quarter_days;
+                    let next_start_month = if quarter_start_month == 10 { 1 } else { quarter_start_month + 3 };
+                    let next_year = if quarter_start_month == 10 { year + 1 } else { year };
+                    let next_days = (next_start_month..next_start_month + 3)
+                        .map(|m| i64::from(autofilter_days_in_month(next_year, m))).sum::<i64>();
+                    (next_start, next_start + next_days)
+                },
+            }
+        }
+        "thisYear" => (year_start, year_start + year_days),
+        "lastYear" => {
+            let previous_days = if (year - 1) % 400 == 0 || ((year - 1) % 4 == 0 && (year - 1) % 100 != 0) { 366 } else { 365 };
+            (year_start - previous_days, year_start)
+        }
+        "nextYear" => {
+            let next_year_days = if (year + 1) % 400 == 0 || ((year + 1) % 4 == 0 && (year + 1) % 100 != 0) { 366 } else { 365 };
+            (year_start + year_days, year_start + year_days + next_year_days)
+        },
+        "yearToDate" => (year_start, today + 1),
+        "Q1" | "Q2" | "Q3" | "Q4" => {
+            let quarter = filter_type[1..].parse::<u32>().ok()?;
+            let start_month = (quarter - 1) * 3 + 1;
+            let start = (1..start_month)
+                .map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>() + year_start;
+            let days = (start_month..start_month + 3)
+                .map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>();
+            (start, start + days)
+        }
+        _ => return None,
+    };
+    Some(range)
+}
+
+fn auto_filter_dynamic_date_matches(serial: f64, filter_type: &str, today_serial: f64) -> bool {
+    let Some((_, month, _, _, _, _)) = auto_filter_date_parts(serial) else {
+        return false;
+    };
+    if filter_type.starts_with('M') {
+        return filter_type[1..].parse::<u32>().ok() == Some(month);
+    }
+    if matches!(filter_type, "Q1" | "Q2" | "Q3" | "Q4") {
+        let quarter = (month - 1) / 3 + 1;
+        return filter_type[1..].parse::<u32>().ok() == Some(quarter);
+    }
+    let Some((start, end)) = autofilter_dynamic_date_range(filter_type, today_serial) else {
+        return false;
+    };
+    let day = serial.floor() as i64;
+    day >= start && day < end
+}
+
+fn derive_autofilter_dynamic_rows(
+    sheet: &SheetData,
+    range: AutoFilterRange,
+    col: usize,
+    filter: AutoFilterDynamic,
+    today_serial: f64,
+) -> HashSet<usize> {
+    match filter {
+        AutoFilterDynamic::AboveAverage => derive_autofilter_average_rows(sheet, range, col, true),
+        AutoFilterDynamic::BelowAverage => derive_autofilter_average_rows(sheet, range, col, false),
+        AutoFilterDynamic::Blanks => (range.r0.saturating_add(1)..=range.r1)
+            .filter(|row| sheet.rows.get(*row).and_then(|cells| cells.get(col))
+                .is_none_or(|cell| cell.kind == CellKind::Empty || cell.text.is_empty()))
+            .collect(),
+        AutoFilterDynamic::DateRelative(kind) => (range.r0.saturating_add(1)..=range.r1)
+            .filter(|row| {
+                sheet.rows.get(*row).and_then(|cells| cells.get(col))
+                    .filter(|cell| cell.kind == CellKind::Date)
+                    .and_then(|cell| cell.date_serial.or_else(|| cell.text.trim().parse::<f64>().ok()))
+                    .is_some_and(|serial| auto_filter_dynamic_date_matches(serial, kind, today_serial))
+            })
+            .collect(),
+    }
+}
+
 fn derive_autofilter_average_rows(
     sheet: &SheetData,
     range: AutoFilterRange,
@@ -3605,10 +3783,26 @@ fn derive_autofilter_hidden_rows(
                     }
                     "dynamicFilter" => {
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
-                            match auto_filter_attribute(&e, b"type").as_deref() {
-                                Some("aboveAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::AboveAverage),
-                                Some("belowAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::BelowAverage),
-                                _ => rule.unsupported = true,
+                            let filter_type = auto_filter_attribute(&e, b"type");
+                            let std_dev = auto_filter_attribute(&e, b"stdDev")
+                                .map(|value| value.parse::<u32>().ok())
+                                .unwrap_or(Some(0));
+                            if std_dev != Some(0) {
+                                rule.unsupported = true;
+                            } else {
+                                match filter_type.as_deref() {
+                                    Some("aboveAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::AboveAverage),
+                                    Some("belowAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::BelowAverage),
+                                    Some("null") => rule.dynamic_filter = Some(AutoFilterDynamic::Blanks),
+                                    Some(kind) => {
+                                        if let Some(kind) = auto_filter_dynamic_date_kind(kind) {
+                                            rule.dynamic_filter = Some(AutoFilterDynamic::DateRelative(kind));
+                                        } else {
+                                            rule.unsupported = true;
+                                        }
+                                    }
+                                    None => rule.unsupported = true,
+                                }
                             }
                         }
                     }
@@ -3651,13 +3845,13 @@ fn derive_autofilter_hidden_rows(
             Some((col_id, derive_autofilter_top10_rows(sheet, range, col, top10)))
         })
         .collect();
+    let today_serial = crate::formula::current_local_excel_serial();
     let dynamic_rows: HashMap<usize, HashSet<usize>> = rules.iter()
         .filter_map(|rule| {
             let col_id = rule.col_id?;
             let dynamic = rule.dynamic_filter?;
             let col = range.c0 + col_id;
-            let above = matches!(dynamic, AutoFilterDynamic::AboveAverage);
-            Some((col_id, derive_autofilter_average_rows(sheet, range, col, above)))
+            Some((col_id, derive_autofilter_dynamic_rows(sheet, range, col, dynamic, today_serial)))
         })
         .collect();
 
@@ -7715,11 +7909,89 @@ mod tests {
     }
 
     #[test]
+    fn autofilter_relative_date_dynamic_filters_use_calendar_boundaries() {
+        use super::auto_filter_dynamic_date_matches;
+        let today = 46_020.0; // 2025-12-29, Monday.
+        for (serial, kind, expected) in [
+            (46_020.0, "today", true),
+            (46_019.0, "yesterday", true),
+            (46_021.0, "tomorrow", true),
+            (46_020.0, "thisWeek", true),
+            (46_026.0, "thisWeek", true),
+            (46_019.0, "thisWeek", false),
+            (46_013.0, "lastWeek", true),
+            (46_027.0, "nextWeek", true),
+            (46_020.0, "thisMonth", true),
+            (45_962.0, "lastMonth", true),
+            (46_023.0, "nextMonth", true),
+            (45_931.0, "thisQuarter", true),
+            (45_839.0, "lastQuarter", true),
+            (46_023.0, "nextQuarter", true),
+            (45_658.0, "thisYear", true),
+            (45_292.0, "lastYear", true),
+            (46_023.0, "nextYear", true),
+            (45_658.0, "yearToDate", true),
+            (46_021.0, "yearToDate", false),
+            (45_931.0, "Q4", true),
+            (46_023.0, "Q1", true),
+            (45_962.0, "M11", true),
+        ] {
+            assert_eq!(
+                auto_filter_dynamic_date_matches(serial, kind, today),
+                expected,
+                "serial {serial}, dynamic filter {kind}"
+            );
+        }
+
+        // Leap-year rollover: the next calendar year has 365 days, not 366.
+        assert!(auto_filter_dynamic_date_matches(45_658.0, "nextYear", 45_351.0));
+        assert!(auto_filter_dynamic_date_matches(46_022.0, "nextYear", 45_351.0));
+        assert!(!auto_filter_dynamic_date_matches(46_023.0, "nextYear", 45_351.0));
+    }
+
+    #[test]
+    fn autofilter_relative_date_dynamic_filters_are_parsed_from_ooxml() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue { text: "2025-12-29".to_string(), kind: CellKind::Date, date_serial: Some(46_020.0), ..CellValue::default() }],
+            vec![CellValue { text: "2025-11-01".to_string(), kind: CellKind::Date, date_serial: Some(45_962.0), ..CellValue::default() }],
+            vec![CellValue { text: "2026-01-01".to_string(), kind: CellKind::Date, date_serial: Some(46_023.0), ..CellValue::default() }],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 0 };
+        let december = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><dynamicFilter type="M12"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, december).unwrap(),
+            HashSet::from([2, 3])
+        );
+
+        let unsupported_std_dev = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><dynamicFilter type="aboveAverage" stdDev="invalid"/></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, unsupported_std_dev).is_err());
+    }
+
+    #[test]
+    fn autofilter_dynamic_null_filter_selects_only_blank_cells() {
+        use super::{derive_autofilter_dynamic_rows, AutoFilterDynamic};
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue { text: "2025-12-29".to_string(), kind: CellKind::Date, date_serial: Some(46_020.0), ..CellValue::default() }],
+            vec![CellValue::default()],
+            vec![CellValue::infer_from_text("文本".to_string())],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 0 };
+        assert_eq!(
+            derive_autofilter_dynamic_rows(&sheet, range, 0, AutoFilterDynamic::Blanks, 46_020.0),
+            HashSet::from([2])
+        );
+    }
+
+    #[test]
     fn unsupported_autofilter_kinds_are_reported_instead_of_guessed() {
         let mut sheet = SheetData::default();
         sheet.rows = vec![vec![CellValue::infer_from_text("Date".to_string())]];
         let range = AutoFilterRange { r0: 0, c0: 0, r1: 0, c1: 0 };
-        let xml = r#"<autoFilter ref="A1:A1"><filterColumn colId="0"><dynamicFilter type="thisMonth"/></filterColumn></autoFilter>"#;
+        let xml = r#"<autoFilter ref="A1:A1"><filterColumn colId="0"><dynamicFilter type="unknownDynamicFilter"/></filterColumn></autoFilter>"#;
         assert!(derive_autofilter_hidden_rows(&sheet, range, xml).is_err());
     }
 
