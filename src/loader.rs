@@ -3227,6 +3227,44 @@ struct AutoFilterColumnRule {
     unsupported: bool,
 }
 
+fn auto_filter_dynamic_date_kind(value: &str) -> Option<&'static str> {
+    match value {
+        "today" => Some("today"),
+        "yesterday" => Some("yesterday"),
+        "tomorrow" => Some("tomorrow"),
+        "thisWeek" => Some("thisWeek"),
+        "lastWeek" => Some("lastWeek"),
+        "nextWeek" => Some("nextWeek"),
+        "thisMonth" => Some("thisMonth"),
+        "lastMonth" => Some("lastMonth"),
+        "nextMonth" => Some("nextMonth"),
+        "thisQuarter" => Some("thisQuarter"),
+        "lastQuarter" => Some("lastQuarter"),
+        "nextQuarter" => Some("nextQuarter"),
+        "thisYear" => Some("thisYear"),
+        "lastYear" => Some("lastYear"),
+        "nextYear" => Some("nextYear"),
+        "yearToDate" => Some("yearToDate"),
+        "Q1" => Some("Q1"),
+        "Q2" => Some("Q2"),
+        "Q3" => Some("Q3"),
+        "Q4" => Some("Q4"),
+        "M1" => Some("M1"),
+        "M2" => Some("M2"),
+        "M3" => Some("M3"),
+        "M4" => Some("M4"),
+        "M5" => Some("M5"),
+        "M6" => Some("M6"),
+        "M7" => Some("M7"),
+        "M8" => Some("M8"),
+        "M9" => Some("M9"),
+        "M10" => Some("M10"),
+        "M11" => Some("M11"),
+        "M12" => Some("M12"),
+        _ => None,
+    }
+}
+
 fn auto_filter_attribute(e: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|attribute| {
         if attribute.key.as_ref().as_bytes() == name {
@@ -3531,7 +3569,6 @@ fn autofilter_dynamic_date_range(
                 .map(|m| i64::from(autofilter_days_in_month(year, m))).sum::<i64>();
             (start, start + days)
         }
-        _ if filter_type.starts_with('M') => return None
         _ => return None,
     };
     Some(range)
@@ -3755,17 +3792,14 @@ fn derive_autofilter_hidden_rows(
                                     Some("aboveAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::AboveAverage),
                                     Some("belowAverage") => rule.dynamic_filter = Some(AutoFilterDynamic::BelowAverage),
                                     Some("null") => rule.dynamic_filter = Some(AutoFilterDynamic::Blanks),
-                                    Some(kind) if matches!(kind,
-                                        "today" | "yesterday" | "tomorrow"
-                                        | "thisWeek" | "lastWeek" | "nextWeek"
-                                        | "thisMonth" | "lastMonth" | "nextMonth"
-                                        | "thisQuarter" | "lastQuarter" | "nextQuarter"
-                                        | "thisYear" | "lastYear" | "nextYear" | "yearToDate"
-                                        | "Q1" | "Q2" | "Q3" | "Q4"
-                                        | "M1" | "M2" | "M3" | "M4" | "M5" | "M6"
-                                        | "M7" | "M8" | "M9" | "M10" | "M11" | "M12"
-                                    ) => rule.dynamic_filter = Some(AutoFilterDynamic::DateRelative(kind)),
-                                    _ => rule.unsupported = true,
+                                    Some(kind) => {
+                                        if let Some(kind) = auto_filter_dynamic_date_kind(kind) {
+                                            rule.dynamic_filter = Some(AutoFilterDynamic::DateRelative(kind));
+                                        } else {
+                                            rule.unsupported = true;
+                                        }
+                                    }
+                                    None => rule.unsupported = true,
                                 }
                             }
                         }
