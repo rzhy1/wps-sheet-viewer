@@ -602,7 +602,9 @@ impl ViewerApp {
                             .frame(egui::Frame::NONE),
                     );
                     if fx_resp.gained_focus() {
-                        self.formula_bar_edit_cell = self.focus_cell();
+                        self.formula_bar_edit_cell = self
+                            .focus_cell()
+                            .map(|(r, c)| (self.active_sheet, r, c));
                     }
                     // egui 单行输入框在 Enter 时的失焦行为会随焦点转移路径变化；
                     // 同时检查“仍持有焦点”和“本帧刚失焦”，避免 Enter 被漏掉。
