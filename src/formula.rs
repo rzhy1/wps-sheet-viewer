@@ -5140,6 +5140,8 @@ pub fn recalculate_workbook_with_graph(
     } else {
         0.001
     };
+    // 公式文本在迭代轮次之间不变，token cache 只需在整次重算开始时清空。
+    graph.token_cache.clear();
 
     for _ in 0..max_iterations {
         let previous = snapshot_formula_texts(workbook);
@@ -5171,7 +5173,6 @@ fn recalculate_workbook_with_graph_once(
         .collect();
 
     graph.cache.clear();
-    graph.token_cache.clear();
     graph.static_dependents.clear();
     graph.static_range_dependents.clear();
     graph.static_range_index.clear();
