@@ -3831,14 +3831,14 @@ fn set_workbook_iterative_calc_xml(
         match reader.read_event() {
             Ok(Event::Start(element)) => {
                 let event_end = reader.buffer_position() as usize;
-                if element.name().as_ref() == b"calcPr" {
+                if element.name().as_ref() == "calcPr" {
                     calc_pr = Some((event_start, event_end));
                     break;
                 }
             }
             Ok(Event::Empty(element)) => {
                 let event_end = reader.buffer_position() as usize;
-                if element.name().as_ref() == b"calcPr" {
+                if element.name().as_ref() == "calcPr" {
                     calc_pr = Some((event_start, event_end));
                     break;
                 }
@@ -4350,7 +4350,7 @@ fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(element)) | Ok(Event::Empty(element))
-                if element.name().as_ref() == b"calcPr" =>
+                if element.name().as_ref() == "calcPr" =>
             {
                 let mut iterate_enabled = false;
                 let mut iterate_count = 0u32;
@@ -4361,16 +4361,16 @@ fn parse_workbook_calc_properties(xml: &str) -> Option<(bool, u32, f64)> {
                         .ok()?
                         .into_owned();
                     match attribute.key.as_ref() {
-                        b"iterate" => {
+                        "iterate" => {
                             iterate_enabled = matches!(
                                 value.trim().to_ascii_lowercase().as_str(),
                                 "1" | "true"
                             );
                         }
-                        b"iterateCount" => {
+                        "iterateCount" => {
                             iterate_count = value.trim().parse().unwrap_or(0);
                         }
-                        b"iterateDelta" => {
+                        "iterateDelta" => {
                             iterate_delta = value.trim().parse().unwrap_or(0.0);
                         }
                         _ => {}
