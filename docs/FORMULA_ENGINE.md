@@ -29,7 +29,7 @@
 
 ## 函数兼容范围
 
-已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。`SUBTOTAL` 支持 1–11 与 101–111 编号，并忽略引用区域内嵌套的 `SUBTOTAL` 公式；1–11 会排除已识别的自动筛选隐藏行，101–111 还会排除手动隐藏行。当前支持自动筛选值列表、常见 `customFilters` 比较条件、Top 10/Bottom 10 数值项或百分比筛选（阈值并列值一并保留），以及基于 Excel 日期序列的年、月、日、时、分、秒分组条件。动态筛选支持高于/低于平均值、空白、今天/昨天/明天、本周/上周/下周、本月/上月/下月、本季度/上季度/下季度、本年/上年/下年、年初至今，以及 Q1–Q4、M1–M12；周以星期一为起始日。颜色/图标筛选仍未实现。筛选可见性会在重算时按当前单元格值刷新；包含 AutoFilter 的工作簿在增量值编辑时回退完整重算，保证筛选列更新与 SUBTOTAL 结果一致。
+已实现基础版本的数学/统计函数包括 CEILING、FLOOR、MROUND、GCD、LCM、FACT、COMBIN、PERMUT、EVEN、ODD、SIGN、SUMSQ、RAND、RANDBETWEEN、STDEV.S、STDEV.P、VAR.S、VAR.P、MEDIAN、LARGE、SMALL、RANK.EQ、MAXIFS、MINIFS、PERCENTILE.INC、QUARTILE.INC、AVERAGEA 和 SUBTOTAL。`SUBTOTAL` 支持 1–11 与 101–111 编号，并忽略引用区域内嵌套的 `SUBTOTAL` 公式；1–11 会排除已识别的自动筛选隐藏行，101–111 还会排除手动隐藏行。当前支持自动筛选值列表、常见 `customFilters` 比较条件（数字/日期按数值语义比较，文本保留文本语义，通配符仅匹配文本单元格）、Top 10/Bottom 10 数值项或百分比筛选（阈值并列值一并保留），以及基于 Excel 日期序列的年、月、日、时、分、秒分组条件。动态筛选支持高于/低于平均值、空白、今天/昨天/明天、本周/上周/下周、本月/上月/下月、本季度/上季度/下季度、本年/上年/下年、年初至今，以及 Q1–Q4、M1–M12；周以星期一为起始日。颜色/图标筛选仍未实现。筛选可见性会在重算时按当前单元格值刷新；包含 AutoFilter 的工作簿在增量值编辑时回退完整重算，保证筛选列更新与 SUBTOTAL 结果一致。
 
 惰性分支包括 IF、IFERROR、IFNA、IFS、SWITCH 和 CHOOSE；逻辑函数包括 AND、OR、NOT、XOR、TRUE() 和 FALSE()。
 
