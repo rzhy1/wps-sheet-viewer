@@ -6016,11 +6016,15 @@ fn verify_saved_xlsx(
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
-                let expected_error = orig_sheet
-                    .formulas
-                    .get(&(r, c))
-                    .filter(|formula| is_error_literal_formula(formula))
-                    .map(|formula| formula.trim().trim_start_matches('='));
+                let expected_error = orig_sheet.formulas.get(&(r, c)).and_then(|formula| {
+                    if is_error_literal_formula(formula) {
+                        Some(formula.trim().trim_start_matches('='))
+                    } else if cell.kind == CellKind::Error {
+                        Some(cell.text.as_str())
+                    } else {
+                        None
+                    }
+                });
                 if (cell.text.is_empty() && expected_error.is_none())
                     || (orig_sheet.formulas.contains_key(&(r, c)) && expected_error.is_none())
                 {
@@ -6767,6 +6771,166 @@ fn restore_formula_string_result_types_xml(
     Ok(())
 }
 
+fn patch_formula_error_result_cells_xml(
+    xml: &str,
+    errors: &HashMap<String, String>,
+) -> Result<String, String> {
+    let mut output = xml.to_string();
+    let mut ordered: Vec<_> = errors.iter().collect();
+    ordered.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    for (coordinate, error_value) in ordered {
+        if !matches!(
+            error_value.as_str(),
+            "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A" | "#GETTING_DATA"
+        ) {
+            return Err(format!(
+                "公式错误结果 [{coordinate}] 使用了不支持的 Excel 错误值 [{error_value}]"
+            ));
+        }
+
+        let attribute = format!("r=\"{coordinate}\"");
+        let attribute_pos = output
+            .find(&attribute)
+            .ok_or_else(|| format!("公式错误结果恢复失败：找不到单元格 [{coordinate}]"))?;
+        let cell_start = output[..attribute_pos]
+            .rfind("<c")
+            .ok_or_else(|| format!("公式错误结果恢复失败：找不到单元格 [{coordinate}] 的起始标签"))?;
+        let opening_end = attribute_pos
+            + output[attribute_pos..]
+                .find('>')
+                .ok_or_else(|| format!("公式错误结果恢复失败：单元格 [{coordinate}] 标签不完整"))?;
+        let closing_start = opening_end + 1
+            + output[opening_end + 1..]
+                .find("</c>")
+                .ok_or_else(|| format!("公式错误结果恢复失败：单元格 [{coordinate}] 缺少结束标签"))?;
+        let cell_content = &output[opening_end + 1..closing_start];
+        if !cell_content.contains("<f") || !cell_content.contains("<v>") {
+            return Err(format!(
+                "公式错误结果恢复失败：单元格 [{coordinate}] 缺少公式节点或缓存结果"
+            ));
+        }
+        if !cell_content.contains(&format!("<v>{error_value}</v>")) {
+            return Err(format!(
+                "公式错误结果恢复失败：单元格 [{coordinate}] 的缓存值与模型不一致"
+            ));
+        }
+
+        let mut opening = output[cell_start..=opening_end].to_string();
+        if let Some(type_start) = opening.find(" t=\"") {
+            let value_start = type_start + 4;
+            let value_end = value_start
+                + opening[value_start..]
+                    .find('"')
+                    .ok_or_else(|| format!("公式错误结果恢复失败：单元格 [{coordinate}] 类型属性不完整"))?;
+            opening.replace_range(value_start..value_end, "e");
+        } else {
+            opening.insert_str(opening.len() - 1, " t=\"e\"");
+        }
+        output.replace_range(cell_start..=opening_end, &opening);
+    }
+
+    Ok(output)
+}
+
+/// 将公式的错误缓存从字符串类型修正为 OOXML 原生错误类型，同时保留公式节点。
+fn restore_formula_error_result_types_xml(
+    path: &Path,
+    workbook: &WorkbookData,
+    written_names: &[String],
+) -> Result<(), String> {
+    let mut errors_by_path: HashMap<String, HashMap<String, String>> = HashMap::new();
+    {
+        let source = File::open(path)
+            .map_err(|error| format!("重新打开公式错误结果恢复 XLSX 失败: {error}"))?;
+        let mut archive = ZipArchive::new(source)
+            .map_err(|error| format!("读取公式错误结果恢复 XLSX ZIP 失败: {error}"))?;
+        let meta = parse_workbook_xml_meta(&mut archive);
+        for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+            let Some(sheet_name) = written_names.get(sheet_index) else { continue; };
+            let Some(sheet_path) = meta.sheet_paths.get(sheet_name) else {
+                return Err(format!("公式错误结果恢复失败：找不到工作表 [{sheet_name}] 的 XML 路径"));
+            };
+            for (&(row, col), formula) in &sheet.formulas {
+                if is_error_literal_formula(formula) {
+                    continue;
+                }
+                let Some(cell) = sheet.rows.get(row).and_then(|cells| cells.get(col)) else {
+                    continue;
+                };
+                if cell.kind != CellKind::Error || cell.text.is_empty() {
+                    continue;
+                }
+                if row >= 1_048_576 || col >= 16_384 {
+                    return Err(format!("工作表 [{}] 的公式错误结果坐标超出 XLSX 行列上限", sheet.name));
+                }
+                let coordinate = format!("{}{}", col_to_excel_name(col), row + 1);
+                if errors_by_path
+                    .entry(sheet_path.clone())
+                    .or_default()
+                    .insert(coordinate.clone(), cell.text.clone())
+                    .is_some()
+                {
+                    return Err(format!("工作表 [{}] 存在重复公式错误结果坐标 [{coordinate}]", sheet.name));
+                }
+            }
+        }
+    }
+    errors_by_path.retain(|_, errors| !errors.is_empty());
+    if errors_by_path.is_empty() {
+        return Ok(());
+    }
+
+    let source = File::open(path)
+        .map_err(|error| format!("重新打开公式错误结果恢复 XLSX 失败: {error}"))?;
+    let mut archive = ZipArchive::new(source)
+        .map_err(|error| format!("读取公式错误结果恢复 XLSX ZIP 失败: {error}"))?;
+    let rewrite_path = path.with_extension("formula-error-results.tmp.xlsx");
+    let guard = TempFileGuard(rewrite_path.clone());
+    let target = File::create(&rewrite_path)
+        .map_err(|error| format!("创建公式错误结果恢复文件失败: {error}"))?;
+    let mut writer = ZipWriter::new(target);
+    let mut patched_paths = HashSet::new();
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 XLSX ZIP 条目失败: {error}"))?;
+        let name = entry.name()
+            .map_err(|error| format!("读取 XLSX ZIP 条目名称失败: {error}"))?
+            .to_string();
+        let is_dir = entry.is_dir();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)
+            .map_err(|error| format!("读取 XLSX 部件 [{name}] 失败: {error}"))?;
+
+        if !is_dir {
+            if let Some(errors) = errors_by_path.get(&name) {
+                let xml = String::from_utf8(data)
+                    .map_err(|error| format!("工作表 [{name}] XML 不是 UTF-8: {error}"))?;
+                data = patch_formula_error_result_cells_xml(&xml, errors)?.into_bytes();
+                patched_paths.insert(name.clone());
+            }
+        }
+        if is_dir {
+            writer.add_directory(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 目录失败: {error}"))?;
+        } else {
+            writer.start_file(name, SimpleFileOptions::default())
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+            writer.write_all(&data)
+                .map_err(|error| format!("写入 XLSX 部件失败: {error}"))?;
+        }
+    }
+
+    if patched_paths.len() != errors_by_path.len() {
+        return Err("公式错误结果恢复失败：至少一个工作表 XML 部件未能定位".to_string());
+    }
+    writer.finish().map_err(|error| format!("完成公式错误结果恢复 ZIP 失败: {error}"))?;
+    replace_file_safely(&rewrite_path, path, false)?;
+    drop(guard);
+    Ok(())
+}
+
 fn restore_error_formula_values_xml(
     path: &Path,
     workbook: &WorkbookData,
@@ -7314,6 +7478,7 @@ pub fn save_workbook_xlsx_safe(
         wb.risk_info.iterate_delta,
     )?;
     restore_error_formula_values_xml(&tmp_path, wb, &written_names)?;
+    restore_formula_error_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_formula_string_result_types_xml(&tmp_path, wb, &written_names)?;
     restore_auto_filter_xml(&tmp_path, &wb.sheets)?;
     restore_builtin_defined_names_xml(&tmp_path, &wb.risk_info.defined_names)?;
@@ -7525,7 +7690,25 @@ mod tests {
         let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
         save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
             .expect("a formula evaluation error must not prevent saving the workbook");
+
+        let file = File::open(&path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let xml = read_zip_string(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        let cell_xml = xml
+            .split("<c ")
+            .find(|part| part.starts_with("r=\"A1\""))
+            .and_then(|part| part.split("</c>").next())
+            .expect("formula error cell XML must exist");
+        assert!(
+            cell_xml.contains("t=\"e\"")
+                && cell_xml.contains("<f>ROUND(N9*N7,0)+N16dsass")
+                && cell_xml.contains("<v>#NAME?</v>"),
+            "formula error must retain its formula and use native OOXML error type: {cell_xml}"
+        );
+
         let reopened = load_spreadsheet(&path).expect("saved workbook must reopen");
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "#NAME?");
+        assert_eq!(reopened.sheets[0].rows[0][0].kind, CellKind::Error);
         assert_eq!(reopened.sheets[0].rows[0][1].text, "preserve-me");
         assert_eq!(reopened.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some(formula));
         let _ = std::fs::remove_file(path);
