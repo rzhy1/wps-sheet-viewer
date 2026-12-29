@@ -6886,6 +6886,9 @@ mod extended_formula_function_tests {
             "=TIMEVALUE(\"12:00 AM\")",
             "=TIMEVALUE(\"12:00 PM\")",
             "=TIMEVALUE(\"2026-12-29 18:30\")",
+            "=TIMEVALUE(\"6 PM\")",
+            "=TIMEVALUE(\"18:30:15.5\")",
+            "=TIMEVALUE(\"2026-12-29T18:30:00\")",
             "=TIMEVALUE(\"25:00\")",
             "=TIMEVALUE(\"13:00 PM\")",
         ];
@@ -6894,13 +6897,22 @@ mod extended_formula_function_tests {
         }
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=[0.7708333333333333,0.7708333333333333,0.0,0.5,0.7708333333333333];
+        let expected=[
+            0.7708333333333333,
+            0.7708333333333333,
+            0.0,
+            0.5,
+            0.7708333333333333,
+            0.75,
+            (18.0*3600.0+30.0*60.0+15.5)/86_400.0,
+            0.7708333333333333,
+        ];
         for (col, value) in expected.iter().enumerate() {
             let actual=row[col].text.parse::<f64>().unwrap();
             assert!((actual-value).abs()<1e-12,"TIMEVALUE column {col}: {actual}");
         }
-        assert_eq!(row[5].text,"#VALUE!");
-        assert_eq!(row[6].text,"#VALUE!");
+        assert_eq!(row[8].text,"#VALUE!");
+        assert_eq!(row[9].text,"#VALUE!");
     }
 
     #[test]
