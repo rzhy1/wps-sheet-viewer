@@ -3446,9 +3446,9 @@ fn derive_autofilter_hidden_rows(
         let Some(col_id) = rule.col_id else {
             return Err("自动筛选列缺少有效 colId".to_string());
         };
-        let condition_count = usize::from(rule.values.is_some())
-            + usize::from(!rule.custom_filters.is_empty())
-            + usize::from(rule.top10.is_some());
+        let condition_count = (if rule.values.is_some() { 1 } else { 0 })
+            + (if !rule.custom_filters.is_empty() { 1 } else { 0 })
+            + (if rule.top10.is_some() { 1 } else { 0 });
         if col_id > range.c1 - range.c0 || rule.unsupported || condition_count != 1 {
             return Err(format!("自动筛选列 {col_id} 使用了当前尚未支持的筛选条件"));
         }
