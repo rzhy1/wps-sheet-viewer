@@ -69,6 +69,30 @@ fn validate_xlsx_save_path(
     Ok(())
 }
 
+fn encode_tsv_field(value: &str) -> String {
+    if value.chars().any(|ch| matches!(ch, '\\t' | '\\r' | '\\n' | '"')) {
+        format!("\\\"{}\\\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn parse_clipboard_tsv(text: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\\t')
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    reader
+        .records()
+        .map(|record| {
+            record
+                .map(|record| record.iter().map(str::to_owned).collect())
+                .map_err(|error| format!("解析剪贴板表格数据失败: {error}"))
+        })
+        .collect()
+}
+
 /// 运行时绘制 64×64 的表格应用图标，避免依赖仓库中缺失的二进制 RGBA 资源。
 fn app_icon_rgba() -> Vec<u8> {
     let mut rgba = vec![0u8; 64 * 64 * 4];
@@ -723,7 +747,7 @@ impl ViewerApp {
                         block.push('\t');
                     }
                     if let Some(cell) = row.and_then(|values| values.get(c)) {
-                        block.push_str(&cell.text);
+                        block.push_str(&encode_tsv_field(&cell.text));
                     }
                 }
             }
@@ -743,6 +767,139 @@ impl ViewerApp {
         } else {
             format!("已复制 {copied_cells} 个单元格（{} 个区域）", blocks.len())
         });
+    }
+
+    pub fn paste_clipboard_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let matrix = match parse_clipboard_tsv(text) {
+            Ok(matrix) => matrix,
+            Err(error) => {
+                self.status_toast = Some(error);
+                return;
+            }
+        };
+        if matrix.is_empty() {
+            return;
+        }
+
+        let row_count = matrix.len();
+        let col_count = matrix.iter().map(Vec::len).max().unwrap_or(0);
+        let cell_count = matrix.iter().fold(0usize, |total, row| total.saturating_add(row.len()));
+        if cell_count == 0 {
+            return;
+        }
+        if cell_count > 1_000_000 {
+            self.status_toast = Some("剪贴板包含超过 100 万个单元格，已取消粘贴".to_string());
+            return;
+        }
+
+        let start = self
+            .selection_ranges
+            .last()
+            .filter(|range| range.kind == SelectionKind::Cells)
+            .map(|range| (range.r0, range.c0))
+            .or_else(|| self.focus_cell());
+        let Some((start_row, start_col)) = start else {
+            self.status_toast = Some("请先选择粘贴目标单元格".to_string());
+            return;
+        };
+        if start_row.saturating_add(row_count) > 1_048_576
+            || start_col.saturating_add(col_count) > 16_384
+        {
+            self.status_toast = Some("粘贴区域超出 Excel 工作表行列上限，已取消粘贴".to_string());
+            return;
+        }
+
+        let sheet_idx = self.active_sheet;
+        let Some(before) = self.capture_sheet_snapshot(sheet_idx) else {
+            return;
+        };
+        let mut changed = false;
+        let mut written_cells = HashSet::new();
+
+        if let Some(workbook) = &mut self.workbook {
+            if let Some(sheet) = workbook.sheets.get_mut(sheet_idx) {
+                for (row_offset, values) in matrix.iter().enumerate() {
+                    for (col_offset, value) in values.iter().enumerate() {
+                        let row = start_row + row_offset;
+                        let col = start_col + col_offset;
+                        let (target_row, target_col) =
+                            if let Some(&merge_index) = sheet.merge_map.get(&(row, col)) {
+                                let merge = &sheet.merges[merge_index];
+                                (merge.r0, merge.c0)
+                            } else {
+                                (row, col)
+                            };
+                        if !written_cells.insert((target_row, target_col)) {
+                            continue;
+                        }
+
+                        let old_cell = sheet
+                            .rows
+                            .get(target_row)
+                            .and_then(|cells| cells.get(target_col))
+                            .cloned()
+                            .unwrap_or_default();
+                        let old_formula = sheet.formulas.get(&(target_row, target_col)).cloned();
+
+                        if value.trim_start().starts_with('=') {
+                            let formula = value.trim().to_string();
+                            sheet.formulas.insert((target_row, target_col), formula.clone());
+                            sheet.set_cell_text_preserve_style(target_row, target_col, formula);
+                        } else {
+                            sheet.formulas.remove(&(target_row, target_col));
+                            sheet.set_cell_text_preserve_style(target_row, target_col, value.clone());
+                        }
+
+                        let new_cell = sheet
+                            .rows
+                            .get(target_row)
+                            .and_then(|cells| cells.get(target_col))
+                            .cloned()
+                            .unwrap_or_default();
+                        let new_formula = sheet.formulas.get(&(target_row, target_col));
+                        if old_cell.text != new_cell.text
+                            || old_cell.kind != new_cell.kind
+                            || old_formula.as_ref() != new_formula
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                recalculate_workbook_with_graph(workbook, &mut self.formula_graph);
+            }
+        }
+
+        if !changed {
+            self.status_toast = Some("剪贴板内容与目标单元格相同".to_string());
+            return;
+        }
+
+        if let Some(after) = self.capture_sheet_snapshot(sheet_idx) {
+            self.push_undo(UndoAction::SheetState { before, after });
+        }
+        self.is_dirty = true;
+        self.last_find_signature.clear();
+
+        let end = (
+            start_row + row_count.saturating_sub(1),
+            start_col + col_count.saturating_sub(1),
+        );
+        self.sel_anchor = Some((start_row, start_col));
+        self.sel_focus = Some(end);
+        self.selection_ranges = vec![SelectionRange::new(
+            start_row,
+            start_col,
+            end.0,
+            end.1,
+            SelectionKind::Cells,
+        )];
+        self.update_name_box_for_selection();
+        self.status_toast = Some(format!("已粘贴 {cell_count} 个单元格"));
     }
 
     /// 将字体色/填充色应用到当前矩形选区，并纳入撤销/重做。
@@ -1846,7 +2003,17 @@ impl ViewerApp {
             }
         }
 
+        let pasted_text = ui.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
         if ui.ctx().egui_wants_keyboard_input() || self.editing_cell.is_some() {
+            return;
+        }
+        if let Some(text) = pasted_text {
+            self.paste_clipboard_text(&text);
             return;
         }
 
@@ -2844,3 +3011,70 @@ mod inline_formula_edit_regression_tests {
         assert_eq!(sheet.rows[0][0].text, "2");
     }
 }
+
+#[cfg(test)]
+mod clipboard_tsv_regression_tests {
+    use super::{encode_tsv_field, parse_clipboard_tsv, ViewerApp};
+    use crate::model::{
+        CellKind, CellValue, SheetData, SheetLayoutState, SelectionKind, SelectionRange,
+        SourceFormat, WorkbookData, WorkbookRiskInfo,
+    };
+
+    #[test]
+    fn tsv_encoding_and_parsing_preserve_tabs_quotes_and_newlines() {
+        let source = vec![
+            vec!["plain".to_string(), "tab\\tinside".to_string()],
+            vec!["quote \\"inside\\"".to_string(), "line1\\nline2".to_string()],
+        ];
+        let encoded = source
+            .iter()
+            .map(|row| row.iter().map(|value| encode_tsv_field(value)).collect::<Vec<_>>().join("\\t"))
+            .collect::<Vec<_>>()
+            .join("\\r\\n");
+        assert_eq!(parse_clipboard_tsv(&encoded).unwrap(), source);
+    }
+
+    #[test]
+    fn paste_tsv_updates_cells_recalculates_formulas_and_supports_undo() {
+        let mut sheet = SheetData::default();
+        sheet.name = "Paste".to_string();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("old-a".to_string()), CellValue::infer_from_text("old-b".to_string())],
+            vec![CellValue::infer_from_text("old-c".to_string()), CellValue::infer_from_text("old-d".to_string())],
+        ];
+        sheet.col_count = 2;
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "paste-regression.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((0, 0));
+        app.selection_ranges = vec![SelectionRange::new(0, 0, 0, 0, SelectionKind::Cells)];
+
+        app.paste_clipboard_text("alpha\\t=1+1\\r\\n#NAME?\\t4");
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "alpha");
+        assert_eq!(sheet.rows[0][1].text, "2");
+        assert_eq!(sheet.formulas.get(&(0, 1)).map(String::as_str), Some("=1+1"));
+        assert_eq!(sheet.rows[1][0].text, "#NAME?");
+        assert_eq!(sheet.rows[1][0].kind, CellKind::Error);
+        assert_eq!(sheet.rows[1][1].text, "4");
+        assert!(app.is_dirty);
+
+        app.perform_undo();
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "old-a");
+        assert_eq!(sheet.rows[0][1].text, "old-b");
+        assert_eq!(sheet.rows[1][0].text, "old-c");
+        assert_eq!(sheet.rows[1][1].text, "old-d");
+        assert!(sheet.formulas.is_empty());
+    }
+}
+
