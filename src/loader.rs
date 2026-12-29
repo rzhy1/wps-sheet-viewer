@@ -7526,6 +7526,8 @@ mod tests {
         save_workbook_xlsx_safe(&workbook, &layouts, &path, false)
             .expect("a formula evaluation error must not prevent saving the workbook");
         let reopened = load_spreadsheet(&path).expect("saved workbook must reopen");
+        assert_eq!(reopened.sheets[0].rows[0][0].text, "#NAME?");
+        assert_eq!(reopened.sheets[0].rows[0][0].kind, CellKind::Error);
         assert_eq!(reopened.sheets[0].rows[0][1].text, "preserve-me");
         assert_eq!(reopened.sheets[0].formulas.get(&(0, 0)).map(String::as_str), Some(formula));
         let _ = std::fs::remove_file(path);
