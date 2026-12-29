@@ -1544,7 +1544,7 @@ impl<'a> Evaluator<'a> {
                         }
                         return Ok(FVal::Err("#VALUE!"));
                     }
-                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
+                    if matches!(upper.as_str(), "ISREF" | "ISFORMULA" | "FORMULATEXT" | "ROW" | "COLUMN" | "ROWS" | "COLUMNS") {
                         let value = self.parse_reference_metadata_function(&upper, t, p)?;
                         if t.get(*p) != Some(&Tok::RParen) {
                             return Err(FormulaError::Parse { pos: *p, expected: "右括号 ')'".to_string() });
@@ -1787,6 +1787,22 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    fn formula_text_value(&self, sheet_idx: usize, cell: (usize, usize)) -> FVal {
+        let Some(formula) = self.workbook.sheets.get(sheet_idx)
+            .and_then(|sheet| sheet.formulas.get(&cell))
+        else {
+            return FVal::Err("#N/A");
+        };
+        if formula.encode_utf16().count() > 8_192 {
+            return FVal::Err("#N/A");
+        }
+        FVal::Text(if formula.starts_with('=') {
+            formula.clone()
+        } else {
+            format!("={formula}")
+        })
+    }
+
     fn parse_reference_metadata_function(
         &mut self,
         name: &str,
@@ -1823,6 +1839,10 @@ impl<'a> Evaluator<'a> {
                             "ISREF" => FVal::Bool(true),
                             "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(sheet_idx)
                                 .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                            "FORMULATEXT" => {
+                                self.register_dynamic_range_dependency(sheet_idx, start, start);
+                                self.formula_text_value(sheet_idx, start)
+                            },
                             "ROW" => FVal::Num((start.0 + 1) as f64),
                             "COLUMN" => FVal::Num((start.1 + 1) as f64),
                             "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
@@ -1856,6 +1876,7 @@ impl<'a> Evaluator<'a> {
                 "ISREF" => FVal::Bool(true),
                 "ISFORMULA" => FVal::Bool(self.workbook.sheets.get(first_sheet)
                     .is_some_and(|sheet| sheet.formulas.contains_key(&start))),
+                "FORMULATEXT" => self.formula_text_value(first_sheet, start),
                 "ROW" => FVal::Num((start.0 + 1) as f64),
                 "COLUMN" => FVal::Num((start.1 + 1) as f64),
                 "ROWS" => FVal::Num((end.0 - start.0 + 1) as f64),
@@ -1928,10 +1949,14 @@ impl<'a> Evaluator<'a> {
         let start = (start_ref.0.min(end_ref.0), start_ref.1.min(end_ref.1));
         let end = (start_ref.0.max(end_ref.0), start_ref.1.max(end_ref.1));
 
+        if name == "FORMULATEXT" {
+            self.register_dynamic_range_dependency(sheet_idx, start, start);
+        }
         match name {
             "ISREF" => Ok(FVal::Bool(true)),
             "ISFORMULA" => Ok(FVal::Bool(self.workbook.sheets.get(sheet_idx)
                 .is_some_and(|sheet| sheet.formulas.contains_key(&start)))),
+            "FORMULATEXT" => Ok(self.formula_text_value(sheet_idx, start)),
             "ROW" => Ok(FVal::Num((start.0 + 1) as f64)),
             "COLUMN" => Ok(FVal::Num((start.1 + 1) as f64)),
             "ROWS" => Ok(FVal::Num((end.0 - start.0 + 1) as f64)),
