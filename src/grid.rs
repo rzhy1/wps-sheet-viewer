@@ -10,6 +10,21 @@ use crate::theme::{
 };
 use eframe::egui;
 
+const INLINE_EDITOR_MIN_WIDTH: f32 = 420.0;
+const INLINE_EDITOR_MIN_HEIGHT: f32 = 30.0;
+
+/// 扩展就地编辑框，避免长文本/公式被原单元格宽度限制。
+/// 编辑框始终限制在工作表视口内；靠近右侧或底部时向内移动。
+fn expanded_inline_editor_rect(cell_rect: egui::Rect, viewport: egui::Rect) -> egui::Rect {
+    let width = cell_rect.width().max(INLINE_EDITOR_MIN_WIDTH).min(viewport.width());
+    let height = cell_rect.height().max(INLINE_EDITOR_MIN_HEIGHT).min(viewport.height());
+    let max_left = (viewport.right() - width).max(viewport.left());
+    let max_top = (viewport.bottom() - height).max(viewport.top());
+    let left = cell_rect.left().clamp(viewport.left(), max_left);
+    let top = cell_rect.top().clamp(viewport.top(), max_top);
+    egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height))
+}
+
 fn replace_selection(
     ranges: &mut Vec<SelectionRange>,
     anchor: &mut Option<(usize, usize)>,
@@ -663,10 +678,10 @@ pub fn draw_spreadsheet_grid(
             // 单元格滚出工作表可视区域后，不再绘制独立前景编辑器；
             // 部分可见时也必须裁剪到 grid_rect，避免滚动时编辑框漂浮到表头或表格外。
             if edit_rect.intersects(grid_rect) {
-                let editor_size = egui::vec2(
-                    edit_rect.width().max(140.0),
-                    edit_rect.height().max(28.0),
-                );
+                // 编辑框横向扩展到至少 420pt（受视口宽度限制），长内容可在单行输入框内水平滚动；
+                // 左对齐使公式开头始终从可预测的位置显示，箭头键用于移动文本光标。
+                let editor_rect = expanded_inline_editor_rect(edit_rect, grid_rect);
+                let editor_size = editor_rect.size();
                 let inner_size = egui::vec2(
                     (editor_size.x - 12.0).max(24.0),
                     (editor_size.y - 8.0).max(20.0),
@@ -674,7 +689,7 @@ pub fn draw_spreadsheet_grid(
 
                 egui::Area::new(ui.scope_id().with("wps_cell_inline_editor"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(edit_rect.min)
+                    .fixed_pos(editor_rect.min)
                     .show(ui.ctx(), |ui| {
                         // Area 独立于 ScrollArea，因此显式继承工作表视口的裁剪边界。
                         ui.set_clip_rect(ui.clip_rect().intersect(grid_rect));
@@ -687,7 +702,7 @@ pub fn draw_spreadsheet_grid(
                                 let te = ui.add_sized(
                                     inner_size,
                                     egui::TextEdit::singleline(editing_text)
-                                        .align(egui::Align2::CENTER_CENTER)
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .frame(egui::Frame::NONE),
                                 );
                                 if *editing_just_started {
@@ -1996,4 +2011,47 @@ fn paint_cell_borders(painter: &egui::Painter, rect: egui::Rect, st: &CellStyle)
         rect.right_bottom(),
         st.border_right,
     );
+}
+
+
+#[cfg(test)]
+mod inline_editor_geometry_tests {
+    use super::expanded_inline_editor_rect;
+    use eframe::egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn long_cell_editor_expands_and_stays_inside_viewport() {
+        let viewport = Rect::from_min_size(pos2(100.0, 80.0), vec2(900.0, 600.0));
+        let cell = Rect::from_min_size(pos2(250.0, 180.0), vec2(64.0, 22.0));
+        let editor = expanded_inline_editor_rect(cell, viewport);
+
+        assert!(editor.width() >= 420.0);
+        assert!(editor.height() >= 30.0);
+        assert!(viewport.contains(editor.min));
+        assert!(viewport.contains(editor.max));
+        assert_eq!(editor.left(), cell.left());
+        assert_eq!(editor.top(), cell.top());
+    }
+
+    #[test]
+    fn long_cell_editor_shifts_left_near_right_edge() {
+        let viewport = Rect::from_min_size(pos2(100.0, 80.0), vec2(700.0, 500.0));
+        let cell = Rect::from_min_size(pos2(760.0, 200.0), vec2(60.0, 22.0));
+        let editor = expanded_inline_editor_rect(cell, viewport);
+
+        assert!(viewport.contains(editor.min));
+        assert!(viewport.contains(editor.max));
+        assert_eq!(editor.right(), viewport.right());
+    }
+
+    #[test]
+    fn editor_uses_full_width_when_viewport_is_narrow() {
+        let viewport = Rect::from_min_size(pos2(10.0, 20.0), vec2(280.0, 180.0));
+        let cell = Rect::from_min_size(pos2(30.0, 40.0), vec2(55.0, 20.0));
+        let editor = expanded_inline_editor_rect(cell, viewport);
+
+        assert_eq!(editor.width(), viewport.width());
+        assert!(viewport.contains(editor.min));
+        assert!(viewport.contains(editor.max));
+    }
 }
