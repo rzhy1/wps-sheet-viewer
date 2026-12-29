@@ -7889,6 +7889,8 @@ mod tests {
             (45_962.0, "lastMonth", true),
             (46_023.0, "nextMonth", true),
             (45_931.0, "thisQuarter", true),
+            (45_839.0, "lastQuarter", true),
+            (46_023.0, "nextQuarter", true),
             (45_658.0, "thisYear", true),
             (45_292.0, "lastYear", true),
             (46_023.0, "nextYear", true),
@@ -7904,6 +7906,11 @@ mod tests {
                 "serial {serial}, dynamic filter {kind}"
             );
         }
+
+        // Leap-year rollover: the next calendar year has 365 days, not 366.
+        assert!(auto_filter_dynamic_date_matches(45_658.0, "nextYear", 45_351.0));
+        assert!(auto_filter_dynamic_date_matches(46_022.0, "nextYear", 45_351.0));
+        assert!(!auto_filter_dynamic_date_matches(46_023.0, "nextYear", 45_351.0));
     }
 
     #[test]
