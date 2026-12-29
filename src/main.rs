@@ -3104,3 +3104,80 @@ mod clipboard_tsv_regression_tests {
         assert!(sheet.formulas.is_empty());
     }
 }
+
+
+#[cfg(test)]
+mod style_edit_save_roundtrip_regression_tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_style_edits_can_be_saved_and_reopened_without_style_loss() {
+        let mut sheet = SheetData::default();
+        sheet.name = "格式另存回归".to_string();
+        sheet.col_count = 2;
+        sheet.rows = vec![
+            vec![
+                CellValue::infer_from_text("文本".to_string()),
+                CellValue::infer_from_text("123.45".to_string()),
+            ],
+            vec![CellValue::default(), CellValue::infer_from_text("456.78".to_string())],
+        ];
+        sheet.styles = vec![CellStyle::default()];
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "style-edit-save.xlsx".to_string(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+        app.sel_anchor = Some((0, 0));
+        app.sel_focus = Some((1, 1));
+        app.selection_ranges = vec![SelectionRange::new(0, 0, 1, 1, SelectionKind::Cells)];
+
+        app.apply_selection_colors(Some([12, 34, 56]), Some([240, 230, 220]));
+        app.apply_selection_format(
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(HAlign::Center),
+            Some(VAlign::Top),
+        );
+        app.apply_selection_number_format(NumFormatMode::TwoDecimals);
+        app.apply_selection_border_mode(1);
+
+        let output = std::env::temp_dir().join(format!(
+            "wps_sheet_viewer_toolbar_style_save_{}_{}.xlsx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workbook = app.workbook.as_ref().unwrap();
+        let layouts = workbook.sheets.iter().map(SheetLayoutState::from_sheet).collect::<Vec<_>>();
+        save_workbook_xlsx_safe(workbook, &layouts, &output, false)
+            .expect("toolbar-applied cell formatting must pass safe save validation");
+
+        let reopened = load_spreadsheet(&output).expect("reopen formatted workbook");
+        let reopened_sheet = &reopened.sheets[0];
+        for (row, col) in [(0usize, 0usize), (0, 1), (1, 1)] {
+            let cell = &reopened_sheet.rows[row][col];
+            let style = reopened_sheet.style_of(cell.style_idx);
+            assert!(style.bold && style.italic && style.wrap_text, "format flags lost at ({row},{col}): {style:#?}");
+            assert_eq!(style.font_color, Some([12, 34, 56]), "font color lost at ({row},{col})");
+            assert_eq!(style.bg_color, Some([240, 230, 220]), "fill color lost at ({row},{col})");
+            assert_eq!(style.h_align, HAlign::Center, "horizontal alignment lost at ({row},{col})");
+            assert_eq!(style.v_align, VAlign::Top, "vertical alignment lost at ({row},{col})");
+            assert_eq!(style.num_fmt.as_deref(), Some("0.00"), "number format lost at ({row},{col})");
+            assert_eq!(style.border_top.style, BorderStyle::Thin, "top border lost at ({row},{col})");
+            assert_eq!(style.border_bottom.style, BorderStyle::Thin, "bottom border lost at ({row},{col})");
+            assert_eq!(style.border_left.style, BorderStyle::Thin, "left border lost at ({row},{col})");
+            assert_eq!(style.border_right.style, BorderStyle::Thin, "right border lost at ({row},{col})");
+        }
+        let _ = std::fs::remove_file(output);
+    }
+}
