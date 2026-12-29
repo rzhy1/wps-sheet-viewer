@@ -1426,7 +1426,7 @@ impl<'a> Evaluator<'a> {
             }
             if let Some(Tok::Ident(name)) = t.get(*p) {
                 if !name.eq_ignore_ascii_case("TRUE") && !name.eq_ignore_ascii_case("FALSE") {
-                    if let Some(argument) = self.resolve_defined_name_argument(name) {
+                    if let Some(argument) = self.resolve_defined_name_argument(name)? {
                         *p += 1;
                         return match argument {
                             EvalArg::Val(value) => Ok(value),
@@ -1944,25 +1944,36 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn eval_defined_name_expression(&mut self, name: &str, formula: &str) -> Option<EvalArg> {
-        let scope = find_defined_name(self.workbook, self.current_sheet_idx, name)?
-            .local_sheet_id
+    fn eval_defined_name_expression(
+        &mut self,
+        name: &str,
+        formula: &str,
+    ) -> Result<Option<EvalArg>, FormulaError> {
+        let Some(defined) = find_defined_name(self.workbook, self.current_sheet_idx, name) else {
+            return Ok(None);
+        };
+        let scope = defined.local_sheet_id
             .map(|sheet| sheet.to_string())
             .unwrap_or_else(|| "workbook".to_string());
         let key = format!("{scope}:{}", name.to_ascii_lowercase());
         if !self.resolving_names.insert(key.clone()) {
-            return Some(EvalArg::Val(FVal::Err("#REF!")));
+            return Ok(Some(EvalArg::Val(FVal::Err("#REF!"))));
         }
         let outcome = self.eval_formula_str(formula);
         self.resolving_names.remove(&key);
         match outcome {
-            EvalOutcome::Value(value) => Some(EvalArg::Val(value)),
-            EvalOutcome::Unsupported(_) => None,
+            EvalOutcome::Value(value) => Ok(Some(EvalArg::Val(value))),
+            EvalOutcome::Unsupported(error) => Err(error),
         }
     }
 
-    fn resolve_defined_name_argument(&mut self, name: &str) -> Option<EvalArg> {
-        let defined = find_defined_name(self.workbook, self.current_sheet_idx, name)?.clone();
+    fn resolve_defined_name_argument(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<EvalArg>, FormulaError> {
+        let Some(defined) = find_defined_name(self.workbook, self.current_sheet_idx, name).cloned() else {
+            return Ok(None);
+        };
         let formula = defined.formula.clone();
         let expr = formula.trim().trim_start_matches('=').to_string();
         let tokenized = match self.token_cache.get(&expr) {
@@ -1973,7 +1984,7 @@ impl<'a> Evaluator<'a> {
                 parsed
             }
         };
-        let tokens = tokenized.ok()?;
+        let tokens = tokenized?;
 
         // Function names such as SUM are also valid A1 column labels; prefer
         // evaluating a function expression before attempting range parsing.
@@ -1982,15 +1993,15 @@ impl<'a> Evaluator<'a> {
         }
 
         if tokens.len() == 1 {
-            let literal = match tokens.first()? {
-                Tok::Num(value) => Some(FVal::Num(*value)),
-                Tok::Str(value) => Some(FVal::Text(value.clone())),
-                Tok::Ident(value) if value.eq_ignore_ascii_case("TRUE") => Some(FVal::Bool(true)),
-                Tok::Ident(value) if value.eq_ignore_ascii_case("FALSE") => Some(FVal::Bool(false)),
-                Tok::RefError => Some(FVal::Err("#REF!")),
+            let literal = match tokens.first() {
+                Some(Tok::Num(value)) => Some(FVal::Num(*value)),
+                Some(Tok::Str(value)) => Some(FVal::Text(value.clone())),
+                Some(Tok::Ident(value)) if value.eq_ignore_ascii_case("TRUE") => Some(FVal::Bool(true)),
+                Some(Tok::Ident(value)) if value.eq_ignore_ascii_case("FALSE") => Some(FVal::Bool(false)),
+                Some(Tok::RefError) => Some(FVal::Err("#REF!")),
                 _ => None,
             };
-            if let Some(value) = literal { return Some(EvalArg::Val(value)); }
+            if let Some(value) = literal { return Ok(Some(EvalArg::Val(value))); }
         }
 
         let (sheet_idx, start, end, consumed) = match parse_reference_tokens(
@@ -2006,28 +2017,28 @@ impl<'a> Evaluator<'a> {
                                 end = (end_row, end_col);
                                 total += 1 + end_consumed;
                             }
-                        _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                        _ => return Ok(Some(EvalArg::Val(FVal::Err("#REF!")))),
                     }
                 }
                 (sheet_idx, (row.min(end.0), col.min(end.1)), (row.max(end.0), col.max(end.1)), total)
             }
             RefParse::FullColumn { sheet_idx, col, consumed } => {
-                if tokens.get(consumed) != Some(&Tok::Colon) { return None; }
+                if tokens.get(consumed) != Some(&Tok::Colon) { return Ok(None); }
                 match parse_reference_tokens(self.workbook, &tokens, consumed + 1, sheet_idx) {
                     RefParse::FullColumn { sheet_idx: end_sheet, col: end_col, consumed: end_consumed }
                         if end_sheet == sheet_idx => (sheet_idx, (0, col.min(end_col)), (1_048_575, col.max(end_col)), consumed + 1 + end_consumed),
-                    _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                    _ => return Ok(Some(EvalArg::Val(FVal::Err("#REF!")))),
                 }
             }
             RefParse::FullRow { sheet_idx, row, consumed } => {
-                if tokens.get(consumed) != Some(&Tok::Colon) { return None; }
+                if tokens.get(consumed) != Some(&Tok::Colon) { return Ok(None); }
                 match parse_reference_tokens(self.workbook, &tokens, consumed + 1, sheet_idx) {
                     RefParse::FullRow { sheet_idx: end_sheet, row: end_row, consumed: end_consumed }
                         if end_sheet == sheet_idx => (sheet_idx, (row.min(end_row), 0), (row.max(end_row), 16_383), consumed + 1 + end_consumed),
-                    _ => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+                    _ => return Ok(Some(EvalArg::Val(FVal::Err("#REF!")))),
                 }
             }
-            RefParse::MissingSheet { .. } => return Some(EvalArg::Val(FVal::Err("#REF!"))),
+            RefParse::MissingSheet { .. } => return Ok(Some(EvalArg::Val(FVal::Err("#REF!")))),
             RefParse::NotRef => return self.eval_defined_name_expression(&defined.name, &formula),
         };
         if consumed != tokens.len() {
@@ -2036,7 +2047,7 @@ impl<'a> Evaluator<'a> {
         if start == end {
             let value = self.eval_cell(sheet_idx, start.0, start.1)
                 .unwrap_or_else(|_| self.raw_cell_to_fval(sheet_idx, start.0, start.1));
-            return Some(EvalArg::Val(value));
+            return Ok(Some(EvalArg::Val(value)));
         }
         if let Some(formula) = self.current_formula {
             let dependency = (formula, sheet_idx, start.0, start.1, end.0, end.1);
@@ -2044,9 +2055,8 @@ impl<'a> Evaluator<'a> {
                 index_range_dependency(self.range_index, dependency);
             }
         }
-        Some(EvalArg::Range { sheet_idx, start, end })
+        Ok(Some(EvalArg::Range { sheet_idx, start, end }))
     }
-
 
     fn parse_reference_range_tokens(
         &self,
@@ -2285,7 +2295,7 @@ impl<'a> Evaluator<'a> {
                     self.register_dynamic_range_dependency(sheet_idx, start, end);
                     return Ok(EvalArg::Range { sheet_idx, start, end });
                 }
-                if let Some(argument) = self.resolve_defined_name_argument(name) {
+                if let Some(argument) = self.resolve_defined_name_argument(name)? {
                     return Ok(argument);
                 }
             }
@@ -2413,7 +2423,7 @@ impl<'a> Evaluator<'a> {
         if !is_function_call(t, *p) {
             if let Some(Tok::Ident(name)) = t.get(*p) {
                 if !name.eq_ignore_ascii_case("TRUE") && !name.eq_ignore_ascii_case("FALSE") {
-                    if let Some(argument) = self.resolve_defined_name_argument(name) {
+                    if let Some(argument) = self.resolve_defined_name_argument(name)? {
                         *p += 1;
                         return Ok(argument);
                     }
