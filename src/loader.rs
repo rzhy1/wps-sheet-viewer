@@ -3317,7 +3317,9 @@ fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)>
     let month_prime = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
+    if month <= 2 {
+        year += 1;
+    }
 
     let fraction = (serial - whole_days).clamp(0.0, 1.0);
     let seconds_of_day = (fraction * 86_400.0 + 1e-7).floor().clamp(0.0, 86_399.0) as u32;
