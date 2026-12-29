@@ -82,7 +82,7 @@ fn find_utf16_subsequence(source: &str, target: &str, start: usize) -> Option<us
         .map(|offset| start + offset)
 }
 
-fn parse_excel_number(input: &str) -> Option<f64> {
+pub(crate) fn parse_excel_number(input: &str) -> Option<f64> {
     let mut text = input.trim().to_string();
     if text.is_empty() { return None; }
     let currency = ['$', '€', '£', '¥'];
