@@ -968,7 +968,7 @@ fn is_known_function_name(name: &str) -> bool {
         "TRUNC"|"CEILING"|"FLOOR"|"MROUND"|"GCD"|"LCM"|"FACT"|"COMBIN"|"PERMUT"|"EVEN"|"ODD"|"SUMSQ"|
         "RAND"|"RANDBETWEEN"|"STDEV.S"|"STDEV.P"|"VAR.S"|"VAR.P"|"LARGE"|"SMALL"|"RANK.EQ"|
         "PERCENTILE.INC"|"QUARTILE.INC"|"AVERAGEA"|"SUBTOTAL"|"XLOOKUP"|"XMATCH"|"LOOKUP"|"INDEX"|"MATCH"|
-        "VLOOKUP"|"HLOOKUP"|"DATE"|"DATEVALUE"|"YEAR"|"MONTH"|"DAY"|"HOUR"|"MINUTE"|"SECOND"|"TODAY"|"NOW"|
+        "VLOOKUP"|"HLOOKUP"|"DATE"|"DATEVALUE"|"TIMEVALUE"|"YEAR"|"MONTH"|"DAY"|"HOUR"|"MINUTE"|"SECOND"|"TODAY"|"NOW"|
         "DATEDIF"|"DAYS"|"DAYS360"|"YEARFRAC"|"TIME"|"WEEKDAY"|"WEEKNUM"|"EDATE"|"EOMONTH"|"ISOWEEKNUM"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|
         "LEN"|"LEFT"|"RIGHT"|"MID"|"FIND"|"SEARCH"|"SUBSTITUTE"|"REPLACE"|"REPT"|"EXACT"|"UPPER"|"LOWER"|"PROPER"|"TRIM"|
         "CLEAN"|"CONCAT"|"CONCATENATE"|"TEXT"|"TEXTJOIN"|"VALUE"|"NUMBERVALUE"|"CHAR"|"CODE"|"UNICHAR"|
@@ -3407,6 +3407,11 @@ impl<'a> Evaluator<'a> {
                 let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
                 Ok(parse_date_text(&value.as_text()).map(FVal::Num).unwrap_or(FVal::Err("#VALUE!")))
             }
+            "TIMEVALUE" => {
+                if args.len() != 1 { return Ok(FVal::Err("#VALUE!")); }
+                let Some(value) = scalar_arg(&args, 0) else { return Ok(FVal::Err("#VALUE!")); };
+                Ok(parse_time_text(&value.as_text()).map(FVal::Num).unwrap_or(FVal::Err("#VALUE!")))
+            }
             "EDATE" | "EOMONTH" => {
                 if args.len() != 2 { return Ok(FVal::Err("#VALUE!")); }
                 let (Some(start), Some(months)) = (scalar_arg(&args, 0), scalar_arg(&args, 1)) else { return Ok(FVal::Err("#VALUE!")); };
@@ -4829,6 +4834,52 @@ fn parse_date_text(value: &str) -> Option<f64> {
         (year, month, day)
     };
     excel_serial_from_date(year, month, day)
+}
+
+fn parse_time_text(value: &str) -> Option<f64> {
+    let text = value.trim();
+    if text.is_empty() { return None; }
+
+    let upper = text.to_ascii_uppercase();
+    let meridiem = if upper.ends_with("AM") {
+        Some(false)
+    } else if upper.ends_with("PM") {
+        Some(true)
+    } else {
+        None
+    };
+    let body = if meridiem.is_some() {
+        text.get(..text.len().checked_sub(2)?)?.trim_end()
+    } else {
+        text
+    };
+
+    // TIMEVALUE accepts date-time text as well as time-only text; discard a
+    // leading date portion when a time component is present.
+    let body = body.rsplit_once('T').map(|(_, time)| time)
+        .or_else(|| body.rsplit_once(char::is_whitespace).map(|(_, time)| time))
+        .unwrap_or(body)
+        .trim();
+    if meridiem.is_none() && !body.contains(':') { return None; }
+
+    let parts: Vec<_> = body.split(':').collect();
+    if !(1..=3).contains(&parts.len()) { return None; }
+    let mut hour = parts[0].parse::<i32>().ok()?;
+    let minute = if parts.len() >= 2 { parts[1].parse::<u32>().ok()? } else { 0 };
+    let second = if parts.len() == 3 { parts[2].parse::<f64>().ok()? } else { 0.0 };
+    if minute > 59 || !second.is_finite() || !(0.0..60.0).contains(&second) {
+        return None;
+    }
+
+    if let Some(is_pm) = meridiem {
+        if !(1..=12).contains(&hour) { return None; }
+        hour %= 12;
+        if is_pm { hour += 12; }
+    } else if !(0..=23).contains(&hour) {
+        return None;
+    }
+
+    Some((hour as f64 * 3600.0 + minute as f64 * 60.0 + second) / 86_400.0)
 }
 
 fn scalar_arg(args: &[EvalArg], index: usize) -> Option<&FVal> {
@@ -6826,6 +6877,32 @@ mod extended_formula_function_tests {
         let expected=["TRUE","FALSE","2","7","1","","12.50%","a-b","1234.56","A","128512","1234.57","ＡＢＣ　１２３","ABC 123","TRUE","TRUE","TRUE","FALSE","TRUE"];
         for (i,e) in expected.iter().enumerate(){assert_eq!(row[i].text,*e,"C{} mismatch",i+1);}
     }
+    #[test]
+    fn timevalue_parses_excel_time_strings_and_rejects_invalid_times() {
+        let mut w=WorkbookData::default(); let s=make_sheet(&mut w);
+        let formulas = [
+            "=TIMEVALUE(\"6:30 PM\")",
+            "=TIMEVALUE(\"18:30:00\")",
+            "=TIMEVALUE(\"12:00 AM\")",
+            "=TIMEVALUE(\"12:00 PM\")",
+            "=TIMEVALUE(\"2026-12-29 18:30\")",
+            "=TIMEVALUE(\"25:00\")",
+            "=TIMEVALUE(\"13:00 PM\")",
+        ];
+        for (col, formula_text) in formulas.iter().enumerate() {
+            formula(&mut w.sheets[s],0,col,formula_text);
+        }
+        recalculate_workbook(&mut w);
+        let row=&w.sheets[s].rows[0];
+        let expected=[0.7708333333333333,0.7708333333333333,0.0,0.5,0.7708333333333333];
+        for (col, value) in expected.iter().enumerate() {
+            let actual=row[col].text.parse::<f64>().unwrap();
+            assert!((actual-value).abs()<1e-12,"TIMEVALUE column {col}: {actual}");
+        }
+        assert_eq!(row[5].text,"#VALUE!");
+        assert_eq!(row[6].text,"#VALUE!");
+    }
+
     #[test]
     fn date_functions_and_international_weekends_work(){
         let mut w=WorkbookData::default();let s=make_sheet(&mut w);
