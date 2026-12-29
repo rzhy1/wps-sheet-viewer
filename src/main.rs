@@ -2012,9 +2012,18 @@ impl ViewerApp {
             return;
         }
 
+        // 文本输入框（公式栏、名称框、就地编辑器）拥有键盘焦点时，
+        // 不得把 Delete、方向键、F2、撤销等网格快捷键抢走。
+        // 就地编辑器的 Enter/Esc 由 grid.rs 统一处理。
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.editing_cell.is_some() {
                 self.editing_cell = None;
+                self.editing_text.clear();
+                self.sync_formula_bar_from_focus();
             } else if self.filter_modal.is_some() {
                 self.filter_modal = None;
             } else if self.show_find_bar {
