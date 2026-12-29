@@ -8,7 +8,7 @@ mod theme;
 
 use eframe::egui;
 use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
-use grid::{draw_spreadsheet_grid, GridCommand};
+use grid::{draw_spreadsheet_grid, GridCommand, GridEditAction};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
     add_selection_range, adjust_num_format_decimal_places, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
@@ -2392,11 +2392,16 @@ impl eframe::App for ViewerApp {
                     if (self.sel_anchor, self.sel_focus, self.selection_ranges.clone()) != prev_sel {
                         self.update_name_box_for_selection();
                     }
-                    if let Some(commit) = edit_action {
-                        if commit {
-                            self.commit_edit_cell(true);
-                        } else {
-                            self.editing_cell = None;
+                    if let Some(action) = edit_action {
+                        match action {
+                            GridEditAction::Commit { move_down } => {
+                                self.commit_edit_cell(move_down);
+                            }
+                            GridEditAction::Cancel => {
+                                self.editing_cell = None;
+                                self.editing_text.clear();
+                                self.sync_formula_bar_from_focus();
+                            }
                         }
                     }
                     if let Some(cmd) = grid_cmd {
@@ -3030,6 +3035,38 @@ mod inline_formula_edit_regression_tests {
         let sheet = &app.workbook.as_ref().unwrap().sheets[0];
         assert!(!sheet.formulas.contains_key(&(0, 0)));
         assert_eq!(sheet.rows[0][0].text, "formula bar text");
+        assert!(app.is_dirty);
+    }
+
+    #[test]
+    fn committing_after_clicking_another_cell_does_not_steal_selection() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default(); 2]];
+        sheet.col_count = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "inline-edit-selection-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.select_single_cell(Some((0, 0)), false);
+        app.begin_edit_cell(0, 0);
+        app.editing_text = "edited value".to_string();
+
+        // 模拟用户编辑 A1 后单击 B1：先切换选区，再提交旧单元格编辑。
+        app.select_single_cell(Some((0, 1)), false);
+        app.commit_edit_cell(false);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "edited value");
+        assert_eq!(app.focus_cell(), Some((0, 1)));
+        assert_eq!(app.formula_bar_text, "");
         assert!(app.is_dirty);
     }
 
