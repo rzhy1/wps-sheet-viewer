@@ -3327,11 +3327,19 @@ fn auto_filter_wildcard_match(pattern: &str, value: &str) -> bool {
 fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) -> bool {
     let actual = if cell.kind == CellKind::Empty { "" } else { cell.text.as_str() };
     if matches!(operator, "equal" | "notEqual") && (expected.contains('*') || expected.contains('?')) {
-        let matched = auto_filter_wildcard_match(expected, actual);
+        // Excel AutoFilter wildcard criteria operate on text cells, not on
+        // numeric, date, boolean, or blank cells' formatted display strings.
+        let matched = cell.kind == CellKind::Text && auto_filter_wildcard_match(expected, actual);
         return if operator == "notEqual" { !matched } else { matched };
     }
-    let ordering = match (actual.trim().parse::<f64>(), expected.trim().parse::<f64>()) {
-        (Ok(left), Ok(right)) => left.partial_cmp(&right),
+    let actual_number = match cell.kind {
+        CellKind::Number => crate::formula::parse_excel_number(actual),
+        CellKind::Date => cell.date_serial.or_else(|| crate::formula::parse_excel_number(actual)),
+        _ => None,
+    };
+    let expected_number = crate::formula::parse_excel_number(expected);
+    let ordering = match (actual_number, expected_number) {
+        (Some(left), Some(right)) => left.partial_cmp(&right),
         _ => Some(actual.to_lowercase().cmp(&expected.to_lowercase())),
     };
     match operator {
@@ -7730,6 +7738,57 @@ mod tests {
             derive_autofilter_hidden_rows(&sheet, range, xml).unwrap(),
             HashSet::from([2, 3])
         );
+    }
+
+    #[test]
+    fn autofilter_custom_filters_respect_cell_types_and_excel_numeric_text() {
+        let numeric = CellValue {
+            text: "1,000".to_string(),
+            kind: CellKind::Number,
+            ..CellValue::default()
+        };
+        assert!(auto_filter_custom_match(&numeric, "equal", "1000"));
+        assert!(auto_filter_custom_match(&numeric, "greaterThan", "999"));
+        assert!(auto_filter_custom_match(&numeric, "lessThan", "1,001"));
+        assert!(!auto_filter_custom_match(&numeric, "equal", "1*"));
+        assert!(auto_filter_custom_match(&numeric, "notEqual", "1*"));
+
+        let percent = CellValue {
+            text: "25%".to_string(),
+            kind: CellKind::Number,
+            ..CellValue::default()
+        };
+        assert!(auto_filter_custom_match(&percent, "equal", "0.25"));
+
+        let text = CellValue {
+            text: "1,000".to_string(),
+            kind: CellKind::Text,
+            ..CellValue::default()
+        };
+        assert!(auto_filter_custom_match(&text, "lessThan", "999"));
+        assert!(auto_filter_custom_match(&text, "equal", "1*"));
+        assert!(!auto_filter_custom_match(&text, "notEqual", "1*"));
+
+        let boolean = CellValue {
+            text: "TRUE".to_string(),
+            kind: CellKind::Bool,
+            ..CellValue::default()
+        };
+        assert!(!auto_filter_custom_match(&boolean, "equal", "T*"));
+        assert!(auto_filter_custom_match(&boolean, "notEqual", "T*"));
+
+        let date = CellValue {
+            text: "2025-12-29".to_string(),
+            kind: CellKind::Date,
+            date_serial: Some(46_020.0),
+            ..CellValue::default()
+        };
+        assert!(auto_filter_custom_match(&date, "equal", "46020"));
+        assert!(auto_filter_custom_match(&date, "greaterThan", "46019"));
+
+        let blank = CellValue::default();
+        assert!(!auto_filter_custom_match(&blank, "equal", "*"));
+        assert!(auto_filter_custom_match(&blank, "notEqual", "*"));
     }
 
     #[test]
