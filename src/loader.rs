@@ -3299,13 +3299,12 @@ fn auto_filter_custom_match(cell: &CellValue, operator: &str, expected: &str) ->
 }
 
 fn auto_filter_date_parts(serial: f64) -> Option<(i32, u32, u32, u32, u32, u32)> {
-    if !serial.is_finite() {
+    // Excel's supported Gregorian date range is bounded; reject invalid serials
+    // before converting to integer day counts.
+    if !serial.is_finite() || !(0.0..=2_958_466.0).contains(&serial) {
         return None;
     }
     let whole_days = serial.floor();
-    if whole_days < i64::MIN as f64 + 25_569.0 || whole_days > i64::MAX as f64 {
-        return None;
-    }
     // Convert the normalized 1900-system Excel serial to a Gregorian date.
     // Excel's fictitious 1900-02-29 maps to 1900-02-28, as in its serial timeline.
     let unix_days = whole_days as i64 - 25_569;
@@ -3358,9 +3357,13 @@ fn parse_auto_filter_date_group(
         return None;
     }
     let parse = |name: &[u8]| -> Option<Option<u32>> {
-        auto_filter_attribute(e, name)
-            .map(|value| value.parse::<u32>().ok())
-            .map(|value| value.filter(|value| *value <= 9_999))
+        match auto_filter_attribute(e, name) {
+            None => Some(None),
+            Some(value) => {
+                let parsed = value.parse::<u32>().ok()?;
+                (parsed <= 9_999).then_some(Some(parsed))
+            }
+        }
     };
     let year = parse(b"year")?.map(i32::try_from).transpose().ok()?;
     let month = parse(b"month")?;
@@ -3368,7 +3371,8 @@ fn parse_auto_filter_date_group(
     let hour = parse(b"hour")?;
     let minute = parse(b"minute")?;
     let second = parse(b"second")?;
-    if month.is_some_and(|value| !(1..=12).contains(&value))
+    if year.is_some_and(|value| !(1900..=9999).contains(&value))
+        || month.is_some_and(|value| !(1..=12).contains(&value))
         || day.is_some_and(|value| !(1..=31).contains(&value))
         || hour.is_some_and(|value| value > 23)
         || minute.is_some_and(|value| value > 59)
