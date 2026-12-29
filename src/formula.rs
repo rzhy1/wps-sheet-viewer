@@ -6912,6 +6912,9 @@ mod extended_formula_function_tests {
         formula(&mut w.sheets[s],0,3,"=FORMULATEXT(A1:A2)");
         formula(&mut w.sheets[s],0,4,"=FORMULATEXT(\"A1\")");
         formula(&mut w.sheets[s],0,5,"=FORMULATEXT(F1)");
+        let long_formula = format!("=\"{}\"", "x".repeat(8_191));
+        formula(&mut w.sheets[s],2,0,&long_formula);
+        formula(&mut w.sheets[s],2,1,"=FORMULATEXT(A3)");
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
         assert_eq!(row[0].text,"3");
@@ -6920,6 +6923,7 @@ mod extended_formula_function_tests {
         assert_eq!(row[3].text,"=1+2");
         assert_eq!(row[4].text,"#VALUE!");
         assert_eq!(row[5].text,"=FORMULATEXT(F1)");
+        assert_eq!(w.sheets[s].rows[2][1].text,"#N/A");
     }
 
     #[test]
