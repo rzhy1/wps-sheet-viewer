@@ -3538,7 +3538,7 @@ fn autofilter_dynamic_date_range(
 }
 
 fn auto_filter_dynamic_date_matches(serial: f64, filter_type: &str, today_serial: f64) -> bool {
-    let Some((year, month, _, _, _, _)) = auto_filter_date_parts(serial) else {
+    let Some((_, month, _, _, _, _)) = auto_filter_date_parts(serial) else {
         return false;
     };
     if filter_type.starts_with('M') {
@@ -3552,7 +3552,6 @@ fn auto_filter_dynamic_date_matches(serial: f64, filter_type: &str, today_serial
         return false;
     };
     let day = serial.floor() as i64;
-    let _ = year;
     day >= start && day < end
 }
 
@@ -3747,9 +3746,9 @@ fn derive_autofilter_hidden_rows(
                         if let Some(rule) = current_rule.and_then(|index| rules.get_mut(index)) {
                             let filter_type = auto_filter_attribute(&e, b"type");
                             let std_dev = auto_filter_attribute(&e, b"stdDev")
-                                .and_then(|value| value.parse::<u32>().ok())
-                                .unwrap_or(0);
-                            if std_dev != 0 {
+                                .map(|value| value.parse::<u32>().ok())
+                                .unwrap_or(Some(0));
+                            if std_dev != Some(0) {
                                 rule.unsupported = true;
                             } else {
                                 match filter_type.as_deref() {
@@ -7905,6 +7904,26 @@ mod tests {
                 "serial {serial}, dynamic filter {kind}"
             );
         }
+    }
+
+    #[test]
+    fn autofilter_relative_date_dynamic_filters_are_parsed_from_ooxml() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![
+            vec![CellValue::infer_from_text("日期".to_string())],
+            vec![CellValue { text: "2025-12-29".to_string(), kind: CellKind::Date, date_serial: Some(46_020.0), ..CellValue::default() }],
+            vec![CellValue { text: "2025-11-01".to_string(), kind: CellKind::Date, date_serial: Some(45_962.0), ..CellValue::default() }],
+            vec![CellValue { text: "2026-01-01".to_string(), kind: CellKind::Date, date_serial: Some(46_023.0), ..CellValue::default() }],
+        ];
+        let range = AutoFilterRange { r0: 0, c0: 0, r1: 3, c1: 0 };
+        let december = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><dynamicFilter type="M12"/></filterColumn></autoFilter>"#;
+        assert_eq!(
+            derive_autofilter_hidden_rows(&sheet, range, december).unwrap(),
+            HashSet::from([2, 3])
+        );
+
+        let unsupported_std_dev = r#"<autoFilter ref="A1:A4"><filterColumn colId="0"><dynamicFilter type="aboveAverage" stdDev="invalid"/></filterColumn></autoFilter>"#;
+        assert!(derive_autofilter_hidden_rows(&sheet, range, unsupported_std_dev).is_err());
     }
 
     #[test]
