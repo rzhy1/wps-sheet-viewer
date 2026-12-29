@@ -2015,38 +2015,6 @@ impl ViewerApp {
             }
         }
 
-        // 只有网格本身拥有焦点时才接管 Ctrl+C / Ctrl+V；公式栏、查找框等
-        // 文本输入控件仍由 egui/系统处理自己的复制粘贴。
-        let grid_has_focus = self.grid_focus_id.is_some_and(|id| {
-            ui.ctx().memory(|memory| memory.focused() == Some(id))
-        });
-        // egui 的滚动区域/画布焦点在部分点击路径下可能未能保持为 focused ID，
-        // 但这时只要没有文本输入控件正在接收键盘输入，就应允许表格快捷键工作。
-        // 若公式栏、查找框等文本控件有焦点且网格本身没有焦点，则交还其原生复制粘贴。
-        let text_input_has_focus = ui.ctx().egui_wants_keyboard_input();
-        if self.editing_cell.is_some() || (text_input_has_focus && !grid_has_focus) {
-            return;
-        }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V)) {
-            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-                Ok(text) => self.paste_clipboard_text(&text),
-                Err(error) => self.status_toast = Some(format!("读取系统剪贴板失败：{error}")),
-            }
-            return;
-        }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C)) {
-            self.copy_selection_to_clipboard(ui.ctx());
-            return;
-        }
-        // 兼容 egui 后端主动投递的粘贴事件（如非 Windows 平台）。
-        let pasted_text = ui.input(|i| i.events.iter().find_map(|event| {
-            if let egui::Event::Paste(text) = event { Some(text.clone()) } else { None }
-        }));
-        if let Some(text) = pasted_text {
-            self.paste_clipboard_text(&text);
-            return;
-        }
-
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z)) {
             self.perform_undo();
             return;
@@ -2131,6 +2099,48 @@ impl ViewerApp {
             } else {
                 self.select_single_cell(Some((r, c)), false);
             }
+        }
+    }
+
+    // 在工作表网格绘制完成后处理剪贴板快捷键：
+    // draw_spreadsheet_grid 会在当前帧响应单击并 request_focus，只有此时读取焦点
+    // 才能拿到最新的网格焦点 ID，避免在 UI 绘制前使用上一帧的焦点状态误判。
+    fn handle_clipboard_shortcuts(&mut self, ui: &mut egui::Ui) {
+        let grid_has_focus = self.grid_focus_id.is_some_and(|id| {
+            ui.ctx().memory(|memory| memory.focused() == Some(id))
+        });
+        let text_input_has_focus = ui.ctx().egui_wants_keyboard_input();
+
+        if self.editing_cell.is_some() || (text_input_has_focus && !grid_has_focus) {
+            return;
+        }
+
+        let (copy_pressed, paste_pressed) = ui.input(|i| {
+            let command = i.modifiers.ctrl || i.modifiers.command;
+            (
+                command && i.key_pressed(egui::Key::C),
+                command && i.key_pressed(egui::Key::V),
+            )
+        });
+
+        if paste_pressed {
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => self.paste_clipboard_text(&text),
+                Err(error) => self.status_toast = Some(format!("读取系统剪贴板失败：{error}")),
+            }
+            return;
+        }
+        if copy_pressed {
+            self.copy_selection_to_clipboard(ui.ctx());
+            return;
+        }
+
+        // 兼容 egui 后端主动投递的粘贴事件（如非 Windows 平台）。
+        let pasted_text = ui.input(|i| i.events.iter().find_map(|event| {
+            if let egui::Event::Paste(text) = event { Some(text.clone()) } else { None }
+        }));
+        if let Some(text) = pasted_text {
+            self.paste_clipboard_text(&text);
         }
     }
 
@@ -2384,6 +2394,9 @@ impl eframe::App for ViewerApp {
                     }
                 }
             });
+
+        // 网格完成本帧绘制并更新焦点后，再分发 Ctrl+C / Ctrl+V。
+        self.handle_clipboard_shortcuts(ui);
 
         // 后台大文件解析遮罩提示
         if let Some(name) = &self.loading_file_name {
