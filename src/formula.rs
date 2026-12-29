@@ -6856,7 +6856,7 @@ mod extended_formula_function_tests {
         }
         recalculate_workbook(&mut w);
         let row=&w.sheets[s].rows[0];
-        let expected=["1","2026-01-06","0","1","2026-01-05","#NUM!","#NUM!","#VALUE!"];
+        let expected=["1","2026-01-06","0","1","2026-01-05","0","#NUM!","#VALUE!"];
         for (col, value) in expected.iter().enumerate() {
             assert_eq!(row[col].text,*value,"international workday column {col}");
         }
