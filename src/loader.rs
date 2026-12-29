@@ -3317,10 +3317,11 @@ fn derive_autofilter_top10_rows(
     let mut numeric_rows: Vec<(usize, f64)> = (range.r0.saturating_add(1)..=range.r1)
         .filter_map(|row| {
             let cell = sheet.rows.get(row)?.get(col)?;
-            if !matches!(cell.kind, CellKind::Number | CellKind::Date) {
-                return None;
-            }
-            let value = cell.text.trim().parse::<f64>().ok()?;
+            let value = match cell.kind {
+                CellKind::Number => cell.text.trim().parse::<f64>().ok(),
+                CellKind::Date => cell.date_serial.or_else(|| cell.text.trim().parse::<f64>().ok()),
+                _ => None,
+            }?;
             value.is_finite().then_some((row, value))
         })
         .collect();
