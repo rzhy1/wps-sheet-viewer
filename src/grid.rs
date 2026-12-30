@@ -113,6 +113,12 @@ fn toggle_active_selection(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridEditAction {
+    Commit { move_down: bool },
+    Cancel,
+}
+
 pub enum GridCommand {
     CopySelection,
     EditCell(usize, usize),
@@ -161,10 +167,10 @@ pub fn draw_spreadsheet_grid(
     editing_just_started: &mut bool,
     visible_rows: &[usize],
     filtering: bool,
-) -> (Option<GridCommand>, Option<bool>, egui::Id) {
-    // 返回 (菜单/操作命令, 就地编辑器状态: Some(true)=提交下移, Some(false)=取消)
+) -> (Option<GridCommand>, Option<GridEditAction>, egui::Id) {
+    // 编辑结束动作明确区分：Enter 提交并下移，失焦/切换单元格只提交，Esc 取消。
     let mut cmd: Option<GridCommand> = None;
-    let mut edit_action: Option<bool> = None;
+    let mut edit_action: Option<GridEditAction> = None;
 
     if selection_ranges.is_empty() {
         if let Some((r0, c0)) = *sel_anchor {
@@ -534,7 +540,7 @@ pub fn draw_spreadsheet_grid(
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             if let Some((r, c)) = hit_test_cell(pos) {
                 if editing_cell.is_some() && editing_cell != Some((r, c)) {
-                    edit_action = Some(true);
+                    edit_action = Some(GridEditAction::Commit { move_down: false });
                 }
                 let target = SelectionRange::new(r, c, r, c, SelectionKind::Cells);
                 if drag_started {
@@ -718,11 +724,11 @@ pub fn draw_spreadsheet_grid(
                                     *editing_just_started = false;
                                 }
                                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    edit_action = Some(true);
+                                    edit_action = Some(GridEditAction::Commit { move_down: true });
                                 } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    edit_action = Some(false);
+                                    edit_action = Some(GridEditAction::Cancel);
                                 } else if te.lost_focus() {
-                                    edit_action = Some(true);
+                                    edit_action = Some(GridEditAction::Commit { move_down: false });
                                 }
                             });
                     });

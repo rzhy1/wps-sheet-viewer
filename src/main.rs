@@ -8,7 +8,7 @@ mod theme;
 
 use eframe::egui;
 use formula::{recalculate_workbook_incremental, recalculate_workbook_with_graph, FormulaDependencyGraph};
-use grid::{draw_spreadsheet_grid, GridCommand};
+use grid::{draw_spreadsheet_grid, GridCommand, GridEditAction};
 use loader::{load_spreadsheet, save_delimited_csv_safe, save_workbook_xlsx_safe};
 use model::{
     add_selection_range, adjust_num_format_decimal_places, BorderEdge, BorderStyle, CellKind, CellStyle, CellValue, FilterModalState, HAlign, NumFormatMode, RibbonTab,
@@ -191,6 +191,8 @@ pub struct ViewerApp {
     pub dragging_col_selection: bool,
     pub name_box_text: String,
     pub formula_bar_text: String,
+    /// 公式栏获得焦点时锁定的目标单元格，防止失焦后选区已改变而写错目标。 
+    pub formula_bar_edit_cell: Option<(usize, usize, usize)>,
 
     // 查找、替换与防抖
     pub show_find_bar: bool,
@@ -261,6 +263,7 @@ impl ViewerApp {
             dragging_col_selection: false,
             name_box_text: "A1".to_string(),
             formula_bar_text: String::new(),
+            formula_bar_edit_cell: None,
             show_find_bar: false,
             focus_find_input: false,
             search_query: String::new(),
@@ -618,6 +621,10 @@ impl ViewerApp {
     }
 
     pub fn sync_formula_bar_from_focus(&mut self) {
+        // 公式栏正在编辑时，网格选区变化不能覆盖尚未提交的输入文本。
+        if self.formula_bar_edit_cell.is_some() {
+            return;
+        }
         let Some((r, c)) = self.focus_cell() else {
             self.formula_bar_text.clear();
             return;
@@ -1295,7 +1302,17 @@ impl ViewerApp {
     }
 
     pub fn apply_cell_input(&mut self, r: usize, c: usize, input: String, move_down: bool) {
-        let sheet_idx = self.active_sheet;
+        self.apply_cell_input_on_sheet(self.active_sheet, r, c, input, move_down);
+    }
+
+    fn apply_cell_input_on_sheet(
+        &mut self,
+        sheet_idx: usize,
+        r: usize,
+        c: usize,
+        input: String,
+        move_down: bool,
+    ) {
         let mut undo_item: Option<UndoAction> = None;
         if let Some(wb) = &mut self.workbook {
             let mut edit_info: Option<(usize, usize, CellValue, Option<String>)> = None;
@@ -1351,11 +1368,12 @@ impl ViewerApp {
     /// 提交公式栏中的内容到当前单元格。
     /// 独立封装提交路径，确保公式栏与网格内编辑使用同一套重算、撤销和脏状态逻辑。
     pub fn commit_formula_bar(&mut self, move_down: bool) {
-        let Some((r, c)) = self.focus_cell() else {
-            return;
-        };
         let input = self.formula_bar_text.clone();
-        self.apply_cell_input(r, c, input, move_down);
+        if let Some((sheet_idx, r, c)) = self.formula_bar_edit_cell.take() {
+            self.apply_cell_input_on_sheet(sheet_idx, r, c, input, move_down);
+        } else if let Some((r, c)) = self.focus_cell() {
+            self.apply_cell_input(r, c, input, move_down);
+        }
     }
 
     pub fn clear_selection_content(&mut self) {
@@ -2012,9 +2030,18 @@ impl ViewerApp {
             return;
         }
 
+        // 文本输入框（公式栏、名称框、就地编辑器）拥有键盘焦点时，
+        // 不得把 Delete、方向键、F2、撤销等网格快捷键抢走。
+        // 就地编辑器的 Enter/Esc 由 grid.rs 统一处理。
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.editing_cell.is_some() {
                 self.editing_cell = None;
+                self.editing_text.clear();
+                self.sync_formula_bar_from_focus();
             } else if self.filter_modal.is_some() {
                 self.filter_modal = None;
             } else if self.show_find_bar {
@@ -2339,7 +2366,7 @@ impl eframe::App for ViewerApp {
 
                     let prev_sel = (self.sel_anchor, self.sel_focus, self.selection_ranges.clone());
                     let mut grid_cmd: Option<GridCommand> = None;
-                    let mut edit_action: Option<bool> = None;
+                    let mut edit_action: Option<GridEditAction> = None;
 
                     if let (Some(wb), Some(layout)) = (
                         self.workbook.as_ref(),
@@ -2392,11 +2419,16 @@ impl eframe::App for ViewerApp {
                     if (self.sel_anchor, self.sel_focus, self.selection_ranges.clone()) != prev_sel {
                         self.update_name_box_for_selection();
                     }
-                    if let Some(commit) = edit_action {
-                        if commit {
-                            self.commit_edit_cell(true);
-                        } else {
-                            self.editing_cell = None;
+                    if let Some(action) = edit_action {
+                        match action {
+                            GridEditAction::Commit { move_down } => {
+                                self.commit_edit_cell(move_down);
+                            }
+                            GridEditAction::Cancel => {
+                                self.editing_cell = None;
+                                self.editing_text.clear();
+                                self.sync_formula_bar_from_focus();
+                            }
                         }
                     }
                     if let Some(cmd) = grid_cmd {
@@ -3031,6 +3063,74 @@ mod inline_formula_edit_regression_tests {
         assert!(!sheet.formulas.contains_key(&(0, 0)));
         assert_eq!(sheet.rows[0][0].text, "formula bar text");
         assert!(app.is_dirty);
+    }
+
+    #[test]
+    fn committing_after_clicking_another_cell_does_not_steal_selection() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default(); 2]];
+        sheet.col_count = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "inline-edit-selection-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet],
+        });
+        app.sheet_layouts = vec![SheetLayoutState::from_sheet(
+            &app.workbook.as_ref().unwrap().sheets[0],
+        )];
+
+        app.select_single_cell(Some((0, 0)), false);
+        app.begin_edit_cell(0, 0);
+        app.editing_text = "edited value".to_string();
+
+        // 模拟用户编辑 A1 后单击 B1：先切换选区，再提交旧单元格编辑。
+        app.select_single_cell(Some((0, 1)), false);
+        app.commit_edit_cell(false);
+
+        let sheet = &app.workbook.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.rows[0][0].text, "edited value");
+        assert_eq!(app.focus_cell(), Some((0, 1)));
+        assert_eq!(app.formula_bar_text, "");
+        assert!(app.is_dirty);
+    }
+
+    #[test]
+    fn formula_bar_commits_to_cell_that_was_selected_when_editing_started() {
+        let mut sheet = SheetData::default();
+        sheet.rows = vec![vec![CellValue::default(); 2]];
+        sheet.col_count = 2;
+
+        let mut app = ViewerApp::new(false);
+        app.workbook = Some(WorkbookData {
+            file_name: "formula-bar-target-regression.xlsx".into(),
+            source_format: SourceFormat::Xlsx,
+            risk_info: WorkbookRiskInfo::default(),
+            sheets: vec![sheet, SheetData::default()],
+        });
+        app.sheet_layouts = app.workbook.as_ref().unwrap().sheets.iter()
+            .map(SheetLayoutState::from_sheet)
+            .collect();
+
+        app.select_single_cell(Some((0, 0)), false);
+        app.formula_bar_edit_cell = app.focus_cell().map(|(r, c)| (app.active_sheet, r, c));
+        app.formula_bar_text = "=20+22".to_string();
+
+        // 模拟公式栏失焦前，网格点击已经把选区切换到了 B1。
+        app.select_single_cell(Some((0, 1)), false);
+        assert_eq!(app.formula_bar_text, "=20+22");
+        // 模拟切换工作表后才触发公式栏失焦提交，仍应写回原工作表。
+        app.active_sheet = 1;
+        app.commit_formula_bar(false);
+
+        let workbook = app.workbook.as_ref().unwrap();
+        let sheet = &workbook.sheets[0];
+        assert_eq!(sheet.formulas.get(&(0, 0)).map(String::as_str), Some("=20+22"));
+        assert_eq!(sheet.rows[0][0].text, "42");
+        assert!(!sheet.formulas.contains_key(&(0, 1)));
+        assert!(!workbook.sheets[1].formulas.contains_key(&(0, 0)));
     }
 
     #[test]
