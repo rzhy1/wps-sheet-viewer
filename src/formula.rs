@@ -5759,8 +5759,8 @@ mod ref_error_tests {
         recalculate_workbook(&mut workbook);
 
         let result = &workbook.sheets[idx].rows[8][14];
+        assert_eq!(result.text, "0", "unexpected result kind: {:?}", result.kind);
         assert_eq!(result.kind, CellKind::Number);
-        assert_eq!(result.text, "0");
     }
 
     #[test]
