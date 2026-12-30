@@ -2366,7 +2366,7 @@ impl eframe::App for ViewerApp {
 
                     let prev_sel = (self.sel_anchor, self.sel_focus, self.selection_ranges.clone());
                     let mut grid_cmd: Option<GridCommand> = None;
-                    let mut edit_action: Option<bool> = None;
+                    let mut edit_action: Option<GridEditAction> = None;
 
                     if let (Some(wb), Some(layout)) = (
                         self.workbook.as_ref(),
