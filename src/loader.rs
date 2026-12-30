@@ -5994,24 +5994,90 @@ fn verify_saved_xlsx(
             .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 失败: {e}"))?;
 
         let orig_sheet = &expected.sheets[idx];
-        let expected_non_empty: usize = orig_sheet
-            .rows
-            .iter()
-            .flat_map(|r| r.iter())
-            .filter(|c| !c.text.is_empty())
-            .count();
-        let got_non_empty: usize = range
-            .rows()
-            .flat_map(|r| r.iter())
-            .filter(|d| match d {
-                Data::Empty => false,
-                Data::String(value) => !value.is_empty(),
-                _ => true,
-            })
-            .count();
-        if expected_non_empty != got_non_empty {
+
+        // 公式单元格即使当前缓存文本为空，仍然是实际占用的单元格。
+        // 旧逻辑只统计 cell.text，漏掉“空缓存但公式计算结果非空”的单元格，
+        // 因而会出现源数据 174、重读结果 175 的误报。
+        // 这里按坐标比较“非空值 ∪ 公式”，既避免公式缓存值导致重复计数，
+        // 也能发现数量相同但多出/丢失单元格的情况。
+        let mut expected_non_empty_cells = HashSet::new();
+        for (row_index, row) in orig_sheet.rows.iter().enumerate() {
+            for (col_index, cell) in row.iter().enumerate() {
+                let has_formula = orig_sheet.formulas
+                    .get(&(row_index, col_index))
+                    .is_some_and(|formula| !is_error_literal_formula(formula));
+                if !cell.text.is_empty() || has_formula {
+                    expected_non_empty_cells.insert((row_index, col_index));
+                }
+            }
+        }
+
+        let (value_start_row, value_start_col) = range.start().unwrap_or((0, 0));
+        let mut actual_non_empty_cells = HashSet::new();
+        for (row_offset, row) in range.rows().enumerate() {
+            for (col_offset, value) in row.iter().enumerate() {
+                let non_empty = match value {
+                    Data::Empty => false,
+                    Data::String(value) => !value.is_empty(),
+                    _ => true,
+                };
+                if non_empty {
+                    actual_non_empty_cells.insert((
+                        value_start_row as usize + row_offset,
+                        value_start_col as usize + col_offset,
+                    ));
+                }
+            }
+        }
+
+        let formula_range = wb
+            .worksheet_formula(got_name)
+            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 公式失败: {e}"))?;
+        let (formula_start_r, formula_start_c) = formula_range.start().unwrap_or((0, 0));
+        for (row_offset, row) in formula_range.rows().enumerate() {
+            for (col_offset, formula) in row.iter().enumerate() {
+                if !formula.is_empty() {
+                    actual_non_empty_cells.insert((
+                        formula_start_r as usize + row_offset,
+                        formula_start_c as usize + col_offset,
+                    ));
+                }
+            }
+        }
+
+        if expected_non_empty_cells != actual_non_empty_cells {
+            let mut unexpected: Vec<_> = actual_non_empty_cells
+                .difference(&expected_non_empty_cells)
+                .copied()
+                .collect();
+            let mut missing: Vec<_> = expected_non_empty_cells
+                .difference(&actual_non_empty_cells)
+                .copied()
+                .collect();
+            unexpected.sort_unstable();
+            missing.sort_unstable();
+            let format_coords = |cells: &[(usize, usize)]| -> String {
+                cells.iter().take(5)
+                    .map(|(row, col)| format!("{}{}", col_to_excel_name(*col), row + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let unexpected_text = if unexpected.is_empty() {
+                "无".to_string()
+            } else {
+                format_coords(&unexpected)
+            };
+            let missing_text = if missing.is_empty() {
+                "无".to_string()
+            } else {
+                format_coords(&missing)
+            };
             return Err(format!(
-                "保存校验失败：工作表 [{got_name}] 非空单元格数量不一致（预期 {expected_non_empty}，实际 {got_non_empty}）"
+                "保存校验失败：工作表 [{got_name}] 非空单元格集合不一致（预期 {}，实际 {}；额外单元格：{}；缺失单元格：{}）",
+                expected_non_empty_cells.len(),
+                actual_non_empty_cells.len(),
+                unexpected_text,
+                missing_text
             ));
         }
         for (r, row) in orig_sheet.rows.iter().enumerate() {
@@ -6045,10 +6111,6 @@ fn verify_saved_xlsx(
             }
         }
 
-        let formula_range = wb
-            .worksheet_formula(got_name)
-            .map_err(|e| format!("保存校验失败：读取工作表 [{got_name}] 公式失败: {e}"))?;
-        let (formula_start_r, formula_start_c) = formula_range.start().unwrap_or((0, 0));
         let mut actual_formulas = HashMap::new();
         for (r_offset, row) in formula_range.rows().enumerate() {
             for (c_offset, formula) in row.iter().enumerate() {
