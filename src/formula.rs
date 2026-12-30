@@ -1211,6 +1211,12 @@ impl<'a> Evaluator<'a> {
                 "#GETTING_DATA" => "#GETTING_DATA",
                 _ => "#VALUE!",
             }),
+            // Excel coerces a genuinely blank cell reference to numeric zero in
+            // arithmetic. Some workbook readers represent styled/allocated blank
+            // cells as Text with an empty payload, so normalize that representation
+            // here. Do not normalize formula results: a formula returning "" remains
+            // FVal::Text("") and keeps Excel's #VALUE! arithmetic behavior.
+            CellKind::Text if cell.text.is_empty() => FVal::Empty,
             CellKind::Text => FVal::Text(cell.text.clone()),
             CellKind::Date => cell.date_serial
                 .map(FVal::Num)
@@ -5728,6 +5734,47 @@ mod ref_error_tests {
 
         assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Error);
         assert_eq!(workbook.sheets[idx].rows[0][0].text, "#REF!");
+    }
+
+    #[test]
+    fn blank_text_cell_reference_is_zero_in_arithmetic() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+
+        // Simulate a blank cell retained as an allocated Text cell by a workbook reader.
+        let sheet = &mut workbook.sheets[idx];
+        while sheet.rows.len() <= 8 {
+            sheet.rows.push(Vec::new());
+        }
+        while sheet.rows[8].len() <= 13 {
+            sheet.rows[8].push(CellValue::default());
+        }
+        sheet.rows[8][13] = CellValue {
+            text: String::new(),
+            kind: CellKind::Text,
+            ..CellValue::default()
+        };
+
+        set_formula(sheet, 8, 14, "=ROUND(N9*(1-5.78%),0)");
+        recalculate_workbook(&mut workbook);
+
+        let result = &workbook.sheets[idx].rows[8][14];
+        assert_eq!(result.kind, CellKind::Number);
+        assert_eq!(result.text, "0");
+    }
+
+    #[test]
+    fn formula_returning_empty_text_is_not_treated_as_a_blank_cell() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=\"\"");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=ROUND(A1*(1-5.78%),0)");
+
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Text);
+        assert_eq!(workbook.sheets[idx].rows[0][1].kind, CellKind::Error);
+        assert_eq!(workbook.sheets[idx].rows[0][1].text, "#VALUE!");
     }
 
     #[test]
