@@ -201,6 +201,7 @@ enum Tok {
     Minus,
     Star,
     Slash,
+    Percent,
     Caret,
     Amp,
     Eq,
@@ -265,6 +266,10 @@ fn tokenize(expr: &str) -> Result<Vec<Tok>, FormulaError> {
             }
             '/' => {
                 tokens.push(Tok::Slash);
+                i += 1;
+            }
+            '%' => {
+                tokens.push(Tok::Percent);
                 i += 1;
             }
             '^' => {
@@ -1369,7 +1374,19 @@ impl<'a> Evaluator<'a> {
                 })
             }
             Some(Tok::At) => self.parse_implicit_intersection(t, p),
-            _ => self.parse_primary(t, p),
+            _ => {
+                let mut value = self.parse_primary(t, p)?;
+                // Excel's postfix percent operator divides the preceding value
+                // by 100 (for example, 5.78% becomes 0.0578).
+                while t.get(*p) == Some(&Tok::Percent) {
+                    *p += 1;
+                    value = match value.as_num() {
+                        Ok(number) => number_result(number / 100.0),
+                        Err(error) => FVal::Err(error),
+                    };
+                }
+                Ok(value)
+            }
         }
     }
 
@@ -5761,6 +5778,21 @@ mod ref_error_tests {
         let result = &workbook.sheets[idx].rows[8][14];
         assert_eq!(result.text, "0", "unexpected result kind: {:?}", result.kind);
         assert_eq!(result.kind, CellKind::Number);
+    }
+
+    #[test]
+    fn postfix_percent_operator_uses_excel_percentage_semantics() {
+        let mut workbook = WorkbookData::default();
+        let idx = add_sheet(&mut workbook, "Sheet1");
+        set_formula(&mut workbook.sheets[idx], 0, 0, "=5.78%");
+        set_formula(&mut workbook.sheets[idx], 0, 1, "=1-5.78%");
+        set_formula(&mut workbook.sheets[idx], 0, 2, "=-5%");
+        recalculate_workbook(&mut workbook);
+
+        assert_eq!(workbook.sheets[idx].rows[0][0].kind, CellKind::Number);
+        assert!((workbook.sheets[idx].rows[0][0].text.parse::<f64>().unwrap() - 0.0578).abs() < 1e-12);
+        assert!((workbook.sheets[idx].rows[0][1].text.parse::<f64>().unwrap() - 0.9422).abs() < 1e-12);
+        assert!((workbook.sheets[idx].rows[0][2].text.parse::<f64>().unwrap() + 0.05).abs() < 1e-12);
     }
 
     #[test]
